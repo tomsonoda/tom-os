@@ -1,4 +1,5 @@
-//! The display: QEMU's "ramfb" (a framebuffer in ordinary memory whose
+//! The display: a framebuffer the boot loader left on (a phone's splash
+//! screen), QEMU's "ramfb" (a framebuffer in ordinary memory whose
 //! address and size the guest tells QEMU through the fw_cfg device) or a
 //! virtio-gpu device, whichever the machine has. There is no text screen.
 
@@ -6,8 +7,10 @@ use alloc::alloc::{Layout, alloc_zeroed, dealloc};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::fdt;
-use super::mmio::Registers;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use super::mmio::{self, Registers};
+use super::{boot, fdt};
 use crate::mem;
 use crate::rt::KCell;
 use crate::virtio::{self, Kind, Queue, Transport};
@@ -21,6 +24,55 @@ pub const MIN_SIZE: (i32, i32) = (360, 360); // phones are narrow
 pub const TEXT_SCREEN: Option<(i32, i32)> = None;
 
 pub fn text_flush(_cells: &[u16], _cols: usize, _dirty: u64, _cursor: (i32, i32)) {}
+
+// ------------------------------------------------ the boot loader's screen
+
+/// The boot loader's framebuffer, once it has been mapped.
+fn boot_screen() -> Option<boot::Framebuffer> {
+    boot::framebuffer().filter(|_| MAPPED.load(Ordering::Relaxed))
+}
+
+static MAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Makes the boot loader's framebuffer, if there is one, usable: mapped as
+/// memory without caches (so that what is written is shown at once) where
+/// it lies inside memory the boot loader reported, as device registers
+/// otherwise.
+pub fn early_init() {
+    let Some(fb) = boot::framebuffer() else { return };
+    let inside_memory = |piece: usize| boot::banks().iter().any(|&(b, s)| piece >= b && piece + (2 << 20) <= b + s);
+    // SAFETY: those pieces are memory the boot loader reported; the
+    // framebuffer lies in them and nothing else of ours does (boot.rs
+    // keeps the heap out of them)
+    unsafe { mmio::map_pieces(fb.base, fb.stride * fb.height, mmio::UNCACHED, inside_memory) };
+    MAPPED.store(true, Ordering::Relaxed);
+}
+
+/// The screen size, for a machine whose screen cannot change size.
+pub fn native_size() -> Option<(i32, i32)> {
+    boot_screen().map(|f| (f.width as i32, f.height as i32))
+}
+
+/// Writes to the screen must be single aligned words (it may be mapped as
+/// device registers).
+pub fn uncached() -> bool {
+    boot_screen().is_some()
+}
+
+/// A band at the bottom of the boot loader's screen that fills up as
+/// start-up goes on (`step` of `steps`): there is no other sign of life
+/// before the desktop appears on a phone.
+pub fn progress(step: usize, steps: usize) {
+    let Some(fb) = boot_screen() else { return };
+    let filled = fb.width * step / steps.max(1);
+    for y in fb.height.saturating_sub(48)..fb.height.saturating_sub(24) {
+        for x in 0..fb.width {
+            let color: u32 = if x < filled { 0xFF0E_9F8E } else { 0xFF24_383B };
+            // SAFETY: inside the framebuffer, which is mapped
+            unsafe { ((fb.base + y * fb.stride + x * 4) as *mut u32).write_volatile(color) };
+        }
+    }
+}
 
 // fw_cfg registers
 const DATA: usize = 0;
@@ -75,6 +127,9 @@ fn selector() -> Option<u16> {
 
 /// Memory the display may use, in bytes; 0 without a display.
 pub fn vram() -> usize {
+    if let Some(fb) = boot_screen() {
+        return fb.stride * fb.height;
+    }
     if selector().is_none() && !gpu_present() {
         return 0;
     }
@@ -85,6 +140,18 @@ pub fn vram() -> usize {
 /// Switches to a mode of `w` x `h` pixels of 32 bits and returns where the
 /// pixels are, or None if that is not possible.
 pub fn set_mode(w: i32, h: i32) -> Option<*mut u32> {
+    if let Some(fb) = boot_screen() {
+        // its size is what it is
+        let fits = (w as usize, h as usize) == (fb.width, fb.height) && fb.stride == fb.width * 4;
+        if fits {
+            // start from a clean screen (the boot loader's logo is still on it)
+            for i in 0..fb.width * fb.height {
+                // SAFETY: inside the framebuffer, which is mapped
+                unsafe { (fb.base as *mut u32).add(i).write_volatile(0xFF00_0000) };
+            }
+        }
+        return fits.then_some(fb.base as *mut u32);
+    }
     match selector() {
         Some(select) => ramfb_set_mode(select, w, h),
         None => gpu_set_mode(w as u32, h as u32),
@@ -238,7 +305,7 @@ fn gpu_set_mode(w: u32, h: u32) -> Option<*mut u32> {
 
 /// The pixels in the rectangle x0..x1, y0..y1 have changed: show them.
 pub fn present(x0: usize, y0: usize, x1: usize, y1: usize) {
-    if selector().is_none() {
+    if boot_screen().is_none() && selector().is_none() {
         with_gpu(|g| Some(g.present(x0 as u32, y0 as u32, x1 as u32, y1 as u32)));
     }
 }

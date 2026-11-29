@@ -963,7 +963,9 @@ impl Wm {
             } else {
                 self.compose_windows(s);
             }
-            for (row, line) in CURSOR.iter().enumerate() {
+            // no arrow where there is nothing to move it with (a phone)
+            let arrow = if crate::arch::input::has_pointer() { &CURSOR[..] } else { &[][..] };
+            for (row, line) in arrow.iter().enumerate() {
                 for (col, &c) in line.iter().enumerate() {
                     if c != b' ' {
                         let color = if c == b'X' { 0x000000 } else { 0xFFFFFF };

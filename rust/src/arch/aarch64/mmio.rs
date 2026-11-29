@@ -1,6 +1,7 @@
 //! Memory-mapped device registers, and the address space.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// A block of device registers.
 #[derive(Clone, Copy)]
@@ -42,22 +43,79 @@ impl Registers {
 }
 
 unsafe extern "C" {
-    /// The translation table set up by the boot code: 512 entries of 1 GiB.
+    /// The translation tables set up by the boot code: 512 entries of
+    /// 1 GiB, and a pool of tables of 512 entries of 2 MiB.
     static mut __page_table: [u64; 512];
+    static mut __page_pool: [[u64; 512]; POOL];
+
 }
 
-/// The boot code maps everything as device registers except the kernel
-/// itself; this turns the 1 GiB pieces that hold memory into ordinary,
-/// cached memory.
+const POOL: usize = 16;
+static POOL_USED: AtomicUsize = AtomicUsize::new(0);
+
+const GIB: usize = 1 << 30;
+const PIECE: usize = 2 << 20;
+/// Descriptor bits (see the boot code): a block, inner shareable, accessed,
+/// with memory attribute 0 (cached memory) or 2 (memory without caches).
+pub const CACHED: u64 = 0x701;
+pub const UNCACHED: u64 = 0x709;
+const ADDRESS: u64 = 0x0000_FFFF_FFFF_F000;
+
+fn tlb_flush() {
+    // SAFETY: forgets cached translations
+    unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack, preserves_flags)) };
+}
+
+/// The table of 2 MiB pieces for GiB `i`, made from its 1 GiB entry if
+/// there is none yet (the pieces keep that entry's attributes).
+unsafe fn pieces(i: usize) -> Option<*mut u64> {
+    let l1 = (&raw mut __page_table).cast::<u64>();
+    let entry = unsafe { l1.add(i).read_volatile() };
+    if entry & 3 == 3 {
+        return Some((entry & ADDRESS) as *mut u64);
+    }
+    let n = POOL_USED.fetch_add(1, Ordering::Relaxed);
+    if n >= POOL {
+        return None;
+    }
+    let table = unsafe { (&raw mut __page_pool).cast::<[u64; 512]>().add(n).cast::<u64>() };
+    let attributes = entry & !(0x0000_FFFF_C000_0000);
+    for j in 0..512 {
+        unsafe { table.add(j).write_volatile((i * GIB + j * PIECE) as u64 | attributes) };
+    }
+    // break before make: no entry for a moment, then the table
+    unsafe { l1.add(i).write_volatile(0) };
+    tlb_flush();
+    unsafe { l1.add(i).write_volatile(table as u64 | 3) };
+    tlb_flush();
+    Some(table)
+}
+
+/// Maps the 2 MiB pieces for which `wanted(piece address)` holds, among
+/// those that touch `base..base + size`, with `attributes`.
 ///
 /// # Safety
-/// `base..base + size` must be memory, according to the boot loader.
-pub unsafe fn map_memory(base: usize, size: usize) {
-    const GIB: usize = 1 << 30;
-    for i in (base / GIB..(base + size).div_ceil(GIB)).take_while(|&i| i < 512) {
-        // a block of normal memory: see the boot code for the bits
-        unsafe { (&raw mut __page_table).cast::<u64>().add(i).write_volatile((i * GIB) as u64 | 0x701) };
+/// Every piece mapped must be memory (or a device that tolerates reads
+/// ahead), and nothing may be using what it was mapped as before.
+pub unsafe fn map_pieces(base: usize, size: usize, attributes: u64, wanted: impl Fn(usize) -> bool) {
+    let (first, end) = (base & !(PIECE - 1), (base + size).div_ceil(PIECE) * PIECE);
+    let mut piece = first;
+    while piece < end && piece < 512 * GIB {
+        if wanted(piece) {
+            if let Some(table) = unsafe { pieces(piece / GIB) } {
+                unsafe { table.add(piece % GIB / PIECE).write_volatile(piece as u64 | attributes) };
+            }
+        }
+        piece += PIECE;
     }
-    // SAFETY: forgets cached translations; the new ones are a superset
-    unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack, preserves_flags)) };
+    tlb_flush();
+}
+
+/// Maps `base..base + size` as cached memory, in the 2 MiB pieces that lie
+/// wholly inside it (the caller keeps to those).
+///
+/// # Safety
+/// The range must be memory, according to the boot loader.
+pub unsafe fn map_memory(base: usize, size: usize) {
+    unsafe { map_pieces(base, size, CACHED, |piece| piece >= base && piece + PIECE <= base + size) };
 }

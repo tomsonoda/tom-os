@@ -24,6 +24,9 @@ _start:
     .quad 0, 0, 0
     .ascii "ARM\x64"
     .long 0
+    // the code goes in a section of its own: the exception vectors below
+    // need 2 KiB alignment, which must not move the header
+    .section .text.boot.c, "ax"
 0:
     mov x19, x0
 
@@ -81,10 +84,38 @@ _start:
     str xzr, [x0], #8
     b 2b
 3:
-    // Identity map of 512 GiB in 1 GiB blocks. Everything is mapped as
-    // device registers, except the GiB the kernel is in (and the next
-    // one), which are memory; the rest of the memory follows once the
-    // device tree has been read (mmio::map_memory).
+    // Copy the device tree into the kernel's own memory, so that it is
+    // read through ordinary cached memory later (where the boot loader put
+    // it may end up mapped as device registers, which allow no unaligned
+    // reads). With the MMU off every access counts as one to a device, so
+    // the copy uses aligned words only.
+    cbz x19, 12f
+    ldr w2, [x19]
+    ldr w3, =0xedfe0dd0             // the magic number 0xd00dfeed, big-endian
+    cmp w2, w3
+    b.ne 12f
+    ldr w2, [x19, #4]
+    rev w2, w2                      // its size
+    mov x4, #0x200000
+    cmp x2, x4
+    b.hi 12f                        // too large for the room set aside: read it where it is
+    adrp x0, __dtb_copy
+    add x0, x0, :lo12:__dtb_copy
+    mov x1, #0
+11: cmp x1, x2
+    b.hs 13f
+    ldr w3, [x19, x1]
+    str w3, [x0, x1]
+    add x1, x1, #4
+    b 11b
+13: mov x19, x0
+12:
+    // Identity map of 512 GiB. Everything is mapped as device registers
+    // (never read ahead by the CPU) except the kernel image, in 2 MiB
+    // pieces: a phone's firmware keeps memory of its own next to the
+    // kernel, and even a speculative read of it can reset the phone. The
+    // memory for the heap and the framebuffer follow once the device tree
+    // has been read (mmio.rs).
     adrp x0, __page_table
     add x0, x0, :lo12:__page_table
     ldr x1, =0x0060000000000405     // device registers, not executable
@@ -95,20 +126,67 @@ _start:
     add x2, x2, #1
     cmp x2, #512
     b.lo 4b
-    adr x2, _start
-    lsr x2, x2, #30
-    lsl x1, x2, #30
+    // the GiB the kernel is in: a table of 2 MiB pieces
+    adrp x5, __page_table_kernel
+    add x5, x5, :lo12:__page_table_kernel
+    adr x6, _start
+    lsr x7, x6, #30
+    lsl x7, x7, #30                 // where that GiB starts
+    ldr x1, =0x0060000000000405
+    orr x1, x1, x7
+    mov x2, #0
+    mov x3, #0x200000
+14: str x1, [x5, x2, lsl #3]
+    add x1, x1, x3
+    add x2, x2, #1
+    cmp x2, #512
+    b.lo 14b
+    sub x8, x6, x7
+    lsr x8, x8, #21                 // first piece of the image
+    adrp x9, __kernel_end
+    add x9, x9, :lo12:__kernel_end
+    sub x9, x9, #1
+    sub x9, x9, x7
+    lsr x9, x9, #21                 // last piece
+    mov x2, #511
+    cmp x9, x2
+    csel x9, x9, x2, ls
+15: lsl x1, x8, #21
+    add x1, x1, x7
     orr x1, x1, #0x700              // memory: cached, shared
     orr x1, x1, #0x1
+    str x1, [x5, x8, lsl #3]
+    add x8, x8, #1
+    cmp x8, x9
+    b.ls 15b
+    lsr x2, x6, #30
+    orr x1, x5, #3                  // a table
     str x1, [x0, x2, lsl #3]
-    add x2, x2, #1
-    add x1, x1, x3
-    cmp x2, #512
-    b.hs 10f
-    str x1, [x0, x2, lsl #3]
-10:
+
+    // What was written with the MMU off went straight to memory; the
+    // caches may still hold older copies of it from the boot loader (the
+    // image before relocation, say). Clean and drop the whole image.
+    mrs x1, ctr_el0
+    ubfx x1, x1, #16, #4
+    mov x2, #4
+    lsl x2, x2, x1                  // cache line size
+    sub x4, x2, #1
+    adr x3, _start
+    bic x3, x3, x4
+    adrp x5, __kernel_end
+    add x5, x5, :lo12:__kernel_end
+16: dc civac, x3
+    add x3, x3, x2
+    cmp x3, x5
+    b.lo 16b
+    dsb sy
+    ic iallu
+    tlbi vmalle1                    // and translations the boot loader left
+    dsb sy
+    isb
+
     msr ttbr0_el1, x0
-    mov x1, #0x00ff                 // attribute 0: normal memory, 1: device
+    ldr x1, =0x4400ff               // attributes: 0 memory, 1 device, 2 memory without caches
     msr mair_el1, x1
     ldr x1, =0x0000000200803519     // 39-bit addresses, 4 KiB pages, cached walks
     msr tcr_el1, x1
@@ -158,39 +236,149 @@ pub struct Info {
     pub command_line: &'static [u8],
 }
 
-/// Reads the device tree; the heap is the memory after the kernel.
+/// A framebuffer the boot loader left on: address, width, height, bytes
+/// per row (32-bit pixels).
+#[derive(Clone, Copy)]
+pub struct Framebuffer {
+    pub base: usize,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+}
+
+/// What the boot loader said, kept for the rest of start-up (written once,
+/// before anything else runs).
+struct Machine {
+    banks: [(usize, usize); 32],
+    count: usize,
+    framebuffer: Option<Framebuffer>,
+}
+
+static mut MACHINE: Machine = Machine { banks: [(0, 0); 32], count: 0, framebuffer: None };
+
+fn machine() -> &'static Machine {
+    // SAFETY: written only by `info`, before anything reads it
+    unsafe { &*(&raw const MACHINE) }
+}
+
+/// The memory banks the boot loader reported (its firmware's own memory is
+/// not among them).
+pub fn banks() -> &'static [(usize, usize)] {
+    let m = machine();
+    &m.banks[..m.count]
+}
+
+pub fn framebuffer() -> Option<Framebuffer> {
+    machine().framebuffer
+}
+
+/// The value of `key=...` on the command line.
+fn arg<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    line.split(|&b| b == b' ').find_map(|t| t.strip_prefix(key.as_bytes())?.strip_prefix(b"="))
+}
+
+fn number(text: &[u8]) -> Option<usize> {
+    let text = core::str::from_utf8(text).ok()?;
+    match text.strip_prefix("0x") {
+        Some(hex) => usize::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// A framebuffer named on the command line (fb=<address> res=<w>x<h>
+/// [stride=<bytes>]) or by a "simple-framebuffer" node.
+fn find_framebuffer(tree: Option<&fdt::Tree>, line: &[u8]) -> Option<Framebuffer> {
+    if let Some(base) = arg(line, "fb").and_then(number) {
+        let res = arg(line, "res")?;
+        let x = res.iter().position(|&b| b == b'x')?;
+        let (width, height) = (number(&res[..x])?, number(&res[x + 1..])?);
+        let stride = arg(line, "stride").and_then(number).unwrap_or(width * 4);
+        return Some(Framebuffer { base, width, height, stride });
+    }
+    let node = tree?.compatible("simple-framebuffer")?;
+    let (base, _) = node.reg(0)?;
+    let (width, height) = (node.u32("width")? as usize, node.u32("height")? as usize);
+    let stride = node.u32("stride").map_or(width * 4, |s| s as usize);
+    Some(Framebuffer { base, width, height, stride })
+}
+
+/// The largest piece of `bank` that overlaps none of `taken`.
+fn largest_free(bank: (usize, usize), taken: &[(usize, usize)]) -> (usize, usize) {
+    let mut pieces = [(0usize, 0usize); 8]; // (start, end)
+    pieces[0] = (bank.0, bank.0 + bank.1);
+    let mut n = 1;
+    for &(t0, t1) in taken.iter().filter(|t| t.0 < t.1) {
+        let mut next = [(0, 0); 8];
+        let mut m = 0;
+        for &(a, b) in &pieces[..n] {
+            let parts = if t1 <= a || t0 >= b { [(a, b), (0, 0)] } else { [(a, t0.max(a)), (t1.min(b), b)] };
+            for (c, d) in parts {
+                if c < d && m < next.len() {
+                    next[m] = (c, d);
+                    m += 1;
+                }
+            }
+        }
+        (pieces, n) = (next, m);
+    }
+    pieces[..n].iter().map(|&(a, b)| (a, b - a)).max_by_key(|p| p.1).unwrap_or((0, 0))
+}
+
+/// Reads the device tree and sets up memory: the heap goes into the largest
+/// piece of memory that holds neither the kernel nor the framebuffer.
 ///
 /// # Safety
 /// `device_tree` must be what the boot loader gave to the kernel.
 pub unsafe fn info(device_tree: usize) -> Info {
     unsafe { fdt::set(device_tree) };
     let tree = fdt::tree();
-    let kernel_start = &raw const _start as usize;
-    let kernel_end = (&raw const __kernel_end as usize + 0xFFFF) & !0xFFFF;
-    let memory = tree.as_ref().and_then(|t| t.named("memory")).and_then(|n| n.reg(0));
-    // no tree: assume 128 MiB around the kernel
-    let (base, size) = memory.unwrap_or((kernel_start & !0x7FF_FFFF, 128 << 20));
-    let top = (base + size).min(512 << 30); // what the translation table covers
-    // SAFETY: memory, according to the boot loader
-    unsafe { mmio::map_memory(base, top - base) };
-    // The heap is the memory after the kernel. If the boot loader has put
-    // the device tree in there, move the tree to the very end first.
-    let mut heap_end = top;
-    if let Some((at, len)) = tree.as_ref().map(|t| t.extent()).filter(|&(at, len)| at >= kernel_end && at + len <= top) {
-        heap_end = (top - len) & !0xFFF;
-        // SAFETY: both ranges are memory nothing else uses yet
-        unsafe {
-            core::ptr::copy(at as *const u8, heap_end as *mut u8, len);
-            fdt::set(heap_end);
-        }
+    let m = unsafe { &mut *(&raw mut MACHINE) };
+    if let Some(t) = &tree {
+        t.each_named("memory", |node| {
+            node.each_reg(|base, size| {
+                if size > 0 && m.count < m.banks.len() {
+                    m.banks[m.count] = (base, size);
+                    m.count += 1;
+                }
+            })
+        });
     }
-    let heap_base = kernel_end;
-    let command_line = fdt::tree()
+    let kernel_start = &raw const _start as usize;
+    let kernel_end = &raw const __kernel_end as usize;
+    if m.count == 0 {
+        // no tree: assume 128 MiB from the 128 MiB boundary below the kernel
+        m.banks[0] = (kernel_start & !0x7FF_FFFF, 128 << 20);
+        m.count = 1;
+    }
+    let command_line = tree
         .as_ref()
         .and_then(|t| t.named("chosen"))
         .and_then(|n| n.property("bootargs"))
         .map_or(&[][..], |args| args.split(|&b| b == 0).next().unwrap_or(&[]));
-    Info { heap_base, heap_len: heap_end.saturating_sub(heap_base), command_line }
+    m.framebuffer = find_framebuffer(tree.as_ref(), command_line);
+
+    // keep away from the kernel, the framebuffer and the tree, in whole
+    // 2 MiB pieces (the unit memory is mapped in)
+    const PIECE: usize = 2 << 20;
+    let out = |a: usize, b: usize| (a & !(PIECE - 1), b.div_ceil(PIECE) * PIECE);
+    let fb = m.framebuffer.map_or((0, 0), |f| out(f.base, f.base + f.stride * f.height));
+    let dt = tree.as_ref().map_or((0, 0), |t| {
+        let (at, len) = t.extent();
+        out(at, at + len)
+    });
+    let taken = [out(kernel_start, kernel_end), fb, dt];
+    let (mut base, mut len) = banks()
+        .iter()
+        .map(|&b| largest_free(b, &taken))
+        .max_by_key(|p| p.1)
+        .unwrap_or((0, 0));
+    // whole pieces only, and only what the translation table covers
+    let start = base.div_ceil(PIECE) * PIECE;
+    let end = ((base + len) & !(PIECE - 1)).min(512 << 30);
+    (base, len) = (start, end.saturating_sub(start));
+    // SAFETY: memory, according to the boot loader
+    unsafe { mmio::map_memory(base, len) };
+    Info { heap_base: base, heap_len: len, command_line }
 }
 
 /// Called by the first instructions above.

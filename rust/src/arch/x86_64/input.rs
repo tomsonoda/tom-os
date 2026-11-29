@@ -176,3 +176,8 @@ pub fn poll() {
         vmmouse_poll();
     }
 }
+
+/// Is there a pointer whose arrow should be drawn?
+pub fn has_pointer() -> bool {
+    true
+}

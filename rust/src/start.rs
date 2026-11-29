@@ -1,5 +1,6 @@
 //! Kernel entry point.
 
+use crate::arch::display;
 use crate::rt::{self, ui};
 use crate::{console, cpu, home, kprint, mem, net, shell, sound, wm};
 
@@ -9,8 +10,13 @@ fn start_graphics() {
         return;
     }
     let number = |s: &str| s.trim().parse::<i32>().unwrap_or(0);
-    let (w, h) = mem::arg("res").and_then(|r| r.split_once('x').map(|(w, h)| (number(w), number(h)))).unwrap_or((1024, 768));
-    let scale = mem::arg("scale").map_or(0, |s| number(&s));
+    // a screen that cannot change size (a phone's) is used as it is, with
+    // everything drawn large enough for a phone held in the hand
+    let native = display::native_size();
+    let asked = mem::arg("res").and_then(|r| r.split_once('x').map(|(w, h)| (number(w), number(h))));
+    let (w, h) = native.or(asked).unwrap_or((1024, 768));
+    let default_scale = native.map_or(0, |(w, _)| (w / 360).max(1));
+    let scale = mem::arg("scale").map_or(default_scale, |s| number(&s));
     let mut gui = wm::init(w, h, scale);
     if !gui && (w, h, scale) != (1024, 768, 0) {
         let (min_w, min_h) = crate::arch::display::MIN_SIZE;
@@ -38,10 +44,16 @@ fn start_graphics() {
 pub fn main(boot_arg: usize) -> ! {
     // SAFETY: the boot loader's information, used once, before anything allocates
     unsafe { mem::init(boot_arg) };
+    display::early_init();
+    display::progress(1, 6);
     console::init();
+    display::progress(2, 6);
     cpu::init();
+    display::progress(3, 6);
     net::init();
+    display::progress(4, 6);
     sound::init();
+    display::progress(5, 6);
     start_graphics();
 
     kprint!("{}\x1b[1mtom-os {}\x1b[0m - an operating system whose apps are written by an LLM\n", ui::HIDE, rt::VERSION);

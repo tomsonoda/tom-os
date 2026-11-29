@@ -32,11 +32,12 @@ jobs:
           sudo apt-get install -y binaryen
       - name: Build the browser version
         run: make web
-      - name: Add the ARM image and what tools/android-termux.sh downloads
+      - name: Add the ARM images (for tools/android-termux.sh and for the Nothing Phone (3a))
         run: |
-          make ARCH=aarch64
+          make ARCH=aarch64 phone
           mkdir -p web/downloads
           cp build/aarch64/Image web/downloads/tomos-aarch64-Image
+          cp build/aarch64/tomos-nothing-phone-3a.img web/downloads/
           cp tools/mock_llm.py tools/android-termux.sh web/downloads/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

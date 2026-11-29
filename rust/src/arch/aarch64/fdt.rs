@@ -105,6 +105,16 @@ impl Tree {
         });
     }
 
+    /// Calls `each` for every node whose name starts with `prefix`.
+    pub fn each_named<'a>(&'a self, prefix: &str, mut each: impl FnMut(Node<'a>)) {
+        self.walk(|name, node| {
+            if name.starts_with(prefix.as_bytes()) {
+                each(node);
+            }
+            false
+        });
+    }
+
     /// The first node whose name starts with `prefix`.
     pub fn named(&self, prefix: &str) -> Option<Node<'_>> {
         self.find(|name, _| name.starts_with(prefix.as_bytes()))
@@ -139,6 +149,25 @@ impl Node<'_> {
                 _ => return None, // properties come before child nodes
             }
         }
+    }
+
+    /// Every (address, size) of the node's "reg" property, two cells each.
+    pub fn each_reg(&self, mut each: impl FnMut(usize, usize)) {
+        let Some(reg) = self.property("reg") else { return };
+        for entry in reg.chunks_exact(16) {
+            let cell = |at: usize| {
+                let b = &entry[at..at + 8];
+                // assembled byte by byte: the tree may be in device memory
+                b.iter().fold(0u64, |v, &x| v << 8 | x as u64) as usize
+            };
+            each(cell(0), cell(8));
+        }
+    }
+
+    /// A property that is one 32-bit number.
+    pub fn u32(&self, name: &str) -> Option<u32> {
+        let v = self.property(name)?;
+        Some(u32::from_be_bytes([*v.first()?, *v.get(1)?, *v.get(2)?, *v.get(3)?]))
     }
 
     /// Entry `index` of the node's "reg" property as (address, size),

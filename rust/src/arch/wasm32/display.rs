@@ -48,3 +48,19 @@ pub fn set_mode(w: i32, h: i32) -> Option<*mut u32> {
 pub fn present(x0: usize, y0: usize, x1: usize, y1: usize) {
     js::js_present(x0 as u32, y0 as u32, x1 as u32, y1 as u32);
 }
+
+/// Nothing to prepare on this machine.
+pub fn early_init() {}
+
+/// The screen size, for a machine whose screen cannot change size.
+pub fn native_size() -> Option<(i32, i32)> {
+    None
+}
+
+/// Writes to the screen must be single aligned words.
+pub fn uncached() -> bool {
+    false
+}
+
+/// Start-up progress on a screen that shows nothing else yet: not needed.
+pub fn progress(_step: usize, _steps: usize) {}

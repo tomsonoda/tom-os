@@ -117,6 +117,30 @@ Without further settings the script starts a small stand-in for the LLM on the p
 
 The script has been tried on Linux with the same QEMU options, not on a phone: expect the Termux packages or the speed to need adjusting.
 
+**Natively on the Nothing Phone (3a)** (experimental): tom-os instead of Android, started with `fastboot boot`, which writes nothing to the phone: holding the power button until it restarts brings Android back.
+
+What works so far: tom-os starts and shows its home screen on the phone's own display (it draws into the framebuffer the boot loader leaves on). There is no input yet (the touch screen needs a driver) and no network, so nothing can be typed. A band at the bottom of the screen fills up during start-up, and a fatal error shows a red screen with the message, because a phone has no serial port to report on.
+
+1. Unlock the boot loader. This erases everything on the phone. Before doing it, download the firmware matching the phone's current Nothing OS build from the community [Nothing OS Firmware Archive](https://spike0en.github.io/nothing_archive/docs/firmware), to be able to restore the phone later. In Android: Settings -> About phone -> tap the build number 7 times; Settings -> System -> Developer options -> turn on "OEM unlocking" and "USB debugging". Then, with the phone connected to a computer that has the Android platform tools (`brew install android-platform-tools` on a Mac):
+
+   ```sh
+   adb reboot bootloader
+   fastboot flashing unlock        # confirm on the phone with the volume and power keys
+   ```
+
+2. Each time you want to start tom-os (from the phone in fastboot mode: power off, then hold Volume Down and Power):
+
+   ```sh
+   curl -fLO https://tomsonoda.github.io/tom-os/downloads/tomos-nothing-phone-3a.img
+   fastboot boot tomos-nothing-phone-3a.img
+   ```
+
+   `make phone` builds the same image (`build/aarch64/tomos-nothing-phone-3a.img`).
+
+3. To go back to Android, hold the power button until the phone restarts. To restore it completely and lock the boot loader again, flash the stock firmware first (see the archive's guides) and only then run `fastboot flashing lock`; locking a phone that is not fully stock can make it unbootable.
+
+Facts this relies on (from people who have booted other systems on this phone, not yet checked by tom-os on a real phone): the boot loader accepts an unsigned image with `fastboot boot`, enters the kernel at EL1 with the MMU off, passes its device tree in `x0`, and leaves the splash screen at `0xe3940000`, 1080x2392, 4 bytes per pixel. To avoid resetting the phone, tom-os maps only the memory the boot loader lists (the firmware's own memory is not in that list) and never touches anything else. `tests/native_phone_test.py` imitates this start in QEMU.
+
 Running the ARM kernel at full speed needs the Android Virtualization Framework, which only some devices offer for custom virtual machines; the kernel supports that kind of machine (`DEVICES=pci` above) but has not been tried there.
 
 ## Running

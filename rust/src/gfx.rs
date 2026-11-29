@@ -307,6 +307,7 @@ pub fn screen_size() -> (i32, i32) {
 /// to the screen, every pixel enlarged to a `scale` x `scale` block.
 /// `line` is scratch space.
 pub fn show(src: &[u32], sw: usize, (x0, y0, x1, y1): (usize, usize, usize, usize), scale: usize, line: &mut Vec<u32>) {
+    let words = display::uncached();
     SCREEN.with(|fb| {
         let (fw, fh) = (fb.w as usize, fb.h as usize);
         if fb.px.is_null() || x0 >= x1 || x1 > sw || x1 * scale > fw {
@@ -316,16 +317,49 @@ pub fn show(src: &[u32], sw: usize, (x0, y0, x1, y1): (usize, usize, usize, usiz
             let Some(row) = src.get(y * sw + x0..y * sw + x1) else { return };
             line.clear();
             for &p in row {
-                line.extend(core::iter::repeat_n(p, scale));
+                // opaque: some screens use the top byte as alpha
+                line.extend(core::iter::repeat_n(p | 0xFF00_0000, scale));
             }
             for k in 0..scale {
                 if y * scale + k < fh {
-                    fb.row(y * scale + k, x0 * scale, x1 * scale).copy_from_slice(line);
+                    let out = fb.row(y * scale + k, x0 * scale, x1 * scale);
+                    if words {
+                        for (o, &p) in out.iter_mut().zip(line.iter()) {
+                            // SAFETY: an element of the row
+                            unsafe { core::ptr::write_volatile(o, p) };
+                        }
+                    } else {
+                        out.copy_from_slice(line);
+                    }
                 }
             }
         }
         display::present(x0 * scale, y0 * scale, x1 * scale, y1 * scale);
     })
+}
+
+/// After a fatal error: a red screen with the message, for machines that
+/// have no other way to show it (a phone has no serial port). Uses no heap
+/// and does nothing if the screen is in use or not set up.
+pub fn last_words(what: &str, details: &[u8]) {
+    SCREEN.try_with(|fb| {
+        if fb.px.is_null() {
+            return;
+        }
+        let (w, h) = (fb.w, fb.h);
+        let scale = (w / 360).max(1);
+        fb.cx0 = 0;
+        fb.cy0 = 0;
+        fb.cx1 = w;
+        fb.cy1 = h;
+        fb.fill(0, 0, w, h, 0xFFB0_2A2A);
+        fb.text(16 * scale, 40 * scale, what.as_bytes(), 0xFFFF_FFFF, None, scale);
+        // the details, wrapped to the screen
+        let per_line = ((w - 32 * scale) / (8 * scale)).max(1) as usize;
+        for (n, chunk) in details.chunks(per_line).take(30).enumerate() {
+            fb.text(16 * scale, (72 + 20 * n as i32) * scale, chunk, 0xFFFF_FFFF, None, scale);
+        }
+    });
 }
 
 /// Runs `f` with a surface over a buffer of `w` x `h` pixels.

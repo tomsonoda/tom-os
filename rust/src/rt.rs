@@ -42,6 +42,7 @@ pub const VERSION: &str = "0.1";
 /// Reports a fatal error and stops the machine. Does not use the heap.
 pub fn halt(what: &str, details: &[u8]) -> ! {
     crate::console::capture_off();
+    crate::gfx::last_words(what, details);
     console(b"\n*** ");
     console(what.as_bytes());
     console(b": ");

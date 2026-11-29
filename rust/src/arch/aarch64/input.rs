@@ -153,3 +153,9 @@ pub fn poll() {
         }
     }
 }
+
+/// Is there a pointer whose arrow should be drawn? (Not on a phone, until
+/// its touch screen has a driver.)
+pub fn has_pointer() -> bool {
+    INPUT.with(|i| !i.devices.is_empty())
+}

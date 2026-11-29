@@ -109,3 +109,19 @@ pub fn set_mode(w: i32, h: i32) -> Option<*mut u32> {
 /// The pixels in a rectangle have changed (the adapter shows its memory
 /// as it is, so there is nothing to do).
 pub fn present(_x0: usize, _y0: usize, _x1: usize, _y1: usize) {}
+
+/// Nothing to prepare on this machine.
+pub fn early_init() {}
+
+/// The screen size, for a machine whose screen cannot change size.
+pub fn native_size() -> Option<(i32, i32)> {
+    None
+}
+
+/// Writes to the screen must be single aligned words.
+pub fn uncached() -> bool {
+    false
+}
+
+/// Start-up progress on a screen that shows nothing else yet: not needed.
+pub fn progress(_step: usize, _steps: usize) {}

@@ -144,8 +144,17 @@ pub fn stop() -> ! {
 
 /// Asks the virtual machine monitor for a power state (PSCI).
 fn psci(function: u64) {
+    // phones' firmware is called with smc, a hypervisor (QEMU) with hvc
+    let tree = fdt::tree();
+    let smc = tree.as_ref().and_then(|t| t.named("psci")).and_then(|n| n.property("method")).is_some_and(|m| m.starts_with(b"smc"));
     // SAFETY: a PSCI call; it takes its arguments in x0..x3
-    unsafe { asm!("hvc #0", inout("x0") function => _, out("x1") _, out("x2") _, out("x3") _, options(nomem, nostack)) };
+    unsafe {
+        if smc {
+            asm!("smc #0", inout("x0") function => _, out("x1") _, out("x2") _, out("x3") _, options(nomem, nostack));
+        } else {
+            asm!("hvc #0", inout("x0") function => _, out("x1") _, out("x2") _, out("x3") _, options(nomem, nostack));
+        }
+    }
 }
 
 pub fn poweroff() -> ! {

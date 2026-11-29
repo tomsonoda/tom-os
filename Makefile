@@ -147,6 +147,19 @@ $(BUILD)/arch/x86_64/boot.o: arch/x86_64/boot.asm
 	$(AS) -f elf64 $< -o $@
 endif
 
+# The ARM version for the Nothing Phone (3a), as an Android boot image to
+# start with `fastboot boot` (nothing is written to the phone). The boot
+# loader leaves the splash screen on; its address and size are passed on
+# the command line.
+PHONE_IMG := $(BUILD)/aarch64/tomos-nothing-phone-3a.img
+
+phone:
+	$(MAKE) ARCH=aarch64 $(PHONE_IMG)
+
+$(PHONE_IMG): $(BUILD)/aarch64/Image tools/mkbootimg.py
+	python3 tools/mkbootimg.py --kernel $(BUILD)/aarch64/Image \
+	    --cmdline "fb=0xe3940000 res=1080x2392 stride=4320" -o $@
+
 # The browser version: the kernel compiled to WebAssembly, next to the page
 # that is its machine (web/). Needs wasm-opt from Binaryen (apt/brew install
 # binaryen) for the "asyncify" step that lets the kernel switch threads and
@@ -189,6 +202,8 @@ test: $(KERNEL)
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/ime_test.py
 ifeq ($(ARCH),x86_64)
 	python3 tests/sound_test.py
+else
+	python3 tests/native_phone_test.py
 endif
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/gateway_test.py
 
@@ -217,4 +232,4 @@ test-iso: $(ISO)
 clean:
 	rm -rf $(BUILD) rust/target
 
-.PHONY: web run-web test-web all run run-gui run-vga test iso run-iso test-iso clean
+.PHONY: phone web run-web test-web all run run-gui run-vga test iso run-iso test-iso clean

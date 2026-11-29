@@ -11,6 +11,7 @@ SECTIONS
         KEEP(*(.text.boot.a))
         QUAD(__kernel_end)      /* image size, in the image header */
         KEEP(*(.text.boot.b))
+        KEEP(*(.text.boot.c))
         *(.text .text.*)
     }
     .rodata : ALIGN(4096) {
@@ -37,6 +38,12 @@ SECTIONS
         . = ALIGN(4096);
         __page_table = .;
         . += 4096;
+        __page_table_kernel = .; /* 2 MiB pieces of the GiB the kernel is in */
+        . += 4096;
+        __page_pool = .;        /* more such tables (mmio.rs) */
+        . += 16 * 4096;
+        __dtb_copy = .;         /* the device tree, copied at start-up */
+        . += 0x200000;
         . += 0x200000;          /* the boot thread's stack */
         __stack_top = .;
         __bss_end = .;
