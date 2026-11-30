@@ -51,3 +51,9 @@ pub fn poll() {
 pub fn has_pointer() -> bool {
     true
 }
+
+/// Should a keyboard be shown on the screen? (Where there is a touch
+/// screen and no keys.)
+pub fn wants_keyboard() -> bool {
+    false
+}

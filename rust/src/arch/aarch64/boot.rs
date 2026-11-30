@@ -252,9 +252,11 @@ struct Machine {
     banks: [(usize, usize); 32],
     count: usize,
     framebuffer: Option<Framebuffer>,
+    /// the memory given to the heap: (address, size)
+    heap: (usize, usize),
 }
 
-static mut MACHINE: Machine = Machine { banks: [(0, 0); 32], count: 0, framebuffer: None };
+static mut MACHINE: Machine = Machine { banks: [(0, 0); 32], count: 0, framebuffer: None, heap: (0, 0) };
 
 fn machine() -> &'static Machine {
     // SAFETY: written only by `info`, before anything reads it
@@ -270,6 +272,11 @@ pub fn banks() -> &'static [(usize, usize)] {
 
 pub fn framebuffer() -> Option<Framebuffer> {
     machine().framebuffer
+}
+
+/// The memory given to the heap: (address, size).
+pub fn heap() -> (usize, usize) {
+    machine().heap
 }
 
 /// The value of `key=...` on the command line.
@@ -378,6 +385,7 @@ pub unsafe fn info(device_tree: usize) -> Info {
     (base, len) = (start, end.saturating_sub(start));
     // SAFETY: memory, according to the boot loader
     unsafe { mmio::map_memory(base, len) };
+    m.heap = (base, len);
     Info { heap_base: base, heap_len: len, command_line }
 }
 

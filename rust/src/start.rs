@@ -66,5 +66,11 @@ pub fn main(boot_arg: usize) -> ! {
         "not found"
     };
     kprint!("{memory} MiB memory, network {network}. Type /help for commands.\n\n{}", ui::END);
+    // a phone has no other place to say how its touch screen's start went:
+    // a note on the home screen (which hides the lines above)
+    #[cfg(target_arch = "aarch64")]
+    if let Some(report) = crate::arch::input::touch_report() {
+        kprint!("{}{report}\n{}", ui::NOTE, ui::END);
+    }
     shell::run()
 }

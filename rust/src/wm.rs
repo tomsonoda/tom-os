@@ -142,9 +142,85 @@ struct Window {
     last_flip: u64,
 }
 
+// ------------------------------------------------- on-screen keyboard
+// For machines with a touch screen and no keys (a phone started without
+// Android). It sits above the home bar in the full-screen layout and types
+// by pressing the keys of a PC keyboard, so that everything a keyboard
+// does (shift, the input method) works the same.
+
+const OSK_ROW: i32 = 40;
+const OSK_H: i32 = 5 * OSK_ROW + 8;
+const SC_SHIFT: u8 = 0x2A;
+
+#[derive(Clone, Copy, PartialEq)]
+enum OskAct {
+    /// presses the key with this scancode, with shift held or not
+    Key(u8, bool),
+    /// capitals and back
+    Shift,
+    /// signs and back
+    Signs,
+}
+
+#[derive(Clone, Copy)]
+struct OskKey {
+    label: &'static str,
+    act: OskAct,
+    /// width in halves of a tenth of the screen
+    halves: i32,
+}
+
+/// The five rows of a layer: 0 letters, 1 capitals, 2 signs.
+fn osk_rows(layer: i32) -> [Vec<OskKey>; 5] {
+    // one key per character of `labels`, with the scancodes `codes`
+    let keys = |labels: &'static str, codes: &[u8], shift: &[bool]| -> Vec<OskKey> {
+        (0..labels.len())
+            .map(|i| OskKey { label: &labels[i..i + 1], act: OskAct::Key(codes[i], shift[i % shift.len()]), halves: 2 })
+            .collect()
+    };
+    let wide = |label: &'static str, act: OskAct, halves: i32| OskKey { label, act, halves };
+    let run = |first: u8, n: u8| (first..first + n).collect::<Vec<u8>>();
+    let (digits, top, middle, bottom) = (run(0x02, 10), run(0x10, 10), run(0x1E, 9), run(0x2C, 7));
+    let space = wide("", OskAct::Key(0x39, false), 8);
+    let enter = wide("enter", OskAct::Key(0x1C, false), 5);
+    let back = wide("<-", OskAct::Key(0x0E, false), 3);
+    let shift = wide("shift", OskAct::Shift, 3);
+    let mut rows = [keys("1234567890", &digits, &[false]), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    match layer {
+        2 => {
+            rows[1] = keys("!@#$%^&*()", &digits, &[true]);
+            rows[2] = keys("`~[]{}\\|=+", &[0x29, 0x29, 0x1A, 0x1B, 0x1A, 0x1B, 0x2B, 0x2B, 0x0D, 0x0D], &[false, true, false, false, true, true, false, true, false, true]);
+            rows[3].push(wide("tab", OskAct::Key(0x0F, false), 3));
+            rows[3].extend(keys(";:'\"<>?", &[0x27, 0x27, 0x28, 0x28, 0x33, 0x34, 0x35], &[false, true, false, true, true, true, true]));
+            rows[3].push(back);
+            rows[4] = [wide("abc", OskAct::Signs, 3), wide("_", OskAct::Key(0x0C, true), 2), space, wide(",", OskAct::Key(0x33, false), 2), enter].into();
+        }
+        _ => {
+            let up = layer == 1;
+            rows[1] = keys(if up { "QWERTYUIOP" } else { "qwertyuiop" }, &top, &[up]);
+            rows[2] = keys(if up { "ASDFGHJKL" } else { "asdfghjkl" }, &middle, &[up]);
+            rows[2].push(wide(if up { "_" } else { "-" }, OskAct::Key(0x0C, up), 2));
+            rows[3].push(shift);
+            rows[3].extend(keys(if up { "ZXCVBNM" } else { "zxcvbnm" }, &bottom, &[up]));
+            rows[3].push(back);
+            let (slash, dot) = if up { (wide("?", OskAct::Key(0x35, true), 2), wide(",", OskAct::Key(0x33, false), 2)) } else { (wide("/", OskAct::Key(0x35, false), 2), wide(".", OskAct::Key(0x34, false), 2)) };
+            rows[4] = [wide("#+=", OskAct::Signs, 3), slash, space, dot, enter].into();
+        }
+    }
+    rows
+}
+
 struct Wm {
     active: bool,
     layout: i32,
+    /// the on-screen keyboard: wanted on this machine, its layer, the key
+    /// presses (scancode, down) it has made and not yet passed on, whether
+    /// the pointer went down on it, and the key shown as pressed
+    osk: bool,
+    osk_layer: i32,
+    osk_out: Vec<(u8, bool)>,
+    osk_held: bool,
+    osk_lit: Option<(i32, i32)>,
     /// composed image at 1/scale size, copied to the framebuffer
     shadow: Vec<u32>,
     sw: i32,
@@ -216,6 +292,11 @@ struct Wm {
 static WM: KCell<Wm> = KCell::new(Wm {
     active: false,
     layout: LAYOUT_FULL,
+    osk: false,
+    osk_layer: 0,
+    osk_out: Vec::new(),
+    osk_held: false,
+    osk_lit: None,
     shadow: Vec::new(),
     sw: 0,
     sh: 0,
@@ -331,7 +412,75 @@ impl Wm {
     }
 
     fn area_h(&self) -> i32 {
-        self.sh - STATUS_H - BAR_H
+        self.sh - STATUS_H - BAR_H - if self.osk_shown() { OSK_H } else { 0 }
+    }
+
+    fn osk_shown(&self) -> bool {
+        self.osk && self.layout == LAYOUT_FULL
+    }
+
+    fn osk_y(&self) -> i32 {
+        self.sh - BAR_H - OSK_H
+    }
+
+    /// The keys of the current layer with their places: (row, index in
+    /// the row, x, y, width, key).
+    fn osk_keys(&self) -> Vec<(i32, i32, i32, i32, i32, OskKey)> {
+        let mut out = Vec::new();
+        for (r, row) in osk_rows(self.osk_layer).iter().enumerate() {
+            let mut halves = 0;
+            for (i, &key) in row.iter().enumerate() {
+                let (x0, x1) = (halves * self.sw / 20, (halves + key.halves) * self.sw / 20);
+                out.push((r as i32, i as i32, x0, self.osk_y() + 4 + r as i32 * OSK_ROW, x1 - x0, key));
+                halves += key.halves;
+            }
+        }
+        out
+    }
+
+    fn draw_osk(&self, s: &mut Surface) {
+        let y = self.osk_y();
+        s.fill(0, y, self.sw, OSK_H, COL_OVERVIEW);
+        s.fill(0, y, self.sw, 1, COL_BAR_LINE);
+        for (r, i, x, y, w, key) in self.osk_keys() {
+            let on = match key.act {
+                OskAct::Shift => self.osk_layer == 1,
+                OskAct::Signs => self.osk_layer == 2,
+                OskAct::Key(..) => false,
+            };
+            let lit = self.osk_lit == Some((r, i));
+            let color = if lit { COL_BAR_DIM } else if on { COL_ACCENT } else { 0xFFFFFF };
+            s.round(x + 2, y + 3, w - 4, OSK_ROW - 6, 6, color);
+            let text = if on || lit { 0xFFFFFF } else { COL_BAR_TEXT };
+            text_at(s, x + (w - key.label.len() as i32 * CELL_W) / 2, y + (OSK_ROW - CELL_H) / 2, key.label, text);
+        }
+    }
+
+    /// The pointer went down on the keyboard at (x, y).
+    fn osk_press(&mut self, x: i32, y: i32) {
+        let hit = self.osk_keys().into_iter().find(|&(_, _, kx, ky, w, _)| x >= kx && x < kx + w && y >= ky && y < ky + OSK_ROW);
+        let Some((r, i, _, _, _, key)) = hit else { return };
+        self.osk_lit = Some((r, i));
+        match key.act {
+            OskAct::Shift => self.osk_layer = if self.osk_layer == 1 { 0 } else { 1 },
+            OskAct::Signs => self.osk_layer = if self.osk_layer == 2 { 0 } else { 2 },
+            OskAct::Key(code, shift) => {
+                if shift {
+                    self.osk_out.push((SC_SHIFT, true));
+                }
+                self.osk_out.extend([(code, true), (code, false)]);
+                if shift {
+                    self.osk_out.push((SC_SHIFT, false));
+                }
+                if self.osk_layer == 1 {
+                    self.osk_layer = 0; // capitals are for one letter
+                }
+            }
+        }
+        if !matches!(key.act, OskAct::Key(..)) {
+            self.osk_lit = None; // the layer has changed under it
+        }
+        self.damage(0, self.osk_y(), self.sw, OSK_H);
     }
 
     /// The largest canvas an app can use.
@@ -943,6 +1092,9 @@ impl Wm {
                 s.fill(if off < 0 { self.sw + off } else { 0 }, self.area_y(), off.abs(), self.area_h(), COL_OVERVIEW);
             }
         }
+        if self.osk_shown() {
+            self.draw_osk(s);
+        }
         self.draw_home_bar(s);
     }
 
@@ -1306,6 +1458,23 @@ impl Wm {
     }
 
     fn pointer_full(&mut self, buttons: i32, pressed: i32, released: i32) {
+        if self.osk_shown() {
+            let (mx, my) = (self.mouse_x, self.mouse_y);
+            if pressed & 1 != 0 && my >= self.osk_y() && my < self.osk_y() + OSK_H {
+                self.osk_held = true;
+                self.osk_press(mx, my);
+                return;
+            }
+            if self.osk_held {
+                // until it is lifted, the pointer belongs to the keyboard
+                if buttons & 1 == 0 {
+                    self.osk_held = false;
+                    self.osk_lit = None;
+                    self.damage(0, self.osk_y(), self.sw, OSK_H);
+                }
+                return;
+            }
+        }
         if self.overview {
             return self.pointer_overview(buttons, pressed, released);
         }
@@ -1644,7 +1813,10 @@ pub fn init(w: i32, h: i32, scale: i32) -> bool {
     });
     if ok {
         crate::arch::input::init_pointer();
+        // a keyboard on the screen where there are no keys (or with osk=1)
+        let osk = crate::arch::input::wants_keyboard() || crate::mem::arg("osk").is_some_and(|v| v.starts_with('1'));
         WM.with(|wm| {
+            wm.osk = osk;
             wm.active = true;
             wm.damage_all();
         });
@@ -1668,7 +1840,16 @@ pub fn key(code: i32, down: bool, alt: bool, chars: Option<&[u8]>) {
 /// Relative pointer movement (PS/2 mouse).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub fn mouse(dx: i32, dy: i32, buttons: i32) {
-    WM.with(|wm| wm.pointer(wm.mouse_x.saturating_add(dx), wm.mouse_y.saturating_add(dy), buttons))
+    WM.with(|wm| wm.pointer(wm.mouse_x.saturating_add(dx), wm.mouse_y.saturating_add(dy), buttons));
+    osk_type();
+}
+
+/// Passes on the key presses the on-screen keyboard has made (not while
+/// the state is held: they come back here as keys).
+fn osk_type() {
+    for (code, down) in WM.with(|wm| core::mem::take(&mut wm.osk_out)) {
+        console::key(code, false, down);
+    }
 }
 
 /// Absolute pointer position, 0..65535 on both axes, and the wheel.
@@ -1678,7 +1859,8 @@ pub fn mouse_abs(x: i32, y: i32, buttons: i32, wheel: i32) {
         if wheel != 0 && !wm.overview && wm.focused().is_some_and(|f| wm.home_is_chat(f)) {
             home::with(|view| view.scroll_by(-wheel * 60));
         }
-    })
+    });
+    osk_type();
 }
 
 /// The input method was switched: redraw its indicator.

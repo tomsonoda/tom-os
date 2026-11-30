@@ -14,4 +14,5 @@ mod pci;
 pub mod serial;
 pub mod sound;
 pub mod thread;
+mod touch;
 pub mod virtio;
