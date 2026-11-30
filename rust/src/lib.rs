@@ -14,6 +14,7 @@ pub(crate) use arch::{cpu, sound};
 mod agent;
 mod apps;
 mod console;
+mod dhcp;
 mod fs;
 mod gfx;
 mod home;

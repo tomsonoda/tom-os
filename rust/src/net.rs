@@ -5,16 +5,20 @@
 //! it for short steps and idle in between, which is when received frames
 //! are processed.
 
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::rt::KCell;
 use crate::{cpu, mem, sched};
 use crate::tcp::Tcp;
-use crate::virtio_net::Nic;
+use crate::virtio_net::VirtioNet;
 
 const ETH_ARP: u16 = 0x0806;
 const ETH_IP: u16 = 0x0800;
+const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
+const PROTO_UDP: u8 = 17;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NetError {
@@ -37,6 +41,19 @@ impl NetError {
             NetError::Busy => "the network is busy with another request",
         }
     }
+}
+
+/// A network card.
+pub trait Card {
+    /// What it is and how it is doing, for /info.
+    fn describe(&self) -> String;
+    fn mac(&self) -> [u8; 6];
+    /// Sends one Ethernet frame given in pieces.
+    fn send(&mut self, parts: &[&[u8]]);
+    /// Copies the next received frame into `frame`; false if there is none.
+    fn receive(&mut self, frame: &mut Vec<u8>) -> bool;
+    /// Called after a round of `receive`.
+    fn receive_done(&mut self) {}
 }
 
 pub fn now() -> u64 {
@@ -96,7 +113,7 @@ pub fn parse_ip(s: &str) -> Option<u32> {
 }
 
 pub(crate) struct Net {
-    nic: Option<Nic>,
+    nic: Option<Box<dyn Card>>,
     mac: [u8; 6],
     pub ip: u32,
     gateway: u32,
@@ -240,8 +257,42 @@ impl Net {
         if get16(&p[6..]) & 0x3FFF != 0 {
             return; // fragments are not supported
         }
-        if p[9] == PROTO_TCP {
-            self.tcp_input(get32(&p[12..]), &p[header..total]);
+        let (from, data) = (get32(&p[12..]), &p[header..total]);
+        match p[9] {
+            PROTO_TCP => self.tcp_input(from, data),
+            PROTO_ICMP => self.icmp_input(from, data),
+            PROTO_UDP => self.udp_input(from, data),
+            _ => {}
+        }
+    }
+
+    /// Answers "ping".
+    fn icmp_input(&mut self, from: u32, p: &[u8]) {
+        if p.len() >= 8 && p[0] == 8 && fold(sum(0, p)) == 0 {
+            let mut reply = p.to_vec();
+            (reply[0], reply[2], reply[3]) = (0, 0, 0);
+            let check = fold(sum(0, &reply));
+            put16(&mut reply[2..], check);
+            let _ = self.ip_send(from, PROTO_ICMP, &reply, &[]);
+        }
+    }
+
+    /// The only datagrams expected are a debugger's, from the local network
+    /// (and only if the kernel was started with debug=1).
+    fn udp_input(&mut self, from: u32, p: &[u8]) {
+        if p.len() < 8 || (from ^ self.ip) & self.netmask != 0 {
+            return;
+        }
+        let (port, to, len) = (get16(p), get16(&p[2..]), get16(&p[4..]) as usize);
+        if len < 8 || len > p.len() {
+            return;
+        }
+        if let Some(answer) = crate::arch::debug_request(to, &p[8..len]) {
+            let mut h = [0u8; 8];
+            put16(&mut h[0..], to);
+            put16(&mut h[2..], port);
+            put16(&mut h[4..], 8 + answer.len() as u16);
+            let _ = self.ip_send(from, PROTO_UDP, &h, &answer);
         }
     }
 
@@ -280,6 +331,11 @@ pub fn up() -> bool {
     NET.with(|n| n.up())
 }
 
+/// What the card is and how it is doing, if there is one.
+pub fn describe() -> Option<String> {
+    NET.with(|n| n.nic.as_ref().map(|nic| nic.describe()))
+}
+
 /// The card's hardware address and our IP address, if there is a card.
 pub fn address() -> Option<([u8; 6], u32)> {
     NET.with(|n| n.up().then_some((n.mac, n.ip)))
@@ -313,7 +369,10 @@ pub fn init() {
     let ip = setting("ip", 0x0A00_020F); // 10.0.2.15
     let gateway = setting("gw", 0x0A00_0202); // 10.0.2.2
     let netmask = setting("mask", 0xFFFF_FF00);
-    let nic = Nic::find();
+    let nic = match VirtioNet::find() {
+        Some(nic) => Some(Box::new(nic) as Box<dyn Card>),
+        None => crate::arch::network_card(ip, gateway, netmask),
+    };
     NET.with(|n| {
         (n.ip, n.gateway, n.netmask) = (ip, gateway, netmask);
         if let Some(nic) = nic {

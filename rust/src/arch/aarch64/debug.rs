@@ -1,0 +1,144 @@
+//! A way for the computer at the other end of the phone's USB cable to read
+//! and write memory and to call the firmware, for writing drivers: trying
+//! something out takes no new kernel then (tools/phone_debug.py). Whoever
+//! is at the other end can do anything with it, so it is off unless the
+//! kernel's command line says debug=1, and it answers on the USB cable only.
+//!
+//! A request: "TDBG", a number (4 bytes), what to do (4 bytes), an address
+//! (8 bytes), a length (4 bytes), the width of an access (4 bytes), data.
+//! The answer: "TDBG", the number, 0 or why not (4 bytes), data. All
+//! little-endian.
+
+use alloc::vec::Vec;
+use core::arch::asm;
+
+use super::qcom;
+use crate::rt::KCell;
+
+pub const PORT: u16 = 5577;
+const MAGIC: &[u8] = b"TDBG";
+const MAX: usize = 1400;
+
+/// The last firmware call, answered again if asked again: the answer may
+/// have been lost, and the call must not be made twice.
+static LAST_CALL: KCell<(u32, Vec<u8>)> = KCell::new((0, Vec::new()));
+
+fn enabled() -> bool {
+    crate::mem::arg("debug").is_some_and(|v| v.starts_with('1'))
+}
+
+/// Calls the firmware, with the arguments in x0 to x7; returns x0 to x3.
+pub fn firmware(args: [u64; 8]) -> [u64; 4] {
+    let mut r = args;
+    let mut x6 = args[6];
+    loop {
+        let (r0, r1, r2, r3, r6);
+        // SAFETY: the caller answers for what the call does
+        unsafe {
+            asm!("smc #0",
+                inout("x0") r[0] => r0, inout("x1") args[1] => r1, inout("x2") args[2] => r2, inout("x3") args[3] => r3,
+                inout("x4") args[4] => _, inout("x5") args[5] => _, inout("x6") x6 => r6, inout("x7") args[7] => _,
+                out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _,
+                out("x15") _, out("x16") _, out("x17") _, options(nostack));
+        }
+        // 1: interrupted, to be called again to go on (Qualcomm's)
+        if r0 == 1u64 {
+            r[0] = 1;
+            x6 = r6;
+            continue;
+        }
+        return [r0, r1, r2, r3];
+    }
+}
+
+fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Result<Vec<u8>, u32> {
+    let aligned = matches!(width, 1 | 2 | 4 | 8) && address % width == 0;
+    let mut out = Vec::new();
+    match what {
+        // read
+        1 if aligned && len <= MAX && len % width == 0 => {
+            for at in (address..address + len).step_by(width) {
+                // SAFETY: the other end answers for the address
+                unsafe {
+                    match width {
+                        1 => out.push((at as *const u8).read_volatile()),
+                        2 => out.extend((at as *const u16).read_volatile().to_le_bytes()),
+                        4 => out.extend((at as *const u32).read_volatile().to_le_bytes()),
+                        _ => out.extend((at as *const u64).read_volatile().to_le_bytes()),
+                    }
+                }
+            }
+        }
+        // write
+        2 if aligned && data.len() % width == 0 => {
+            for (i, b) in data.chunks_exact(width).enumerate() {
+                let at = address + i * width;
+                let value = b.iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
+                // SAFETY: as above
+                unsafe {
+                    match width {
+                        1 => (at as *mut u8).write_volatile(value as u8),
+                        2 => (at as *mut u16).write_volatile(value as u16),
+                        4 => (at as *mut u32).write_volatile(value as u32),
+                        _ => (at as *mut u64).write_volatile(value),
+                    }
+                }
+            }
+            // SAFETY: waits for the above
+            unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        }
+        // call the firmware
+        3 if data.len() == 64 => {
+            let args = core::array::from_fn(|i| u64::from_le_bytes(core::array::from_fn(|j| data[8 * i + j])));
+            firmware(args).iter().for_each(|r| out.extend(r.to_le_bytes()));
+        }
+        // write back and drop caches
+        4 if len <= 64 << 20 => qcom::flush(address, len),
+        // zeroes
+        5 if address % 8 == 0 && len % 8 == 0 && len <= 4 << 20 => {
+            for at in (address..address + len).step_by(8) {
+                // SAFETY: as above
+                unsafe { (at as *mut u64).write_volatile(0) };
+            }
+        }
+        // a supply's or a bus's register at the power controller, by name
+        6 => out.extend(qcom::supply(data).unwrap_or(0).to_le_bytes()),
+        // a request to the power controller
+        7 => {
+            let ok = qcom::power_request(address as u32, len as u32);
+            out.push(ok as u8);
+        }
+        // memory for tries: where it is
+        8 => {
+            let at = qcom::low_memory(0x8_0000, 0x10_0000).unwrap_or(0);
+            out.extend((at as u64).to_le_bytes());
+        }
+        _ => return Err(1),
+    }
+    Ok(out)
+}
+
+/// Handles a request; returns the answer, if it was one.
+pub fn request(p: &[u8]) -> Option<Vec<u8>> {
+    if p.len() < 28 || &p[..4] != MAGIC || !enabled() {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
+    let (number, what) = (word(4), word(8));
+    let address = word(12) as usize | (word(16) as usize) << 32;
+    if what == 3 {
+        let again = LAST_CALL.with(|c| (c.0 == number).then(|| c.1.clone()));
+        if again.is_some() {
+            return again;
+        }
+    }
+    let result = act(what, address, word(20) as usize, word(24) as usize, &p[28..]);
+    let mut answer = MAGIC.to_vec();
+    answer.extend(number.to_le_bytes());
+    answer.extend(result.as_ref().err().unwrap_or(&0).to_le_bytes());
+    answer.extend(result.unwrap_or_default());
+    if what == 3 {
+        LAST_CALL.with(|c| *c = (number, answer.clone()));
+    }
+    Some(answer)
+}

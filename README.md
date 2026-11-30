@@ -119,7 +119,7 @@ The script has been tried on Linux with the same QEMU options, not on a phone: e
 
 **Natively on the Nothing Phone (3a)** (experimental): tom-os instead of Android, started with `fastboot boot`, which writes nothing to the phone: holding the power button until it restarts brings Android back.
 
-What works so far, tried on the phone: tom-os starts and shows its home screen on the phone's own display (it draws into the framebuffer the boot loader leaves on), the touch screen works, and a keyboard on the screen types into the shell and into apps. There is no network yet, so the built-in commands work but asking for an app does not. The CPU does not sleep between events yet, so the phone gets warm. A band at the bottom of the screen fills up during start-up, and a fatal error shows a red screen with the message, because a phone has no serial port to report on.
+What works so far, tried on the phone: tom-os starts and shows its home screen on the phone's own display (it draws into the framebuffer the boot loader leaves on), the touch screen works, and a keyboard on the screen types into the shell and into apps. Dragging scrolls the conversation. The network is the USB cable: the phone appears as a network card (CDC Ethernet) of the computer it is plugged into, so the computer runs the LLM gateway (step 3). There is no Wi-Fi yet, and apps are kept in memory only. The CPU does not sleep between events yet, so the phone gets warm. A band at the bottom of the screen fills up during start-up, and a fatal error shows a red screen with the message, because a phone has no serial port to report on.
 
 1. Unlock the boot loader. This erases everything on the phone. Before doing it, download the firmware matching the phone's current Nothing OS build from the community [Nothing OS Firmware Archive](https://spike0en.github.io/nothing_archive/docs/firmware), to be able to restore the phone later. In Android: Settings -> About phone -> tap the build number 7 times; Settings -> System -> Developer options -> turn on "OEM unlocking" and "USB debugging". Then, with the phone connected to a computer that has the Android platform tools (`brew install android-platform-tools` on a Mac):
 
@@ -137,11 +137,21 @@ What works so far, tried on the phone: tom-os starts and shows its home screen o
 
    `make phone` builds the same image (`build/aarch64/tomos-nothing-phone-3a.img`).
 
-3. To go back to Android, hold the power button until the phone restarts. To restore it completely and lock the boot loader again, flash the stock firmware first (see the archive's guides) and only then run `fastboot flashing lock`; locking a phone that is not fully stock can make it unbootable.
+3. With the cable connected, the computer gets the address 10.0.2.2 from the phone (a Mac may ask whether to allow the accessory). Run the gateway there, so that the phone can reach it:
+
+   ```sh
+   python3 tools/claude_gateway.py --bind 10.0.2.2
+   ```
+
+   `/info` on the phone shows the state of the cable.
+
+4. To go back to Android, hold the power button until the phone restarts. To restore it completely and lock the boot loader again, flash the stock firmware first (see the archive's guides) and only then run `fastboot flashing lock`; locking a phone that is not fully stock can make it unbootable.
 
 Facts this relies on (found to hold on a phone with Nothing OS build B4.1-260928-1204): the boot loader accepts an unsigned image with `fastboot boot`, enters the kernel at EL1 with the MMU off, passes its device tree in `x0`, and leaves the splash screen at `0xe3940000`, 1080x2392, 4 bytes per pixel. To avoid resetting the phone, tom-os maps only the memory the boot loader lists (the firmware's own memory is not in that list) and never touches anything else. `tests/native_phone_test.py` imitates this start in QEMU.
 
 The touch screen (`rust/src/arch/aarch64/touch.rs`) is a FocalTech FT3683G on an SPI bus of the Qualcomm chip. Getting to it takes more than the bus: the controller's two power supplies are switched on through the power controller (RPMh); the firmware has closed the bus's queues to the CPU, so bytes go through the chip's DMA engine for serial engines (GSI); and the unit in front of memory (the SMMU) restarts the phone when a device it has no entry for touches memory, so both the DMA engine and the serial engines get an entry and a translation table that maps two pages for them. The on-screen keyboard is in the window manager and is tested in QEMU (`tests/osk_test.py`, with `osk=1`).
+
+The USB port (`usb.rs`) is a DWC3 controller the boot loader leaves powered and stopped; its accesses to memory go through the translation the boot loader set up for it, which lets them through as they are. `make phone-debug` makes an image in which the computer at the other end of the cable can read and write the phone's memory and call its firmware (`debug.rs`, `tools/phone_debug.py`), for writing drivers. Whoever is at the other end of the cable then controls the phone, so it is off in the ordinary image.
 
 Running the ARM kernel at full speed needs the Android Virtualization Framework, which only some devices offer for custom virtual machines; the kernel supports that kind of machine (`DEVICES=pci` above) but has not been tried there.
 

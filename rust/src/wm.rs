@@ -34,6 +34,8 @@ const BORDER: i32 = 1;
 // full-screen layout
 const STATUS_H: i32 = 24;
 const BAR_H: i32 = 28;
+/// a press that has moved less than this is a click
+const TAP: i32 = 24;
 const ARROW_W: i32 = 40;
 
 const COL_DESKTOP: u32 = 0x1F4E5F;
@@ -271,6 +273,9 @@ struct Wm {
     vbehind: Option<Id>,
     vnext: Option<Id>,
 
+    /// the chat is being dragged: where the pointer was
+    chat_drag: Option<i32>,
+
     // full-screen layout: the card view of running apps
     overview: bool,
     /// index (among apps) of the card in the middle
@@ -331,6 +336,7 @@ static WM: KCell<Wm> = KCell::new(Wm {
     vtop: None,
     vbehind: None,
     vnext: None,
+    chat_drag: None,
     overview: false,
     ov_sel: 0,
     ov_scroll: 0,
@@ -1526,8 +1532,8 @@ impl Wm {
                 return;
             }
             self.gesture = false;
-            if dx > -5 && dx < 5 && up < 5 {
-                // a click
+            if dx.abs() < TAP && up < TAP {
+                // a click, or a tap: a finger is not as steady as a mouse
                 self.slide_off = 0;
                 if at_home { self.enter_overview() } else { self.go_home() }
             } else if at_home {
@@ -1542,6 +1548,12 @@ impl Wm {
         }
         let in_area = my >= self.area_y() && my < self.area_y() + self.area_h();
         if let Some(tty) = f.filter(|&f| self.home_is_chat(f)).and_then(|f| self.win(f)).map(|w| w.tty) {
+            // dragging moves the text along
+            if buttons & 1 == 0 {
+                self.chat_drag = None;
+            } else if let Some(last) = self.chat_drag.replace(my).filter(|&last| !click && last != my) {
+                home::with(|view| view.scroll_by(my - last));
+            }
             if click && in_area {
                 if let Some(typed) = home::with(|view| view.click(mx, my - self.area_y())).flatten() {
                     console::tty_input(tty, &typed);

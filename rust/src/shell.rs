@@ -53,7 +53,8 @@ fn cmd_info() {
     if let Some((mac, ip)) = net::address() {
         let [a, b, c, d, e, f] = mac;
         kprint!(
-            "network: virtio-net {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {}.{}.{}.{}\n",
+            "network: {} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {}.{}.{}.{}\n",
+            net::describe().unwrap_or_default(),
             ip >> 24,
             (ip >> 16) & 255,
             (ip >> 8) & 255,

@@ -28,11 +28,11 @@
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::format;
 use alloc::string::String;
-use core::arch::asm;
 use core::fmt::Write;
 
+use super::fdt;
 use super::mmio::Registers;
-use super::{boot, fdt};
+use super::qcom::{self, GATE, flush, power_request, supply, wait_for, wait_ms};
 use crate::cpu;
 use crate::rt::KCell;
 
@@ -43,46 +43,15 @@ const ENGINE: usize = 0xA8_0000;
 /// used here (number 1 of those the main CPUs' system may use), placed so
 /// that the offsets are those of Linux's driver (gpi.c)
 const DMA: usize = 0xA0_0000 - 0x1_0000 + 0x4000;
-/// the unit that decides which memory devices may reach (an ARM SMMU),
-/// and the number the DMA engine goes by there
-const GATE: usize = 0x1500_0000;
+/// the number the DMA engine goes by at the unit in front of memory
 const DMA_STREAM: u32 = 0x576;
 /// ... and the number the serial engines go by: the DMA engine reads its
 /// lists itself, but has the serial engine move the bytes of a transfer
 const ENGINE_STREAM: u32 = 0x563;
 const PINS: usize = 0xF10_0000;
-/// the power controller's command slots that belong to the main CPUs' system
-const POWER: usize = 0x17A2_0000;
-const POWER_SLOTS: usize = 0xD00;
-/// the list of what the power controller can switch, left in memory by the firmware
-const POWER_LIST: usize = 0x81C6_0000;
 
 const PIN_NEWS: usize = 19;
 const PIN_RESET: usize = 20;
-
-fn wait_ms(ms: u64) {
-    let end = cpu::time_ms() + ms;
-    while cpu::time_ms() < end {
-        core::hint::spin_loop();
-    }
-}
-
-/// Waits until `done()` holds, `ms` at most (and at least a few thousand
-/// tries, should the clock not move).
-fn wait_for(ms: u64, mut done: impl FnMut() -> bool) -> bool {
-    let end = cpu::time_ms() + ms;
-    let mut tries = 0u32;
-    loop {
-        if done() {
-            return true;
-        }
-        tries += 1;
-        if cpu::time_ms() > end && tries > 10_000 {
-            return false;
-        }
-        core::hint::spin_loop();
-    }
-}
 
 // ---------------------------------------------------------------- clocks
 
@@ -327,36 +296,6 @@ const SHARED: usize = 8192 + 3 * 4096;
 /// such memory for it, too)
 const ENGINE_ADDRESS: usize = 0x10_0000;
 
-/// Writes what the caches hold of `addr..addr + len` to memory and makes
-/// them forget it: the DMA engine reads and writes memory itself.
-fn flush(addr: usize, len: usize) {
-    let mut line = addr & !63;
-    while line < addr + len {
-        // SAFETY: cleans and drops a cache line; changes no data
-        unsafe { asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags)) };
-        line += 64;
-    }
-    // SAFETY: waits for the above
-    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
-}
-
-/// Memory below 4 GiB for the DMA engine, which cannot reach higher (as
-/// far as has been seen: with memory above, it read nothing, or the phone
-/// restarted), while the heap is wherever most memory is. The boot loader
-/// keeps a region for its screen that is larger than the screen needs:
-/// the first 2 MiB boundary after the pixels, if that is inside the
-/// region and not in the heap.
-fn low_memory() -> Option<usize> {
-    const PIECE: usize = 2 << 20;
-    let fb = boot::framebuffer()?;
-    let (region, size) = fdt::tree()?.named("splash_region")?.reg(0)?;
-    let block = (fb.base + fb.stride * fb.height).div_ceil(PIECE) * PIECE;
-    let (heap, heap_size) = boot::heap();
-    let inside = fb.base >= region && block + SHARED <= region + size && block + SHARED <= 1 << 32;
-    let in_heap = block < heap + heap_size && heap < block + SHARED;
-    (inside && !in_heap).then_some(block)
-}
-
 struct Dma {
     r: Registers,
     /// the shared memory, and whether it is in the heap (and so behind
@@ -382,96 +321,6 @@ struct Dma {
     events: (u32, u32),
 }
 
-/// Lets the DMA engine reach the shared memory at `block`: the unit
-/// between devices and memory (an ARM SMMU) turns away devices it has no
-/// entry for, and the firmware then restarts the phone. As Linux and
-/// Android do on this chip: an entry sends the engine to a translation of
-/// its own, whose tables (in the shared memory, at TABLES) map the pages
-/// of the shared memory at ENGINE_ADDRESS and nothing else. (An entry
-/// that says "let through" is refused by the firmware, and one that sends
-/// it to a translation that is off made the engine's first read hang.)
-/// Returns what it did, for the report, where the registers of that
-/// translation are (0 if there is none), and the address the engine has
-/// to use for the shared memory.
-fn open_gate(block: usize, cached: bool) -> (String, usize, usize) {
-    // SAFETY: the unit's registers
-    let g = unsafe { Registers::new(GATE) };
-    let (control, id0, id1, id2) = (g.read32(0), g.read32(0x20), g.read32(0x24), g.read32(0x38));
-    let (groups, banks) = ((id0 & 0xFF).min(128) as usize, (id1 & 0xFF) as usize);
-    let (shift, pages) = (if id1 >> 31 != 0 { 16 } else { 12 }, 1usize << ((id1 >> 28 & 7) + 1));
-    let mut text = format!("gate {control:#x} {groups}/{banks}");
-    if groups == 0 || banks == 0 {
-        return (text, 0, block);
-    }
-    // an entry: which device numbers (with a mask of bits not compared),
-    // and what happens to them; note the translations already in use
-    const STREAMS: [u32; 2] = [DMA_STREAM, ENGINE_STREAM];
-    let (mut free, mut used) = ([None; STREAMS.len()], 0u128);
-    for i in 0..groups {
-        let (entry, action) = (g.read32(0x800 + 4 * i), g.read32(0xC00 + 4 * i));
-        if entry >> 31 == 0 {
-            if let Some(slot) = free.iter_mut().find(|f| f.is_none()) {
-                *slot = Some(i);
-            }
-        } else if STREAMS.iter().any(|s| (entry ^ s) & !(entry >> 16) & 0x7FFF == 0) {
-            // the firmware has an entry for one of them already: leave it
-            let _ = write!(text, " has {i}:{entry:#x}:{action:#x}");
-            return (text, 0, block);
-        } else if action >> 16 & 3 == 0 {
-            used |= 1 << (action & 0x7F);
-        }
-    }
-    let (Some(_), Some(bank)) = (free[STREAMS.len() - 1], (0..banks.min(128)).find(|b| used >> b & 1 == 0)) else {
-        text.push_str(" full");
-        return (text, 0, block);
-    };
-    // The tables: three levels for addresses of 39 bits, 4 KiB pages. One
-    // entry at each of the upper levels, then one for each shared page.
-    let table = |n: usize| block + TABLES + 4096 * n;
-    let set = |n: usize, index: usize, value: u64| {
-        // SAFETY: inside the shared memory, aligned
-        unsafe { ((table(n) + 8 * index) as *mut u64).write_volatile(value) };
-    };
-    set(0, ENGINE_ADDRESS >> 30, table(1) as u64 | 3);
-    set(1, ENGINE_ADDRESS >> 21 & 0x1FF, table(2) as u64 | 3);
-    for page in 0..TABLES / 4096 {
-        // a page of memory: read and write, attributes 1 (cached),
-        // shared between CPUs, accessed, not global
-        let attributes = 3 | 1 << 2 | 1 << 6 | 3 << 8 | 1 << 10 | 1 << 11 | 1 << 54;
-        set(2, (ENGINE_ADDRESS >> 12 & 0x1FF) + page, (block + 4096 * page) as u64 | attributes);
-    }
-    if cached {
-        flush(block + TABLES, 3 * 4096);
-    }
-    // the translation's registers (as Linux's arm_smmu_write_context_bank)
-    let registers = GATE + ((pages + bank) << shift);
-    // SAFETY: the registers of translation `bank`
-    let t = unsafe { Registers::new(registers) };
-    let asid = bank as u32;
-    t.write32(0x00, 0); // off while it is set up
-    g.write32((1 << shift) + 0x800 + 4 * bank, 1); // tables of the 64-bit kind
-    g.write32((1 << shift) + 4 * bank, 1 << 16 | 3 << 8 | 0xF << 12 | asid << 24); // stage 1 only
-    t.write32(0x10, (id2 >> 4 & 0xF).min(5)); // as wide addresses out as the unit has
-    t.write32(0x30, 25 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 23); // 39 bits in, cached walks, no upper half
-    t.write32(0x20, table(0) as u32);
-    t.write32(0x24, (table(0) as u64 >> 32) as u32 | asid << 16);
-    t.write32(0x28, 0);
-    t.write32(0x2C, asid << 16);
-    t.write32(0x38, 0x04_FF_44); // attributes 0: uncached, 1: cached, 2: device
-    t.write32(0x3C, 0);
-    t.write32(0x610, asid); // forget anything cached for it
-    t.write32(0x7F0, 0);
-    wait_for(10, || t.read32(0x7F4) & 1 == 0);
-    t.write32(0x00, 1 | 1 << 1 | 1 << 2 | 1 << 5 | 1 << 12); // on; faults answered with an error
-    let _ = write!(text, " bank {bank} {:#x} entries", t.read32(0));
-    for (i, stream) in free.into_iter().flatten().zip(STREAMS) {
-        g.write32(0xC00 + 4 * i, bank as u32);
-        g.write32(0x800 + 4 * i, 1 << 31 | stream);
-        let _ = write!(text, " {i}:{:#x}", g.read32(0xC00 + 4 * i));
-    }
-    (text, registers, ENGINE_ADDRESS)
-}
-
 impl Dma {
     /// The state of a channel or of the events, from its first register.
     fn state(&self, register: usize) -> u32 {
@@ -494,7 +343,7 @@ impl Dma {
     /// Sets up the events and the two channels for serial engine 0 as an
     /// SPI bus, as Linux's gpi_ch_init does.
     fn start() -> Result<Dma, String> {
-        let (block, cached) = match low_memory() {
+        let (block, cached) = match qcom::low_memory(0, SHARED) {
             Some(block) => {
                 for at in (0..SHARED).step_by(4) {
                     // SAFETY: memory nothing else uses (see `low_memory`)
@@ -515,8 +364,17 @@ impl Dma {
         let r = unsafe { Registers::new(DMA) };
         let mut dma = Dma { r, block, cached, io: block, tx_at: 0, rx_at: 0, event_at: 0, event_end: EVENTS - 16, stuck: None, gate: String::new(), bank: 0, events: (0, 0) };
         dma.flush(block, SHARED);
-        let bus = bus_on();
-        (dma.gate, dma.bank, dma.io) = open_gate(block, cached);
+        let bus = qcom::bus_on("SN3");
+        (dma.gate, dma.bank, dma.io) = qcom::open_gate(&qcom::Window {
+            streams: &[DMA_STREAM, ENGINE_STREAM],
+            block,
+            size: TABLES,
+            tables: block + TABLES,
+            address: ENGINE_ADDRESS,
+            cached,
+            take: false,
+            bank: None,
+        });
         dma.gate = format!("{bus} {}", dma.gate);
         let io = dma.io;
         // its interrupts (never taken here: the registers are looked at)
@@ -679,84 +537,6 @@ impl Dma {
 }
 
 // ----------------------------------------------------------------- power
-
-/// The register of the supply `name` in the power controller's list.
-fn supply(name: &[u8]) -> Option<u32> {
-    let base = fdt::tree().and_then(|t| t.compatible("qcom,cmd-db")?.reg(0)).map_or(POWER_LIST, |r| r.0);
-    // SAFETY: the firmware's list, read byte by byte
-    let list = unsafe { Registers::new(base) };
-    let u16_at = |at: usize| list.read8(at) as usize | (list.read8(at + 1) as usize) << 8;
-    if [4, 5, 6, 7].map(|i| list.read8(i)) != [0xDB, 0x30, 0x03, 0x0C] {
-        return None;
-    }
-    // eight groups; each names where its entries of 24 bytes begin
-    // (after the 144-byte header) and how many they are
-    for group in 0..8 {
-        let header = 8 + 16 * group;
-        if u16_at(header) == 0 {
-            break;
-        }
-        let (entries, count) = (144 + u16_at(header + 2), u16_at(header + 6));
-        for i in 0..count.min(512) {
-            let entry = entries + 24 * i;
-            let same = (0..8).all(|j| list.read8(entry + j) == name.get(j).copied().unwrap_or(0));
-            if same {
-                return Some((0..4).fold(0, |v, j| v | (list.read8(entry + 16 + j) as u32) << (8 * j)));
-            }
-        }
-    }
-    None
-}
-
-/// Asks the power controller to write `value` to its register `address`,
-/// through the first command slot; true if it says it has.
-fn power_request(address: u32, value: u32) -> bool {
-    // SAFETY: the power controller's registers
-    let controller = unsafe { Registers::new(POWER) };
-    // the layout changed with version 3 of the controller
-    let v3 = controller.read32(0) >> 16 & 0xFF >= 3;
-    let (control, enable, message) = if v3 { (0x24, 0x2C, 0x34) } else { (0x14, 0x1C, 0x30) };
-    let slot = controller.at(POWER_SLOTS);
-    let clear = || {
-        let c = slot.read32(control) & !(1 << 24);
-        slot.write32(control, c);
-        slot.write32(control, c & !(1 << 16));
-    };
-    clear();
-    slot.write32(message, 8 | 1 << 8 | 1 << 16); // a write, to be answered
-    slot.write32(message + 4, address);
-    slot.write32(message + 8, value);
-    slot.write32(enable, 1);
-    slot.write32(control, 1 << 16);
-    slot.write32(control, 1 << 16 | 1 << 24); // go
-    let answered = wait_for(100, || slot.read32(message + 12) & 1 << 16 != 0 || slot.read32(4) & 1 != 0);
-    slot.write32(enable, 0);
-    slot.write32(8, 1);
-    clear();
-    answered
-}
-
-/// Asks for the buses between the DMA engine and memory to be clocked:
-/// the firmware switches off those nobody has asked for, and a device
-/// that then uses one hangs (and the phone restarts). The serial engines'
-/// way to memory is the bus the power controller calls "SN3"; a request
-/// says how much is wanted of it, here as much as can be said. Returns
-/// what happened, for the report.
-fn bus_on() -> String {
-    const COMMIT: u32 = 1 << 30;
-    const VALID: u32 = 1 << 29;
-    let mut text = String::from("bus");
-    for name in [&b"SN3"[..]] {
-        let word = core::str::from_utf8(name).unwrap_or("?");
-        let answer = match supply(name) {
-            Some(address) if power_request(address, COMMIT | VALID | 0x3FFF << 14 | 0x3FFF) => "on",
-            Some(_) => "no answer",
-            None => "unknown",
-        };
-        let _ = write!(text, " {word}:{answer}");
-    }
-    text
-}
 
 /// Switches the controller's two supplies on; says what happened.
 fn power_on(report: &mut String) {

@@ -22,7 +22,7 @@ PROMPT = boot_test.PROMPT
 W, H = (360, 800) if os.environ.get("TOMOS_ARCH") == "aarch64" else (800, 600)
 BAR_H, ROW, ROWS = 28, 40, 5
 TOP = H - BAR_H - (ROWS * ROW + 8) + 4   # of the first row of keys
-WHITE, PANEL = 0xFFFFFF, 0xDDE8E6
+WHITE, PANEL, MARK = 0xFFFFFF, 0xDDE8E6, 0x1E2B2E
 LETTERS = ["1234567890", "qwertyuiop", "asdfghjkl-"]
 
 
@@ -84,6 +84,36 @@ def main():
             vm.expect("echo: Hi! ")
             vm.expect(PROMPT)
         step("shift gives one capital, the signs layer a sign, <- deletes", capital_and_sign)
+
+        def home_bar():
+            vm.command('/lua tomos.write_file("apps/green.lua", "gfx.mode(\'green\') '
+                       'while true do gfx.clear(0x205020) gfx.flip() end")', PROMPT)
+            vm.command("/run green", "running", PROMPT)
+            scr.wait_pixel(W // 2, 100, 0x205020, "the app")
+            ptr.drag(W // 2, H - 10, W // 2 + 8, H - 18, steps=2)   # an unsteady tap
+            scr.wait_pixel(2, 100, 0xF2F6F5, "home")
+            ptr.drag(W // 2, H - 10, W // 2 - 8, H - 16, steps=2)
+            scr.wait_pixel(2, 100, PANEL, "the running apps")
+            ptr.click(W // 2, H - 10)
+            scr.wait_pixel(2, 100, 0xF2F6F5, "home again")
+        step("taps on the home bar that move a little work", home_bar)
+
+        def scroll():
+            vm.command("/info", "graphical (full screen)", PROMPT)
+            time.sleep(0.5)
+            # a wide mark above the input box says that there is newer text
+            def marked():
+                scr.grab()
+                return sum(scr.pixel(x, y) == MARK for x in range(W // 2 - 100, W // 2 + 100, 4)
+                           for y in range(TOP - 120, TOP - 60, 4)) > 100
+            assert not marked(), "at the newest text"
+            ptr.drag(W // 2, 80, W // 2, 280)
+            time.sleep(0.3)
+            assert marked(), "dragged down: older text"
+            ptr.drag(W // 2, 280, W // 2, 60)
+            time.sleep(0.3)
+            assert not marked(), "dragged up: the newest text again"
+        step("dragging the chat scrolls it", scroll)
 
         def halt():
             vm.send("/halt\n")

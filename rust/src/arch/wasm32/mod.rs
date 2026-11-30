@@ -52,3 +52,13 @@ mod js {
         pub safe fn js_llm_abort();
     }
 }
+
+/// A network card that is not virtio (this machine has none).
+pub fn network_card(_ip: u32, _peer: u32, _mask: u32) -> Option<alloc::boxed::Box<dyn crate::net::Card>> {
+    None
+}
+
+/// A debugger's datagram (there is nothing to debug this way here).
+pub fn debug_request(_port: u16, _data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    None
+}

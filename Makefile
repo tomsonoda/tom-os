@@ -160,6 +160,13 @@ $(PHONE_IMG): $(BUILD)/aarch64/Image tools/mkbootimg.py
 	python3 tools/mkbootimg.py --kernel $(BUILD)/aarch64/Image \
 	    --cmdline "fb=0xe3940000 res=1080x2392 stride=4320" -o $@
 
+# The same, with a way for the computer at the other end of the USB cable to
+# read and write the phone's memory (for writing drivers; see debug.rs).
+phone-debug: phone
+	python3 tools/mkbootimg.py --kernel $(BUILD)/aarch64/Image \
+	    --cmdline "fb=0xe3940000 res=1080x2392 stride=4320 debug=1" \
+	    -o $(BUILD)/aarch64/tomos-nothing-phone-3a-debug.img
+
 # The browser version: the kernel compiled to WebAssembly, next to the page
 # that is its machine (web/). Needs wasm-opt from Binaryen (apt/brew install
 # binaryen) for the "asyncify" step that lets the kernel switch threads and
@@ -233,4 +240,4 @@ test-iso: $(ISO)
 clean:
 	rm -rf $(BUILD) rust/target
 
-.PHONY: phone web run-web test-web all run run-gui run-vga test iso run-iso test-iso clean
+.PHONY: phone phone-debug web run-web test-web all run run-gui run-vga test iso run-iso test-iso clean
