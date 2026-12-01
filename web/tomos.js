@@ -6,6 +6,7 @@
 // The other side of this interface is rust/src/arch/wasm32.
 
 import { chat } from "./providers.js";
+import * as disk from "./disk.js";
 
 const canvas = document.getElementById("screen");
 const typing = document.getElementById("typing");
@@ -247,6 +248,12 @@ const env = {
   js_llm_status: () => (request ? request.status : 0),
   js_llm_read(out) { u8().set(request.body, out); },
   js_llm_abort() { if (request) request.abort.abort(); },
+  js_disk_blocks: disk.blocks,
+  js_disk_read(at, out, count) { disk.read(at, u8().subarray(out, out + count * disk.BLOCK), count); },
+  js_disk_write(at, data, count) { disk.write(at, u8().subarray(data, data + count * disk.BLOCK), count); },
+  js_disk_flush: disk.flush,
+  js_disk_state: disk.state,
+  js_disk_trouble: (out, max) => copyOut(disk.why(), out, max),
 };
 
 // The screen is as large as the window; on dense displays everything is
@@ -278,15 +285,29 @@ function saveSettings() {
 }
 field("save").addEventListener("click", () => dialog.close());
 dialog.addEventListener("close", saveSettings); // also when closed with Esc
+field("erase").addEventListener("click", async () => {
+  if (!confirm("Erase the apps you made, what they have saved, and these settings (keys too) from this browser? This cannot be undone.")) return;
+  try {
+    await disk.erase();
+  } catch (error) {
+    alert("Nothing was erased: " + error.message);
+    return;
+  }
+  for (const id of SAVED) localStorage.removeItem("tomos." + id);
+  dialog.removeEventListener("close", saveSettings);
+  location.reload();
+});
 
 // On the first visit the choice of model comes first, and nothing else is
 // shown until it has been made.
 if (localStorage.getItem("tomos.provider") === null) {
   field("gear").style.display = "none";
+  field("erase").style.display = "none";
   showFields();
   dialog.showModal();
   await new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
   field("gear").style.display = "";
+  field("erase").style.display = "";
 }
 
 // Installable, and usable without a connection (see sw.js). Service
@@ -294,6 +315,7 @@ if (localStorage.getItem("tomos.provider") === null) {
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 
 // ---------------------------------------------------------------- start
+await disk.open(() => { if (wake) wake(); });
 const { instance } = await WebAssembly.instantiateStreaming(fetch("tomos.wasm"), { env });
 wasm = instance.exports;
 window.tomos = { post, serial: serialInput }; // for tests

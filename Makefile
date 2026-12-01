@@ -180,13 +180,16 @@ phone-debug: phone
 # that is its machine (web/). Needs wasm-opt from Binaryen (apt/brew install
 # binaryen) for the "asyncify" step that lets the kernel switch threads and
 # wait. `make run-web` serves it on http://localhost:8000.
+# What rustc uses. (Not -all: that also lets wasm-opt write what browsers do
+# not read yet.)
+WASM_FEATURES := $(addprefix --enable-,bulk-memory sign-ext mutable-globals nontrapping-float-to-int multivalue reference-types)
 WASM := rust/target/wasm32-unknown-unknown/release/tomos_rt.wasm
 
 web: web/tomos.wasm
 
 web/tomos.wasm: $(RUST_SRCS)
 	cd rust && cargo rustc --release --target wasm32-unknown-unknown --crate-type cdylib
-	wasm-opt -all --asyncify --pass-arg=asyncify-imports@env.js_switch,env.js_wait -O2 $(WASM) -o $@
+	wasm-opt $(WASM_FEATURES) --asyncify --pass-arg=asyncify-imports@env.js_switch,env.js_wait -O2 $(WASM) -o $@
 	@ls -l $@ | awk '{printf "built %s (%d KiB)\n", $$NF, $$5 / 1024}'
 
 run-web: web

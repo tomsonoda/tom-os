@@ -8,6 +8,12 @@
 //! the page unwind the stack into a buffer and rewind it later. That is how
 //! threads are switched and how the kernel waits.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+
+use crate::snapshot::BLOCK;
+
 pub mod boot;
 pub mod cpu;
 pub mod display;
@@ -51,6 +57,15 @@ mod js {
         pub safe fn js_llm_status() -> i32;
         pub fn js_llm_read(out: *mut u8);
         pub safe fn js_llm_abort();
+        /// The size of the disk; 0 if there is none.
+        pub safe fn js_disk_blocks() -> usize;
+        pub fn js_disk_read(at: usize, out: *mut u8, count: usize);
+        pub fn js_disk_write(at: usize, data: *const u8, count: usize);
+        pub safe fn js_disk_flush();
+        /// 0: all is kept, 1: being written, 2: the last save failed.
+        pub safe fn js_disk_state() -> i32;
+        /// What went wrong; returns the length.
+        pub fn js_disk_trouble(out: *mut u8, max: usize) -> usize;
     }
 }
 
@@ -69,9 +84,59 @@ pub fn wifi(_name: &str) {
     crate::kprint!("this machine has no Wi-Fi that tom-os can use\n");
 }
 
-/// The disk to keep things on (there is none here that may be used).
-pub fn storage() -> Option<Result<alloc::boxed::Box<dyn crate::snapshot::Disk>, alloc::string::String>> {
-    None
+/// What tom-os keeps is in the browser's storage (web/disk.js).
+struct PageDisk;
+
+impl crate::snapshot::Disk for PageDisk {
+    fn blocks(&self) -> usize {
+        js::js_disk_blocks()
+    }
+    fn read(&mut self, at: usize, data: &mut [u8]) -> Result<(), String> {
+        let count = self.count(at, data.len())?;
+        // SAFETY: the page writes `count` whole blocks, the length of `data`
+        unsafe { js::js_disk_read(at, data.as_mut_ptr(), count) };
+        Ok(())
+    }
+    fn write(&mut self, at: usize, data: &[u8]) -> Result<(), String> {
+        let count = self.count(at, data.len())?;
+        // SAFETY: the page copies `count` whole blocks, the length of `data`
+        unsafe { js::js_disk_write(at, data.as_ptr(), count) };
+        Ok(())
+    }
+    /// Only starts it: see `storage_wait`.
+    fn flush(&mut self) -> Result<(), String> {
+        js::js_disk_flush();
+        Ok(())
+    }
+}
+
+impl PageDisk {
+    fn count(&self, at: usize, len: usize) -> Result<usize, String> {
+        let count = len / BLOCK;
+        let inside = len % BLOCK == 0 && at.checked_add(count).is_some_and(|end| end <= js::js_disk_blocks());
+        inside.then_some(count).ok_or_else(|| String::from("outside the disk"))
+    }
+}
+
+fn storage_trouble() -> String {
+    let mut text = vec![0u8; 200];
+    // SAFETY: the page writes at most that many bytes
+    let len = unsafe { js::js_disk_trouble(text.as_mut_ptr(), text.len()) }.min(text.len());
+    crate::rt::plain_line(&text[..len])
+}
+
+/// The disk to keep things on, or why there is none.
+pub fn storage() -> Option<Result<Box<dyn crate::snapshot::Disk>, String>> {
+    Some(if js::js_disk_blocks() == 0 { Err(storage_trouble()) } else { Ok(Box::new(PageDisk)) })
+}
+
+/// Waits until the browser has kept what was written. Lets other threads
+/// run, so nothing may be borrowed.
+pub fn storage_wait() -> Result<(), String> {
+    while js::js_disk_state() == 1 {
+        crate::sched::idle();
+    }
+    if js::js_disk_state() == 2 { Err(storage_trouble()) } else { Ok(()) }
 }
 
 /// Joins the Wi-Fi network that was used last (there is none).

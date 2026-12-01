@@ -131,6 +131,126 @@ async function open(browser, url, options) {
     await desk.page.context().setOffline(false);
   });
 
+  // ------------------------------------------------------------ storage
+  // types a line into the shell (through the serial console)
+  const shell = (session, text) => session.page.evaluate((t) => { for (const b of new TextEncoder().encode(t + "\n")) window.tomos.serial.push(b); }, text);
+  // waits until a save has reached IndexedDB with `text` in it
+  const kept = (session, text) => session.until(`"${text}" to be kept`, () => session.page.evaluate((text) => new Promise((resolve) => {
+    const request = indexedDB.open("tom-os /");
+    request.onsuccess = () => {
+      const all = request.result.transaction("blocks").objectStore("blocks").getAll();
+      all.onsuccess = () => {
+        request.result.close();
+        resolve(all.result.some((bytes) => new TextDecoder("latin1").decode(bytes).includes(text)));
+      };
+    };
+  }), text));
+
+  await step("apps and what they save are still there when the page is loaded again", async () => {
+    await shell(desk, `/lua tomos.write_file("data/note/a.txt", "kept-" .. 41 + 1)`);
+    await kept(desk, "kept-42");
+    await desk.page.reload();
+    await desk.expect("tom-os 0.1");
+    await shell(desk, "/apps");
+    await desk.expect("apps/balls/main.lua");
+    await shell(desk, "/cat data/note/a.txt");
+    await desk.expect("kept-42");
+    await shell(desk, "/info");
+    await desk.expect("of 31 MiB");
+  });
+  await step("also after a new version of a file, and without what was deleted", async () => {
+    for (let i = 0; i < 4; i++) {
+      await shell(desk, `/lua tomos.write_file("data/note/a.txt", "again-" .. ${i}) tomos.write_file("data/note/b.txt", "b" .. ${i})`);
+      await kept(desk, "again-" + i);
+    }
+    await shell(desk, `/lua os.remove("data/note/b.txt") tomos.write_file("data/note/c.txt", "after-" .. "removal")`);
+    await kept(desk, "after-removal");
+    await desk.page.reload();
+    await desk.expect("tom-os 0.1");
+    await shell(desk, "/cat data/note/a.txt");
+    await desk.expect("again-3");
+    await shell(desk, `/lua print("b:" .. tostring(tomos.read_file("data/note/b.txt")))`);
+    await desk.expect("b:nil");
+  });
+  await step("/reboot saves what has just been made", async () => {
+    await shell(desk, `/lua tomos.write_file("data/note/d.txt", "just-" .. "now")`);
+    await shell(desk, "/reboot");
+    await desk.expect("tom-os 0.1");
+    await shell(desk, "/cat data/note/d.txt");
+    await desk.expect("just-now");
+  });
+  await step("a save that fails is reported, keeps nothing by halves and is tried again", async () => {
+    await desk.page.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      let n = 0;
+      IDBObjectStore.prototype.put = function (...args) {
+        if (++n >= 2) throw new DOMException("no room", "QuotaExceededError");
+        return put.apply(this, args);
+      };
+      window.restorePut = () => { IDBObjectStore.prototype.put = put; };
+    });
+    await shell(desk, `/lua tomos.write_file("data/note/e.txt", ("e"):rep(9000))`);
+    await desk.page.waitForTimeout(2500);
+    await shell(desk, "/info");
+    await desk.expect("not saved (no room)");
+    await desk.page.evaluate(() => window.restorePut());
+    await kept(desk, "eeeeeeeeeeeeeeee");
+    await shell(desk, "/info");
+    await desk.expect("of 31 MiB");
+    await desk.page.reload();
+    await desk.expect("tom-os 0.1");
+    await shell(desk, `/lua print("e:" .. #tomos.read_file("data/note/e.txt"))`);
+    await desk.expect("e:9000");
+    await shell(desk, "/cat data/note/d.txt");
+    await desk.expect("just-now");
+  });
+  await step("a page that is gone in the middle of a save leaves the one before", async () => {
+    await shell(desk, `/lua tomos.write_file("data/note/f.txt", "before")`);
+    await kept(desk, "before");
+    await desk.page.evaluate(() => {
+      // the transaction never finishes: the page goes first
+      IDBObjectStore.prototype.put = function () {
+        const spin = () => { this.get(0).onsuccess = spin; };
+        spin();
+      };
+    });
+    await shell(desk, `/lua tomos.write_file("data/note/f.txt", "cut" .. "-short")`);
+    await desk.page.waitForTimeout(2000);
+    await desk.page.reload();
+    await desk.expect("tom-os 0.1");
+    await shell(desk, "/cat data/note/f.txt");
+    await desk.expect("before");
+  });
+  await step("a second tab says that it saves nothing, and changes nothing", async () => {
+    const second = { page: await desk.page.context().newPage() };
+    let log = "";
+    second.page.on("console", (m) => { log += m.text() + "\n"; });
+    await second.page.goto(url);
+    await desk.until("the note", async () => log.includes("already open in another tab"));
+    await shell(second, `/lua tomos.write_file("data/note/f.txt", "from the second")`);
+    await second.page.waitForTimeout(2500);
+    await second.page.close();
+    await desk.page.reload();
+    await desk.expect("tom-os 0.1");
+    await shell(desk, "/cat data/note/f.txt");
+    await desk.expect("before");
+  });
+  await step("everything can be erased", async () => {
+    desk.page.once("dialog", (d) => d.accept());
+    await desk.page.click("#gear");
+    const loaded = desk.page.waitForEvent("load");
+    await desk.page.click("#erase");
+    await loaded;
+    await desk.page.waitForSelector("dialog[open]"); // as on the first visit
+    const keys = await desk.page.evaluate(() => Object.keys(localStorage).length);
+    if (keys) throw new Error(keys + " settings are left");
+    await desk.page.click("#save");
+    await desk.expect("tom-os 0.1");
+    await shell(desk, "/apps");
+    await shell(desk, `/lua print("left:" .. tostring(tomos.read_file("data/note/f.txt")))`);
+    await desk.expect("left:nil");
+  });
+
   const phone = await open(browser, url, devices["Pixel 7"]);
   await step("starts at phone size, drawn at the display's density", async () => {
     await phone.page.click("#save");

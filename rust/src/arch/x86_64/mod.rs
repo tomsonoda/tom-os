@@ -35,3 +35,8 @@ pub fn storage() -> Option<Result<alloc::boxed::Box<dyn crate::snapshot::Disk>, 
 
 /// Joins the Wi-Fi network that was used last (there is none).
 pub fn wifi_start() {}
+
+/// Waits until what was written is kept (it is, when `flush` returns).
+pub fn storage_wait() -> Result<(), alloc::string::String> {
+    Ok(())
+}
