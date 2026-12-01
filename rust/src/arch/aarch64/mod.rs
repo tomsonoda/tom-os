@@ -17,9 +17,20 @@ pub mod serial;
 pub mod sound;
 pub mod thread;
 mod touch;
+mod ufs;
 mod usb;
 pub mod virtio;
 mod wifi;
+
+/// The disk to keep things on, if there is one, or what is wrong with it.
+pub fn storage() -> Option<Result<alloc::boxed::Box<dyn crate::snapshot::Disk>, alloc::string::String>> {
+    Some(ufs::open()?.map(|u| alloc::boxed::Box::new(u) as _))
+}
+
+/// Joins the Wi-Fi network that was used last.
+pub fn wifi_start() {
+    wifi::start();
+}
 
 /// The `/wifi` command.
 pub fn wifi(name: &str) {

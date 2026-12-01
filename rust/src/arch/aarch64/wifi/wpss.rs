@@ -213,6 +213,11 @@ fn secure(command: u64, info: u64, args: [u64; 3]) -> Result<(), String> {
     if r[0] == 0 && r[1] == 0 { Ok(()) } else { Err(format!("firmware call {command}: {:#x} {:#x}", r[0], r[1])) }
 }
 
+/// Stops the firmware.
+pub fn stop() {
+    let _ = secure(6, 1, [PAS, 0, 0]);
+}
+
 /// Loads and starts the firmware.
 fn load(scratch: usize) -> Result<(), String> {
     if let Some((desc, _)) = item(Some(HOST), 478).filter(|_| item(Some(HOST), 616).is_some()) {

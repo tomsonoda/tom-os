@@ -2,7 +2,7 @@
 
 use crate::arch::display;
 use crate::rt::{self, ui};
-use crate::{console, cpu, home, kprint, mem, net, shell, sound, wm};
+use crate::{console, cpu, home, kprint, mem, net, shell, sound, store, wm};
 
 /// Graphical mode unless gui=0 was passed or no suitable display exists.
 fn start_graphics() {
@@ -72,5 +72,9 @@ pub fn main(boot_arg: usize) -> ! {
     if let Some(report) = crate::arch::input::touch_report() {
         kprint!("{}{report}\n{}", ui::NOTE, ui::END);
     }
+    if let Some(trouble) = store::init() {
+        kprint!("{}{trouble}\n{}", ui::NOTE, ui::END);
+    }
+    crate::arch::wifi_start();
     shell::run()
 }

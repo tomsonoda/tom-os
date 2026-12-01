@@ -361,6 +361,15 @@ pub fn cards() -> Vec<(String, [u8; 6], u32)> {
     NET.with(|n| n.ports.iter().rev().map(|p| (p.card.describe(), p.mac, p.ip)).collect())
 }
 
+/// Removes the card of this hardware address.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn remove_card(mac: [u8; 6]) {
+    NET.with(|n| {
+        n.ports.retain(|p| p.mac != mac);
+        n.arp = [(0, [0; 6]); 8];
+    });
+}
+
 /// Adds a card that has found out its addresses; it becomes the way to the
 /// rest of the world. One of the same hardware address is replaced.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]

@@ -150,25 +150,30 @@ $(BUILD)/arch/x86_64/boot.o: arch/x86_64/boot.asm
 endif
 
 # The ARM version for the Nothing Phone (3a), as an Android boot image to
-# start with `fastboot boot` (nothing is written to the phone). The boot
+# start with `fastboot boot` (which installs nothing on the phone). The boot
 # loader leaves the splash screen on; its address and size are passed on
 # the command line. FIRMWARE=<pack> adds the radio's firmware, for Wi-Fi: it
 # is the phone maker's, so such an image is for your own phone only
 # (tools/phone_firmware.py).
+# STORAGE=1 lets tom-os keep apps and settings in a part of the phone's
+# storage that no partition uses. It writes to the phone, and has been tried
+# on one phone only: see README.md before using it.
+STORAGE ?= 0
+PHONE_ARGS := fb=0xe3940000 res=1080x2392 stride=4320$(if $(filter 1,$(STORAGE)), storage=1)
 PHONE_IMG := $(BUILD)/aarch64/tomos-nothing-phone-3a$(if $(FIRMWARE),-wifi).img
 
 phone:
 	$(MAKE) ARCH=aarch64 $(PHONE_IMG)
 
-$(PHONE_IMG): $(BUILD)/aarch64/Image$(if $(FIRMWARE),-wifi) tools/mkbootimg.py
+$(PHONE_IMG): $(BUILD)/aarch64/Image$(if $(FIRMWARE),-wifi) tools/mkbootimg.py FORCE
 	python3 tools/mkbootimg.py --kernel $< \
-	    --cmdline "fb=0xe3940000 res=1080x2392 stride=4320" -o $@
+	    --cmdline "$(PHONE_ARGS)" -o $@
 
 # The same, with a way for the computer at the other end of the USB cable to
 # read and write the phone's memory (for writing drivers; see debug.rs).
 phone-debug: phone
 	python3 tools/mkbootimg.py --kernel $(BUILD)/aarch64/Image$(if $(FIRMWARE),-wifi) \
-	    --cmdline "fb=0xe3940000 res=1080x2392 stride=4320 debug=1" \
+	    --cmdline "$(PHONE_ARGS) debug=1" \
 	    -o $(BUILD)/aarch64/tomos-nothing-phone-3a$(if $(FIRMWARE),-wifi)-debug.img
 
 # The browser version: the kernel compiled to WebAssembly, next to the page
@@ -250,4 +255,7 @@ test-iso: $(ISO)
 clean:
 	rm -rf $(BUILD) rust/target
 
-.PHONY: phone phone-debug web run-web test-web all run run-gui run-vga test test-host iso run-iso test-iso clean
+# (for what depends on settings as well as on files)
+FORCE:
+
+.PHONY: FORCE phone phone-debug web run-web test-web all run run-gui run-vga test test-host iso run-iso test-iso clean

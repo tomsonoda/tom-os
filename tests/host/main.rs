@@ -4,5 +4,7 @@
 extern crate alloc;
 #[path = "../../rust/src/dhcp.rs"]
 mod dhcp;
+#[path = "../../rust/src/snapshot.rs"]
+mod snapshot;
 #[path = "../../rust/src/wpa.rs"]
 mod wpa;

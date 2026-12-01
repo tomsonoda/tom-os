@@ -1,9 +1,11 @@
-//! In-memory flat file system: path -> bytes. Contents are lost on reboot.
+//! In-memory flat file system: path -> bytes. Kept on a disk if there is
+//! one (store.rs), otherwise lost on reboot.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::rt::KCell;
+use crate::store;
 
 /// Sorted by name, so listings are stable.
 static FILES: KCell<BTreeMap<Vec<u8>, Vec<u8>>> = KCell::new(BTreeMap::new());
@@ -35,12 +37,19 @@ pub fn write(path: &[u8], data: &[u8]) -> bool {
         return false; // out of memory: the old contents stay
     }
     copy.extend_from_slice(data);
-    FILES.with(|f| f.insert(path.to_vec(), copy));
+    let old = FILES.with(|f| f.insert(path.to_vec(), copy));
+    if old.as_deref() != Some(data) {
+        store::changed();
+    }
     true
 }
 
 pub fn delete(path: &[u8]) -> bool {
-    FILES.with(|f| f.remove(norm(path)).is_some())
+    let there = FILES.with(|f| f.remove(norm(path)).is_some());
+    if there {
+        store::changed();
+    }
+    there
 }
 
 pub fn rename(from: &[u8], to: &[u8]) -> bool {

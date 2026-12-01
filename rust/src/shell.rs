@@ -4,7 +4,7 @@
 
 use crate::apps::{self, Started};
 use crate::rt::{self, console, lossy, ui};
-use crate::{agent, cpu, fs, home, kprint, mem, net, run, sound, wm};
+use crate::{agent, cpu, fs, home, kprint, mem, net, run, sound, store, wm};
 
 const HELP: &str = "Type what you want in plain language; the agent answers or builds an app for it.
 Commands:
@@ -23,7 +23,8 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
   /lua <code>    run one line of Lua
   /clear         forget the conversation
   /info          memory, network and LLM settings
-  /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a)
+  /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a);
+                 /wifi forget  leaves it and forgets its key
   /set llm <ip:port> | model <name> | path <url path>
                  change which LLM server and model are used
   /reboot, /halt
@@ -59,6 +60,7 @@ fn cmd_info() {
         let [i, j, k, l] = ip.to_be_bytes();
         kprint!("network: {what} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {i}.{j}.{k}.{l}\n");
     }
+    kprint!("storage: {}\n", store::describe());
     if graphical() {
         let (w, h, scale) = wm::display();
         let layout = if full_screen() { "full screen" } else { "windows" };
@@ -187,6 +189,7 @@ fn command(line: &[u8]) {
         }
         "/set" => match arg.split_once(' ').map(|(key, value)| (key, value.trim_start_matches(' '))) {
             Some((key, value)) if agent::set(key, value.as_bytes()) => {
+                store::set(key, Some(value.as_bytes()));
                 kprint!("{key} = {}\n", lossy(&agent::setting(key)));
             }
             _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
@@ -195,9 +198,13 @@ fn command(line: &[u8]) {
         "/wifi" => crate::arch::wifi(arg),
         "/halt" => {
             console(b"powering off\n");
+            store::flush();
             cpu::poweroff();
         }
-        "/reboot" => cpu::reboot(),
+        "/reboot" => {
+            store::flush();
+            cpu::reboot()
+        }
         _ => kprint!("unknown command {name} (try /help)\n"),
     }
 }

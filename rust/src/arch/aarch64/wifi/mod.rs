@@ -20,11 +20,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use super::qcom;
 use crate::console;
 use crate::rt::{KCell, lossy};
-use crate::{cpu, kprint, net, sched, wpa};
+use crate::{cpu, kprint, net, sched, store, wpa};
 use station::{Safety, Station};
 
 /// The station, unless somebody is working with it (see `Claim`).
 static STATION: KCell<Option<Station>> = KCell::new(None);
+/// the setting that keeps its key and name
+const SETTING: &str = "wifi";
 static BUSY: AtomicBool = AtomicBool::new(false);
 static REJOINING: AtomicBool = AtomicBool::new(false);
 /// The network whose key we know (name, key): the one to join again.
@@ -133,6 +135,10 @@ pub fn command(name: &str) {
 
 fn act(name: &str) -> Result<(), String> {
     let mut claim = Claim::take().ok_or("busy, try again in a moment")?;
+    if name == "forget" {
+        drop(claim);
+        return forget();
+    }
     if name.is_empty() {
         kprint!("listening ...\n");
         let station = claim.station(false)?;
@@ -172,15 +178,42 @@ fn act(name: &str) -> Result<(), String> {
     claim.join(name.as_bytes(), key, false)?;
     let lease = claim.0.as_ref().and_then(Station::lease);
     know(name.as_bytes(), key);
+    store::set(SETTING, Some(&[&key[..], name.as_bytes()].concat()));
     drop(claim);
     net::add_card(Box::new(Card));
-    if !REJOINING.swap(true, Ordering::Relaxed) {
-        let tty = sched::tty();
-        sched::spawn(Box::new(rejoin), tty);
-    }
+    keep_joined();
     let [a, b, c, d] = lease.map_or(0, |l| l.0).to_be_bytes();
     kprint!("connected; our address is {a}.{b}.{c}.{d}\n");
     Ok(())
+}
+
+/// Joins the network whose key is kept, in the background.
+pub fn start() {
+    let Some(kept) = store::setting(SETTING).filter(|k| k.len() > 32) else { return };
+    if Claim::places().is_some() && firmware::present() {
+        know(&kept[32..], core::array::from_fn(|i| kept[i]));
+        keep_joined();
+    }
+}
+
+/// Leaves the network and forgets its key.
+fn forget() -> Result<(), String> {
+    let mut claim = Claim::take().ok_or("busy, try again in a moment")?;
+    KNOWN.with(|k| *k = None);
+    let erased = store::erase(SETTING);
+    net::remove_card(station::MAC);
+    if claim.0.take().is_some() {
+        wpss::stop();
+    }
+    erased.map_err(|why| format!("left, but the key could not be erased from the storage ({why})"))?;
+    kprint!("forgotten\n");
+    Ok(())
+}
+
+fn keep_joined() {
+    if !REJOINING.swap(true, Ordering::Relaxed) {
+        sched::spawn(Box::new(rejoin), sched::tty());
+    }
 }
 
 fn strength(signal: u32) -> &'static str {
@@ -194,7 +227,7 @@ fn strength(signal: u32) -> &'static str {
 
 /// Joins the network again when the connection is lost (a thread).
 fn rejoin() {
-    let mut wait = 2000;
+    let mut wait = 500;
     loop {
         sched::sleep_ms(wait);
         let lost = STATION.with(|s| s.as_ref().and_then(|s| s.link.as_ref()?.lost.clone()));
@@ -209,9 +242,15 @@ fn rejoin() {
         if let Some(why) = lost {
             note(&why);
         }
-        if let Err(why) = claim.join(&name, key, true) {
-            note(&why);
-            wait = (wait * 2).min(60_000);
+        match claim.join(&name, key, true) {
+            Ok(()) => {
+                drop(claim);
+                net::add_card(Box::new(Card));
+            }
+            Err(why) => {
+                note(&why);
+                wait = (wait * 2).min(60_000);
+            }
         }
     }
 }

@@ -26,3 +26,11 @@ pub fn debug_request(_port: u16, _data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 pub fn wifi(_name: &str) {
     crate::kprint!("this machine has no Wi-Fi that tom-os can use\n");
 }
+
+/// The disk to keep things on (there is none here that may be used).
+pub fn storage() -> Option<Result<alloc::boxed::Box<dyn crate::snapshot::Disk>, alloc::string::String>> {
+    None
+}
+
+/// Joins the Wi-Fi network that was used last (there is none).
+pub fn wifi_start() {}
