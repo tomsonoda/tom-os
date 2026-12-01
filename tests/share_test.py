@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Passing apps on: two machines running tom-os on one network, which is this
+program: a hub that can also lose frames, change them and send its own."""
+import os
+import random
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import boot_test  # noqa: E402
+
+PROMPT = boot_test.PROMPT
+PORT = 7843
+A, B, EVIL = "10.7.0.1", "10.7.0.2", "10.7.0.66"
+EVIL_MAC = bytes.fromhex("020000000066")
+ASK = b"TOMPASS1A" + bytes(311)
+
+
+def checksum(data):
+    data += b"\0" * (len(data) % 2)
+    n = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while n >> 16:
+        n = (n & 0xFFFF) + (n >> 16)
+    return ~n & 0xFFFF
+
+
+def udp(src, dst, data, dst_mac=b"\xff" * 6, good=True):
+    s, d = socket.inet_aton(src), socket.inet_aton(dst)
+    length = 8 + len(data)
+    head = struct.pack("!HHHH", PORT, PORT, length, 0)
+    check = checksum(s + d + struct.pack("!BBH", 0, 17, length) + head + data) or 0xFFFF
+    head = struct.pack("!HHHH", PORT, PORT, length, check if good else check ^ 0x5555)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + length, 1, 0x4000, 64, 17, 0, s, d)
+    ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
+    return dst_mac + EVIL_MAC + b"\x08\x00" + ip + head + data
+
+
+def payload(frame):
+    """The datagram in a frame to or from the port, or None."""
+    if frame[12:14] != b"\x08\x00" or frame[23] != 17 or PORT not in struct.unpack("!HH", frame[34:38]):
+        return None
+    return frame[42:]
+
+
+def from_a(frame, kind):
+    p = payload(frame)
+    return p if p and p[8:9] == kind and frame[26:30] == socket.inet_aton(A) else None
+
+
+class Hub:
+    """QEMU's "socket" network: frames over TCP, each after its length."""
+
+    def __init__(self):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.machines = []
+        self.filter = None  # what becomes of a frame (a list), if not itself
+        self.seen = []
+        self.lock = threading.Lock()
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            sock, _ = self.listener.accept()
+            self.machines.append(sock)
+            threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
+
+    def serve(self, sock):
+        f = sock.makefile("rb")
+        while True:
+            head = f.read(4)
+            if len(head) < 4:
+                return
+            frame = f.read(struct.unpack("!I", head)[0])
+            self.seen.append(frame)
+            # the evil one answers ARP, so that it can be sent to
+            if frame[12:14] == b"\x08\x06" and frame[20:22] == b"\0\1" and frame[38:42] == socket.inet_aton(EVIL):
+                reply = b"\0\1\x08\0\6\4\0\2" + EVIL_MAC + socket.inet_aton(EVIL) + frame[22:32]
+                self.send([sock], frame[6:12] + EVIL_MAC + b"\x08\x06" + reply)
+            for out in (self.filter(frame) if self.filter else [frame]):
+                self.send([m for m in self.machines if m is not sock], out)
+
+    def send(self, to, frame):
+        with self.lock:
+            for m in to:
+                try:
+                    m.sendall(struct.pack("!I", len(frame)) + frame)
+                except OSError:
+                    pass
+
+    def inject(self, frame):
+        self.send(list(self.machines), frame)
+
+
+def main():
+    hub = Hub()
+
+    def start(ip, n):
+        return boot_test.VM(1, netdev="socket,id=n0,connect=127.0.0.1:%d" % hub.port,
+                            mac="52:54:00:00:00:0%d" % n, args="ip=%s gw=10.7.0.254" % ip)
+    a, b = start(A, 1), start(B, 2)
+    steps = 0
+    offered = {}
+
+    def step(name, fn):
+        nonlocal steps
+        fn()
+        steps += 1
+        print("ok %2d - %s" % (steps, name), flush=True)
+
+    def text(vm):
+        return vm.raw.decode("utf-8", "replace")
+
+    def code(vm, what):
+        """The first code shown after `what`."""
+        vm.expect(what, 40)
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            m = re.compile(r"code: ([a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})").search(text(vm), vm.pos)
+            if m:
+                vm.pos = m.end()
+                return m.group(1)
+            time.sleep(0.05)
+        raise AssertionError("no code after %r" % what)
+
+    def offer():
+        a.send("/send gift Ada\n")
+        offered["code"] = code(a, "gift is offered")
+
+    def stop(vm):
+        vm.send("\x03")
+        vm.expect("no longer offered")
+        vm.expect(PROMPT)
+
+    def answer(vm, what, *then):
+        vm.expect("add it? (y/n)", 60)
+        time.sleep(0.3)
+        vm.command(what, *then)
+
+    def apps(vm):
+        before = len(vm.raw)
+        vm.command("/apps", PROMPT)
+        return vm.raw[before:].decode("utf-8", "replace")
+
+    try:
+        def boot():
+            for vm in (a, b):
+                vm.expect("network up", 90)
+                vm.expect(PROMPT)
+            a.command('/lua tomos.write_file("apps/gift/main.lua", "print(\'a gift \' .. 6 * 7) --" .. ("x"):rep(60000)) '
+                      'tomos.write_file("data/gift/mine", "pri" .. "vate")', PROMPT)
+        step("two machines on one network", boot)
+
+        def closed():
+            before = len(hub.seen)
+            for to in (A, B, "255.255.255.255", "10.7.0.255"):
+                hub.inject(udp(EVIL, to, ASK))
+            time.sleep(1)
+            assert not any(payload(f) for f in hub.seen[before:]), "the port answers although nothing runs"
+        step("nothing answers while neither /send nor /receive runs", closed)
+
+        def passing():
+            offer()
+            b.send("/receive\n")
+            listed, shown = code(b, "looking for"), code(b, "\n")
+            assert listed == shown == offered["code"], (offered, listed, shown)
+            b.expect("author, as the sender wrote it (not checked): Ada")
+            answer(b, "y", "added; start it with /run gift", PROMPT)
+            a.expect("10.7.0.2 has fetched it")
+            b.command("/run gift", "a gift 42", PROMPT)
+            b.command('/lua print("data:" .. tostring(tomos.read_file("data/gift/mine")))', "data:nil", PROMPT)
+            assert "(received)" in apps(b)
+            assert not any(b"private" in f for f in hub.seen), "what the app has kept was sent"
+        step("an app is offered, found, compared, agreed to and runs, without its data", passing)
+
+        def no():
+            b.send("/receive\n")
+            answer(b, "n", "not added", PROMPT)
+            assert "gift-2" not in apps(b)
+            b.send("/receive %s\n" % A)
+            answer(b, "y", "added; start it with /run gift-2", PROMPT)
+        step("no means no; the sender's address can be given", no)
+
+        def lossy():
+            count = [0]
+
+            def lose(frame):
+                count[0] += 1
+                if payload(frame) and count[0] % 3 == 0:
+                    return []
+                return [frame, frame] if count[0] % 5 == 0 else [frame]
+            hub.filter = lose
+            b.send("/receive\n")
+            answer(b, "y", "added; start it with /run gift-3", PROMPT)
+            hub.filter = None
+            b.command("/run gift-3", "a gift 42", PROMPT)
+        step("a third of the datagrams lost and others doubled does not matter", lossy)
+
+        def changed():
+            def change(frame):
+                p = from_a(frame, b"P")
+                return [udp(A, B, p[:21] + bytes([p[21] ^ 1]) + p[22:], frame[:6])] if p else [frame]
+            hub.filter = change
+            b.send("/receive\n")
+            b.expect("what came is not what was offered", 60)
+            b.expect(PROMPT)
+            hub.filter = None
+            assert "gift-4" not in apps(b)
+        step("a file that is changed on the way is refused", changed)
+
+        def other_app():
+            # somebody in the middle offers something else in its place
+            def replace(frame):
+                p = from_a(frame, b"O")
+                return [udp(A, B, p[:29] + bytes(range(32)) + p[61:], frame[:6])] if p else [frame]
+            hub.filter = replace
+            b.send("/receive\n")
+            assert code(b, "looking for") != offered["code"], "the same code for something else"
+            b.expect("what came is not what was offered", 60)
+            b.expect(PROMPT)
+            hub.filter = None
+        step("something else in its place has another code", other_app)
+
+        def vanish():
+            count = [0]
+
+            def cut(frame):
+                if from_a(frame, b"P"):
+                    count[0] += 1
+                    if count[0] > 10:
+                        return []
+                return [frame]
+            hub.filter = cut
+            b.send("/receive\n")
+            b.expect("the sender does not answer any more", 60)
+            b.expect(PROMPT)
+            hub.filter = None
+            assert "gift-4" not in apps(b)
+        step("a sender that goes away in the middle ends it, and nothing is added", vanish)
+
+        def garbage():
+            rng = random.Random(7)
+            for i in range(3000):
+                body = b"TOMPASS1" + bytes([rng.choice(b"AOGPX")]) + rng.randbytes(rng.choice((0, 3, 12, 311, 1036, 1400)))
+                f = udp(EVIL, rng.choice((A, B, "255.255.255.255", "10.7.0.255")), body, good=i % 10 > 0)
+                if i % 7 == 0:
+                    f = f[:rng.randrange(14, len(f))]
+                if i % 11 == 0:
+                    f = f[:14] + bytes([rng.choice((0x45, 0x4F, 0x40, 0x65))]) + f[15:]
+                if i % 13 == 0 and len(f) > 40:
+                    f = f[:38] + rng.randbytes(2) + f[40:]  # the datagram's length
+                hub.inject(f)
+            time.sleep(1)
+            b.command("/lua print(6 * 7)", "42", PROMPT)
+            b.send("/receive\n")
+            answer(b, "n", "not added", PROMPT)
+        step("garbage sent to both stops neither", garbage)
+
+        def false_offers():
+            done = threading.Event()
+
+            def offer_falsely():
+                while not done.is_set():
+                    for f in list(hub.seen[-20:]):
+                        p = payload(f)
+                        if p and p[8:9] == b"A":
+                            name = b"\x1b[31mevil\x1b]0;x\x07\xe2\x80\xae"
+                            hub.inject(udp(EVIL, B, b"TOMPASS1O" + p[9:17] + b"SESSION1" + struct.pack("<I", 100) + bytes(32)
+                                           + bytes([len(name)]) + name + b"\1x"))
+                    time.sleep(0.1)
+            thread = threading.Thread(target=offer_falsely)
+            thread.start()
+            mark = len(b.raw)
+            try:
+                b.send("/receive\n")
+                b.expect("which one? ", 60)
+                time.sleep(0.3)
+                b.command("9", "none was chosen", PROMPT)
+            finally:
+                done.set()
+                thread.join()
+            shown = bytes(b.raw[mark:])
+            assert b"evil" in shown, "the false offer was not listed"
+            for bad in (b"\x1b[31m", b"\x1b]0", b"\x07", b"\xe2\x80\xae"):
+                assert bad not in shown, "control characters were shown"
+        step("with a second offer the user chooses; its name cannot change the screen", false_offers)
+
+        def asked(frame):
+            """Is the question answered? (Twice: the first answer may only ask for the address.)"""
+            before = len(hub.seen)
+            for _ in range(2):
+                hub.inject(frame)
+                time.sleep(0.7)
+            return any(from_a(f, b"O") for f in hub.seen[before:])
+
+        def strict():
+            assert asked(udp(EVIL, A, ASK)), "a proper question is not answered"
+            assert not asked(udp(EVIL, A, ASK, good=False)), "answered a damaged question"
+            assert not asked(udp("10.9.0.1", A, ASK)), "answered another network"
+            assert not asked(udp(EVIL, A, ASK[:-1])), "answered a short question"
+        step("only proper questions from the same network are answered", strict)
+
+        def ends():
+            stop(a)
+            b.send("/receive\n")
+            b.expect("nothing was found", 60)
+            b.expect(PROMPT)
+            b.send("/receive\n")
+            time.sleep(1)
+            b.send("\x03")
+            b.expect("interrupted")
+            b.expect(PROMPT)
+            a.command("/send nothere", "no such app", PROMPT)
+            b.command("/receive x.y", "usage: /receive", PROMPT)
+        step("Ctrl-C ends both; without an offer nothing is found", ends)
+
+        def on():
+            b.send("/send gift Eve\n")
+            assert code(b, "gift is offered") == offered["code"], "passed on unchanged, it has another code"
+            a.send("/receive\n")
+            a.expect("author, as the sender wrote it (not checked): Ada", 60)
+            answer(a, "y", "added; start it with /run gift-2", PROMPT)
+            stop(b)
+        step("passed on unchanged, it keeps its author and its code", on)
+
+        print("all %d steps passed" % steps)
+    except AssertionError as e:
+        print("FAILED at step %d: %s" % (steps + 1, e))
+        sys.exit(1)
+    finally:
+        a.proc.kill()
+        b.proc.kill()
+
+
+if __name__ == "__main__":
+    main()

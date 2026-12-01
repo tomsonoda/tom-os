@@ -8,7 +8,7 @@ use alloc::string::String;
 use crate::apps::{self, Started};
 use crate::rt::{self, console, lossy, plain, plain_line, ui};
 use crate::vault::{self, Access};
-use crate::{agent, cpu, fs, home, kprint, mem, net, run, sound, store, wm};
+use crate::{agent, cpu, fs, home, kprint, mem, net, package, run, share, sound, store, wm};
 
 const HELP: &str = "Type what you want in plain language; the agent answers or builds an app for it.
 Commands:
@@ -25,8 +25,12 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
   /cat <path>    show a file
   /rm <path>     delete a file
   /lua <code>    run one line of Lua
-  /pack <name> [author]  make one file of an app, to pass on
-  /install <path>  add an app from such a file (asks first)
+  /pack <name> [author]  make one file of an app, to pass on (in a browser
+                 you can save or share it)
+  /install <path>  add an app from such a file (asks first); in a browser,
+                 /install alone lets you choose a file
+  /send <name> [author]  offer an app to people on the same Wi-Fi
+  /receive       fetch an app somebody there offers (asks before adding it)
   /clear         forget the conversation
   /info          memory, network and LLM settings
   /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a);
@@ -134,12 +138,37 @@ fn cmd_layout(arg: &str) {
     }
 }
 
-/// Asks before adding an app somebody else made.
+/// Asks before adding an app somebody else made: from a file in share/, or
+/// one from outside (if no path is given, and the machine has a way).
 fn install(path: &[u8]) {
-    let p = match apps::open_package(path) {
-        Ok(p) => p,
-        Err(e) => return error(&e),
+    let opened = if path.is_empty() {
+        match crate::arch::pick_file(package::MAX) {
+            None => return console(b"usage: /install <path>, such as share/name.tomapp\n"),
+            Some(None) => return console(b"not added\n"),
+            Some(Some(file)) => apps::read_package(&file),
+        }
+    } else {
+        apps::open_package(path)
     };
+    match opened {
+        Ok(p) => add(&p),
+        Err(e) => error(&e),
+    }
+}
+
+/// Fetches an app somebody on the same network offers, and asks.
+fn receive(address: &str) {
+    match share::receive(address).and_then(|(file, code)| Ok((apps::read_package(&file)?, code))) {
+        Ok((p, code)) => {
+            kprint!("code: {code}\nThe sender's screen must show the same code; if it does not, it is another app.\n");
+            add(&p);
+        }
+        Err(e) => error(&e),
+    }
+}
+
+/// Shows what a package says about itself, and adds it if the user agrees.
+fn add(p: &package::Package) {
     let size = p.files.iter().map(|f| f.1.len()).sum::<usize>();
     let author = match p.facts.get(b"author") {
         b"" => String::from("not given"),
@@ -155,7 +184,7 @@ fn install(path: &[u8]) {
     if !console_yes("add it? (y/n) ") {
         return console(b"not added\n");
     }
-    match apps::install(&p) {
+    match apps::install(p) {
         Ok(name) => kprint!("added; start it with /run {}\n", plain_line(&name)),
         Err(e) => error(&e),
     }
@@ -233,11 +262,26 @@ fn command(line: &[u8]) {
         "/pack" => {
             let (app, author) = arg.split_once(' ').unwrap_or((arg, ""));
             match apps::pack(app.as_bytes(), author.trim().as_bytes()) {
-                Ok(path) => kprint!("made {path} (the program only, not what the app has kept)\n"),
+                Ok(path) => {
+                    kprint!("made {path} (the program only, not what the app has kept)\n");
+                    let name = path.rsplit('/').next().unwrap_or("app.tomapp");
+                    if let Some(data) = fs::read(path.as_bytes()) {
+                        crate::arch::offer_file(name, &data);
+                    }
+                }
                 Err(e) => error(&e),
             }
         }
         "/install" => install(arg.as_bytes()),
+        "/send" => {
+            let (app, author) = arg.split_once(' ').unwrap_or((arg, ""));
+            let author = author.trim().as_bytes();
+            let sent = apps::pack(app.as_bytes(), author).and_then(|path| share::send(&path, app.as_bytes(), author));
+            if let Err(e) = sent {
+                error(&e);
+            }
+        }
+        "/receive" => receive(arg.trim()),
         "/clear" => {
             agent::reset();
             console(b"conversation cleared\n");

@@ -16,7 +16,7 @@ PROMPT = "tom-os>"
 
 
 class VM:
-    def __init__(self, port, gui=False, monitor=None, qmp=None, args="", qemu_args=()):
+    def __init__(self, port, gui=False, monitor=None, qmp=None, args="", qemu_args=(), netdev="user,id=n0", mac=None):
         # TOMOS_ISO=<path> boots the CD image through GRUB instead of loading
         # the kernel directly; the LLM address is then set with /set.
         self.iso = os.environ.get("TOMOS_ISO")
@@ -47,6 +47,8 @@ class VM:
                 boot = ["-cdrom", os.path.join(ROOT, self.iso), "-boot", "d"]
             else:
                 boot = ["-kernel", os.path.join(ROOT, "build", "tomos.elf"), "-append", append]
+        machine = [netdev if m == "user,id=n0" else m + ",mac=" + mac if mac and m.endswith("netdev=n0") else m
+                   for m in machine]
         mon = ["-monitor", "unix:%s,server,nowait" % monitor] if monitor else ["-monitor", "none"]
         if qmp:
             mon += ["-qmp", "unix:%s,server,nowait" % qmp]

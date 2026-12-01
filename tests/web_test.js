@@ -251,6 +251,83 @@ async function open(browser, url, options) {
     await desk.expect("left:nil");
   });
 
+  // ------------------------------------------------------------- files
+  const maker = await open(browser, url, { viewport: { width: 1024, height: 768 }, acceptDownloads: true });
+  const friend = await open(browser, url, { viewport: { width: 1024, height: 768 } });
+  let file; // the package, as the maker's browser saved it
+  // answers /install's file dialog
+  const choose = async (session, buffer) => {
+    await session.page.waitForSelector("#file[open]");
+    const [chooser] = await Promise.all([session.page.waitForEvent("filechooser"), session.page.click("#file-choose")]);
+    await chooser.setFiles({ name: "x.tomapp", mimeType: "application/octet-stream", buffer });
+  };
+  await step("/pack offers an app as a file", async () => {
+    for (const s of [maker, friend]) { await s.page.click("#save"); await s.expect("tom-os 0.1"); }
+    await shell(maker, `/lua tomos.write_file("apps/gift/main.lua", "print('a gift ' .. 6 * 7)") tomos.write_file("data/gift/mine.txt", "pri" .. "vate")`);
+    await shell(maker, "/pack gift Ada");
+    await maker.page.waitForSelector("#file[open]");
+    const [download] = await Promise.all([maker.page.waitForEvent("download"), maker.page.click("#file-save")]);
+    if (download.suggestedFilename() !== "gift.tomapp") throw new Error(download.suggestedFilename());
+    file = fs.readFileSync(await download.path());
+    if (!file.includes("a gift") || file.includes("private")) throw new Error("the file's contents are wrong");
+    if (await maker.page.isVisible("#file")) throw new Error("the dialog is still open");
+  });
+  await step("a friend adds it, having been asked, and runs it", async () => {
+    await shell(friend, "/install");
+    await choose(friend, file);
+    await friend.expect("author, as the sender wrote it (not checked): Ada");
+    await friend.expect("1 files, "); // (the question after it ends no line)
+    await friend.page.waitForTimeout(300);
+    await shell(friend, "y");
+    await friend.expect("added; start it with /run gift");
+    await shell(friend, "/apps");
+    await friend.expect("(received)");
+    await shell(friend, `/lua print("data:" .. tostring(tomos.read_file("data/gift/mine.txt")))`);
+    await friend.expect("data:nil");
+  });
+  await step("nothing is added by: no, a damaged file, a file that is too big, closing the dialog, Ctrl-C", async () => {
+    await shell(friend, "/install");
+    await choose(friend, file);
+    await friend.expect("1 files, "); // (the question after it ends no line)
+    await friend.page.waitForTimeout(300);
+    await shell(friend, "n");
+    await friend.expect("not added");
+    for (const at of [0, 40, file.length >> 1, file.length - 1]) {
+      const damaged = Buffer.from(file);
+      damaged[at] ^= 1;
+      await shell(friend, "/install");
+      await choose(friend, damaged);
+      await friend.expect("[error]");
+    }
+    for (const part of [Buffer.alloc(0), file.subarray(0, 20), Buffer.concat([file, Buffer.alloc(9)])]) {
+      await shell(friend, "/install");
+      await choose(friend, part);
+      await friend.expect("[error]");
+    }
+    await shell(friend, "/install");
+    await choose(friend, Buffer.alloc(700 << 10));
+    await friend.until("the refusal", async () => (await friend.page.textContent("#file-text")).includes("too big"));
+    await friend.page.click("#file-close");
+    await friend.expect("not added");
+    await shell(friend, "/install");
+    await friend.page.waitForSelector("#file[open]");
+    await friend.page.evaluate(() => window.tomos.serial.push(3));
+    await friend.expect("not added");
+    await friend.until("the dialog to close", async () => !(await friend.page.isVisible("#file")));
+    await shell(friend, `/lua local n = 0 for _, f in ipairs(tomos.files()) do if tostring(type(f) == "table" and f.name or f):find("^apps/") then n = n + 1 end end print("apps:" .. n)`);
+    await friend.expect("apps:1");
+  });
+  await step("keys typed before the question do not answer it", async () => {
+    await shell(friend, "/install");
+    await shell(friend, "y");
+    await choose(friend, file);
+    await friend.expect("1 files, "); // (the question after it ends no line)
+    await friend.page.waitForTimeout(800);
+    if (friend.log.includes("added;")) throw new Error("it was added by the early y");
+    await shell(friend, "n");
+    await friend.expect("not added");
+  });
+
   const phone = await open(browser, url, devices["Pixel 7"]);
   await step("starts at phone size, drawn at the display's density", async () => {
     await phone.page.click("#save");

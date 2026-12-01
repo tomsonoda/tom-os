@@ -7,6 +7,7 @@
 //! are processed.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -117,6 +118,15 @@ pub fn fold(mut acc: u32) -> u16 {
     !(acc as u16)
 }
 
+fn pseudo_udp(src: u32, dst: u32, len: usize) -> u32 {
+    let mut ph = [0u8; 12];
+    put32(&mut ph[0..], src);
+    put32(&mut ph[4..], dst);
+    ph[9] = PROTO_UDP;
+    put16(&mut ph[10..], len as u16);
+    sum(0, &ph)
+}
+
 pub fn parse_ip(s: &str) -> Option<u32> {
     let mut parts = s.split('.');
     let mut ip = 0u32;
@@ -130,6 +140,16 @@ pub fn parse_ip(s: &str) -> Option<u32> {
     parts.next().is_none().then_some(ip)
 }
 
+/// The one port datagrams are taken at (share.rs); none if 0.
+struct Udp {
+    port: u16,
+    /// from where (address and port), and what
+    arrived: VecDeque<(u32, u16, Vec<u8>)>,
+}
+
+/// Datagrams waiting to be taken; more are dropped.
+const UDP_QUEUE: usize = 32;
+
 pub(crate) struct Net {
     /// the one at the end leads to the rest of the world
     ports: Vec<Port>,
@@ -139,6 +159,7 @@ pub(crate) struct Net {
     /// the frame being processed; kept to reuse its memory
     frame: Vec<u8>,
     pub tcp: Tcp,
+    udp: Udp,
 }
 
 pub(crate) static NET: KCell<Net> = KCell::new(Net {
@@ -148,6 +169,7 @@ pub(crate) static NET: KCell<Net> = KCell::new(Net {
     ident: 0,
     frame: Vec::new(),
     tcp: Tcp::new(),
+    udp: Udp { port: 0, arrived: VecDeque::new() },
 });
 
 impl Net {
@@ -243,6 +265,12 @@ impl Net {
             self.arp_request(port, hop);
             return Ok(());
         };
+        let h = self.ip_head(port, dst, proto, len);
+        self.eth_send(port, &mac, ETH_IP, &h, a, b);
+        Ok(())
+    }
+
+    fn ip_head(&mut self, port: usize, dst: u32, proto: u8, len: usize) -> [u8; 20] {
         self.ident = self.ident.wrapping_add(1);
         let mut h = [0u8; 20];
         h[0] = 0x45;
@@ -255,8 +283,7 @@ impl Net {
         put32(&mut h[16..], dst);
         let check = fold(sum(0, &h));
         put16(&mut h[10..], check);
-        self.eth_send(port, &mac, ETH_IP, &h, a, b);
-        Ok(())
+        h
     }
 
     fn ip_input(&mut self, port: usize, p: &[u8]) {
@@ -268,7 +295,11 @@ impl Net {
         if header < 20 || total < header || total > p.len() {
             return;
         }
-        if get32(&p[16..]) != self.ports[port].ip {
+        let to = get32(&p[16..]);
+        let (ip, mask) = (self.ports[port].ip, self.ports[port].mask);
+        // (what is sent to everybody is for the port datagrams are taken at)
+        let everybody = p[9] == PROTO_UDP && self.udp.port != 0 && ip != 0 && (to == u32::MAX || to == ip | !mask);
+        if to != ip && !everybody {
             return;
         }
         if get16(&p[6..]) & 0x3FFF != 0 {
@@ -278,7 +309,7 @@ impl Net {
         match p[9] {
             PROTO_TCP => self.tcp_input(from, data),
             PROTO_ICMP => self.icmp_input(from, data),
-            PROTO_UDP => self.udp_input(port, from, data),
+            PROTO_UDP => self.udp_input(port, from, to, data),
             _ => {}
         }
     }
@@ -294,9 +325,20 @@ impl Net {
         }
     }
 
-    /// The only datagrams expected are a debugger's, from the other end of a
-    /// cable (and only if the kernel was started with debug=1).
-    fn udp_input(&mut self, at: usize, from: u32, p: &[u8]) {
+    /// Datagrams are expected at the port that is open, if one is, from the
+    /// same network; and from a debugger, from the other end of a cable (only
+    /// if the kernel was started with debug=1).
+    fn udp_input(&mut self, at: usize, from: u32, to: u32, p: &[u8]) {
+        if self.udp.port != 0 && p.len() >= 8 && get16(&p[2..]) == self.udp.port {
+            let len = get16(&p[4..]) as usize;
+            let near = self.ports.get(at).is_some_and(|q| q.ip != 0 && from != q.ip && (from ^ q.ip) & q.mask == 0);
+            let whole = (8..=p.len()).contains(&len);
+            // (no checksum is allowed, but ours always have one)
+            if near && whole && get16(&p[6..]) != 0 && fold(sum(pseudo_udp(from, to, len), &p[..len])) == 0 && self.udp.arrived.len() < UDP_QUEUE {
+                self.udp.arrived.push_back((from, get16(p), p[8..len].to_vec()));
+            }
+            return;
+        }
         let cable = self.ports.get(at).is_some_and(|q| q.card.debugger() && (from ^ q.ip) & q.mask == 0);
         if p.len() < 8 || !cable {
             return;
@@ -311,6 +353,40 @@ impl Net {
             put16(&mut h[2..], port);
             put16(&mut h[4..], 8 + answer.len() as u16);
             let _ = self.ip_send(from, PROTO_UDP, &h, &answer);
+        }
+    }
+
+    /// Sends a datagram from the open port; to everybody near, if `dst` is
+    /// the address for that.
+    fn udp_send(&mut self, dst: u32, port: u16, data: &[u8]) {
+        let from = self.udp.port;
+        if from == 0 || data.len() > 1400 {
+            return;
+        }
+        let head = |source: u32, to: u32| {
+            let mut h = [0u8; 8];
+            put16(&mut h[0..], from);
+            put16(&mut h[2..], port);
+            put16(&mut h[4..], 8 + data.len() as u16);
+            let check = fold(sum(sum(pseudo_udp(source, to, 8 + data.len()), &h), data));
+            put16(&mut h[6..], if check == 0 { 0xFFFF } else { check });
+            h
+        };
+        if dst != u32::MAX {
+            // (only to our own networks)
+            if self.ports.iter().any(|p| p.ip != 0 && (dst ^ p.ip) & p.mask == 0) {
+                let h = head(self.source(dst), dst);
+                let _ = self.ip_send(dst, PROTO_UDP, &h, data);
+            }
+            return;
+        }
+        for i in 0..self.ports.len() {
+            let ip = self.ports[i].ip;
+            if ip != 0 {
+                let h = head(ip, dst);
+                let ip_head = self.ip_head(i, dst, PROTO_UDP, 8 + data.len());
+                self.eth_send(i, &[255; 6], ETH_IP, &ip_head, &h, data);
+            }
         }
     }
 
@@ -350,6 +426,31 @@ pub fn poll() {
     // If the state is in use we are inside one of its steps: skip, the next
     // tick comes soon.
     NET.try_with(Net::poll);
+}
+
+/// Starts taking datagrams at `port`; false if one is open already.
+pub fn udp_open(port: u16) -> bool {
+    NET.with(|n| {
+        let free = n.udp.port == 0;
+        if free {
+            n.udp = Udp { port, arrived: VecDeque::new() };
+        }
+        free
+    })
+}
+
+pub fn udp_close() {
+    NET.with(|n| n.udp = Udp { port: 0, arrived: VecDeque::new() });
+}
+
+/// The next datagram: from where (address and port), and what.
+pub fn udp_take() -> Option<(u32, u16, Vec<u8>)> {
+    poll();
+    NET.with(|n| n.udp.arrived.pop_front())
+}
+
+pub fn udp_send(dst: u32, port: u16, data: &[u8]) {
+    NET.with(|n| n.udp_send(dst, port, data))
 }
 
 pub fn up() -> bool {

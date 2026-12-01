@@ -11,6 +11,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::snapshot::BLOCK;
 
@@ -57,6 +58,14 @@ mod js {
         pub safe fn js_llm_status() -> i32;
         pub fn js_llm_read(out: *mut u8);
         pub safe fn js_llm_abort();
+        /// Offers the user a file to save or share (copies it).
+        pub fn js_file_offer(name: *const u8, name_len: usize, data: *const u8, len: usize);
+        /// Asks the user for a file of at most `max` bytes.
+        pub safe fn js_file_pick(max: usize);
+        /// -1: not chosen yet, -2: none, else the length.
+        pub safe fn js_file_poll() -> i32;
+        pub fn js_file_read(out: *mut u8);
+        pub safe fn js_file_cancel();
         /// The size of the disk; 0 if there is none.
         pub safe fn js_disk_blocks() -> usize;
         pub fn js_disk_read(at: usize, out: *mut u8, count: usize);
@@ -82,6 +91,35 @@ pub fn debug_request(_port: u16, _data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 /// The `/wifi` command (there is none here).
 pub fn wifi(_name: &str) {
     crate::kprint!("this machine has no Wi-Fi that tom-os can use\n");
+}
+
+/// Lets the user take a file out of tom-os; false if this machine has no way.
+pub fn offer_file(name: &str, data: &[u8]) -> bool {
+    // SAFETY: the page copies both before this returns
+    unsafe { js::js_file_offer(name.as_ptr(), name.len(), data.as_ptr(), data.len()) };
+    true
+}
+
+/// Asks the user for a file from outside of tom-os. None: this machine has
+/// no way; Some(None): the user chose none.
+pub fn pick_file(max: usize) -> Option<Option<Vec<u8>>> {
+    js::js_file_pick(max);
+    let len = loop {
+        match js::js_file_poll() {
+            -1 if crate::console::break_pending() => {
+                js::js_file_cancel();
+                return Some(None);
+            }
+            -1 => crate::sched::idle(),
+            n => break usize::try_from(n).ok().filter(|&n| n <= max),
+        }
+    };
+    Some(len.map(|len| {
+        let mut data = vec![0u8; len];
+        // SAFETY: the page writes exactly the `len` bytes it announced
+        unsafe { js::js_file_read(data.as_mut_ptr()) };
+        data
+    }))
 }
 
 /// What tom-os keeps is in the browser's storage (web/disk.js).

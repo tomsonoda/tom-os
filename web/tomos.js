@@ -204,6 +204,59 @@ function startChat(body) {
     .finally(() => { r.done = true; if (wake) wake(); });
 }
 
+// --------------------------------------------------------------- files
+// Apps as files, to pass on (package.rs). The kernel asks for one when the
+// user has typed /install, and checks it and asks again before adding it.
+const fileDialog = document.getElementById("file");
+let offered = null; // the file the dialog offers
+let picked = null; // {max, length, bytes}: length -1 not chosen yet, -2 none
+function showFile(title, text, buttons) {
+  document.getElementById("file-title").textContent = title;
+  document.getElementById("file-text").textContent = text;
+  for (const id of ["file-choose", "file-share", "file-save"]) document.getElementById(id).hidden = !buttons.includes(id);
+  if (!fileDialog.open) fileDialog.showModal();
+}
+function offerFile(name, bytes) {
+  offered = new File([bytes], name, { type: "application/octet-stream" });
+  const share = navigator.canShare?.({ files: [offered] }) ? ["file-share"] : [];
+  showFile(name, "The app's program, without what it has kept. Whoever gets this file can add the app with /install.", [...share, "file-save"]);
+}
+document.getElementById("file-share").addEventListener("click", () => { navigator.share({ files: [offered] }).catch(() => {}); });
+document.getElementById("file-save").addEventListener("click", () => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(offered);
+  link.download = offered.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  fileDialog.close();
+});
+const chooser = document.getElementById("file-input");
+document.getElementById("file-choose").addEventListener("click", () => { chooser.value = ""; chooser.click(); });
+chooser.addEventListener("change", async () => {
+  const file = chooser.files[0], p = picked;
+  if (!file || !p || p.length !== -1) return;
+  if (file.size > p.max) {
+    document.getElementById("file-text").textContent = "That file is too big to be an app.";
+    return;
+  }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (p !== picked || p.length !== -1) return; // cancelled meanwhile
+    p.bytes = bytes;
+    p.length = bytes.length;
+  } catch {
+    p.length = -2;
+  }
+  fileDialog.close();
+  if (wake) wake();
+});
+fileDialog.addEventListener("close", () => {
+  if (picked && picked.length === -1) picked.length = -2;
+  offered = null;
+  typing.focus({ preventScroll: true });
+  if (wake) wake();
+});
+
 // ------------------------------------------------------------ the rest
 let line = "";
 const serialInput = [];
@@ -248,6 +301,16 @@ const env = {
   js_llm_status: () => (request ? request.status : 0),
   js_llm_read(out) { u8().set(request.body, out); },
   js_llm_abort() { if (request) request.abort.abort(); },
+  js_file_offer(name, nameLength, data, length) {
+    offerFile(new TextDecoder().decode(u8().slice(name, name + nameLength)), u8().slice(data, data + length));
+  },
+  js_file_pick(max) {
+    picked = { max, length: -1, bytes: null };
+    showFile("Add an app", "Choose a .tomapp file. You are asked again before it is added.", ["file-choose"]);
+  },
+  js_file_poll: () => (picked ? picked.length : -2),
+  js_file_read(out) { u8().set(picked.bytes, out); picked = null; },
+  js_file_cancel() { picked = null; fileDialog.close(); },
   js_disk_blocks: disk.blocks,
   js_disk_read(at, out, count) { disk.read(at, u8().subarray(out, out + count * disk.BLOCK), count); },
   js_disk_write(at, data, count) { disk.write(at, u8().subarray(data, data + count * disk.BLOCK), count); },

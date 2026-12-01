@@ -40,3 +40,13 @@ pub fn wifi_start() {}
 pub fn storage_wait() -> Result<(), alloc::string::String> {
     Ok(())
 }
+
+/// Lets the user take a file out of tom-os (there is no way here).
+pub fn offer_file(_name: &str, _data: &[u8]) -> bool {
+    false
+}
+
+/// Asks the user for a file from outside of tom-os (there is no way here).
+pub fn pick_file(_max: usize) -> Option<Option<alloc::vec::Vec<u8>>> {
+    None
+}
