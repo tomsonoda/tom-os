@@ -48,3 +48,8 @@ pub fn network_card(ip: u32, peer: u32, mask: u32) -> Option<alloc::boxed::Box<d
 pub fn debug_request(port: u16, data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     (port == debug::PORT).then(|| debug::request(data)).flatten()
 }
+
+/// Waits until what was written is kept (it is, when `flush` returns).
+pub fn storage_wait() -> Result<(), alloc::string::String> {
+    Ok(())
+}

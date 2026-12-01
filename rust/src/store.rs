@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! What outlives a restart: the files, and settings. Kept on a disk if the
-//! machine has one that may be used (only the Nothing Phone (3a), so far).
+//! machine has one that may be used (the Nothing Phone (3a), and browsers).
 //! Settings are not files, so that apps and the LLM do not see them.
-#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#![cfg_attr(target_arch = "x86_64", allow(dead_code))]
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -107,7 +107,8 @@ pub fn erase(key: &str) -> Result<(), String> {
     if !flush() {
         return Err(TROUBLE.with(|t| t.clone()).unwrap_or_default());
     }
-    AREA.with(|a| a.as_mut().map_or(Ok(()), Area::scrub))
+    AREA.with(|a| a.as_mut().map_or(Ok(()), Area::scrub))?;
+    arch::storage_wait()
 }
 
 /// Saves what has changed now; false if that failed (what has changed then
@@ -116,7 +117,7 @@ pub fn flush() -> bool {
     if AREA.with(|a| a.is_none()) {
         return true;
     }
-    let Some(since) = CHANGED.with(Option::take) else { return true };
+    let Some(since) = CHANGED.with(Option::take) else { return arch::storage_wait().is_ok() };
     let mut records: Vec<Record> = Vec::new();
     for (name, _) in fs::list().into_iter().filter(|(name, _)| !name.starts_with(b"tmp/")) {
         // (without one of them, the copy kept before is the better one)
@@ -132,10 +133,11 @@ pub fn flush() -> bool {
     SETTINGS.with(|s| records.extend(s.iter().map(|(k, v)| (SETTING, k.clone(), v.clone()))));
     let data = encode(&records);
     let result = AREA.with(|a| a.as_mut().map(|a| a.save(&data)));
-    let trouble = result.and_then(Result::err);
+    // (the area is not borrowed any more: other threads run while this waits)
+    let trouble = result.unwrap_or(Ok(())).and_then(|()| arch::storage_wait()).err();
     let saved = trouble.is_none();
     if !saved {
-        CHANGED.with(|c| *c = Some(since));
+        CHANGED.with(|c| *c = Some((since.0, c.map_or(since.1, |c| c.1))));
     }
     TROUBLE.with(|t| *t = trouble);
     saved
