@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Full-screen ("phone") layout test: the shell is the home screen, apps open
 on top of it, the bottom bar goes home or switches apps, and the card view
 shows the running apps. Drives
@@ -96,16 +97,16 @@ def main():
         step("the home screen is a chat: bubbles and replies", chat)
 
         def run_app():
-            vm.command('/lua tomos.write_file("apps/clicker.lua", [[%s]])' % CLICK_APP, PROMPT)
+            vm.command('/lua tomos.write_file("apps/clicker/main.lua", [[%s]])' % CLICK_APP, PROMPT)
             vm.command("/run clicker", "running", PROMPT)
             scr.wait_pixel(500, 400, APP_BG, "the app opens over the home screen")
             scr.wait_pixel(5, STATUS_H + 5, 0xFFFFFF, "canvas starts right below the status bar")
-            assert cat("size") == "%dx%d" % (W, H - STATUS_H - BAR_H)
+            assert cat("data/clicker/size") == "%dx%d" % (W, H - STATUS_H - BAR_H)
         step("an app opens full screen on top of the home screen", run_app)
 
         def click():
             ptr.click(300, 200)
-            wait_file("click", "300,%d" % (200 - STATUS_H))
+            wait_file("data/clicker/click", "300,%d" % (200 - STATUS_H))
             ptr.move(20, STATUS_H + 20)
             ptr.button(True)
             scr.wait_pixel(10, STATUS_H + 10, 0xFF0000, "button held down")
@@ -116,7 +117,7 @@ def main():
         def home_and_back():
             ptr.click(500, H - 12)               # click the home bar: home
             scr.wait_pixel(5, 400, HOME, "home screen")
-            vm.command("/ps", "apps/clicker.lua", PROMPT)   # still running
+            vm.command("/ps", "clicker", PROMPT)   # still running
             ptr.click(500, H - 12)               # at home: the running apps
             scr.wait_pixel(100, 150, OVERVIEW, "running apps")
             ptr.click(500, 400)                  # the only card
@@ -130,14 +131,14 @@ def main():
         step("the home bar goes home; apps keep running and can be reopened", home_and_back)
 
         def small():
-            vm.command('/lua tomos.write_file("apps/small.lua", [[%s]])' % SMALL_APP, PROMPT)
+            vm.command('/lua tomos.write_file("apps/small/main.lua", [[%s]])' % SMALL_APP, PROMPT)
             vm.command("/run small", "running", PROMPT)
             # 320x200 is enlarged 3x to 960x600, centred in the 1024x716 area
             ox, oy = (W - 960) // 2, STATUS_H + (H - STATUS_H - BAR_H - 600) // 2
             scr.wait_pixel(ox + 15, oy + 15, 0xFFFF00, "enlarged small canvas")
             scr.wait_pixel(ox + 500, oy + 300, 0x000080, "small canvas background")
             ptr.click(ox + 3 * 100 + 1, oy + 3 * 50 + 1)
-            wait_file("small", "100,50")
+            wait_file("data/small/small", "100,50")
         step("a small canvas is shown enlarged and clicks are scaled back", small)
 
         def swipe():
@@ -171,7 +172,7 @@ def main():
         def close():
             mon.keys("alt-q")                    # close the current app: back home
             scr.wait_pixel(5, 400, HOME, "home after closing the app")
-            vm.command("/ps", "apps/small.lua", PROMPT)
+            vm.command("/ps", "small", PROMPT)
             assert "clicker" not in vm.out.rsplit("/ps", 1)[1], "clicker should be closed"
             ptr.click(500, H - 12)
             scr.wait_pixel(100, 150, OVERVIEW, "running apps")

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Clocks, waiting and power, as the page provides them.
 
 use core::sync::atomic::{AtomicU64, Ordering};

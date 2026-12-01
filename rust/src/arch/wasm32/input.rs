@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Keyboard and pointer: the page's events. The page turns key events
 //! into PC scancodes; text from on-screen keyboards and input methods
 //! arrives as text.
@@ -50,4 +51,10 @@ pub fn poll() {
 /// Is there a pointer whose arrow should be drawn?
 pub fn has_pointer() -> bool {
     true
+}
+
+/// Should a keyboard be shown on the screen? (Where there is a touch
+/// screen and no keys.)
+pub fn wants_keyboard() -> bool {
+    false
 }

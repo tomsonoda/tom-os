@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The serial console: COM1.
 
 use super::pci::{inb, outb};

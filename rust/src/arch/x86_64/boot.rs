@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! What the boot loader passed: the Multiboot information structure.
 
 unsafe extern "C" {

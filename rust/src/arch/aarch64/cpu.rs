@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Interrupt controller, timer, clock and power of the ARM "virt" machine.
 
 use core::arch::asm;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::fdt;
 use super::mmio::Registers;
@@ -52,6 +53,17 @@ pub fn time_ms() -> u64 {
 /// its interrupt.
 pub fn halt() {
     let ticks = TICKS_PER_SECOND.load(Ordering::Relaxed) / 1000;
+    if !TIMER_WAKES.load(Ordering::Relaxed) {
+        // Without the interrupt controller set up, the timer cannot wake
+        // the CPU from its sleep, and something else does much later (on
+        // the phone, after some 50 to 100 ms: input was read that
+        // rarely). Wait the millisecond awake instead.
+        let end = counter() + ticks.max(1);
+        while counter() < end {
+            core::hint::spin_loop();
+        }
+        return;
+    }
     // SAFETY: the timer is only used here
     unsafe {
         asm!(
@@ -65,6 +77,10 @@ pub fn halt() {
         );
     }
 }
+
+/// Has the interrupt controller been set up so that the timer's interrupt
+/// reaches the CPU?
+static TIMER_WAKES: AtomicBool = AtomicBool::new(false);
 
 static CLOCK_AT_BOOT: AtomicU64 = AtomicU64::new(0);
 
@@ -121,6 +137,7 @@ pub fn init() {
         per_cpu.write32(0x080, per_cpu.read32(0x080) | 1 << TIMER_INTERRUPT); // group 1
         per_cpu.write8(0x400 + TIMER_INTERRUPT, 0x80); // priority
         per_cpu.write32(0x100, 1 << TIMER_INTERRUPT); // enable
+        TIMER_WAKES.store(true, Ordering::Relaxed);
     } else if let Some(gic) = tree.compatible("arm,cortex-a15-gic").or_else(|| tree.compatible("arm,gic-400")) {
         let (Some((distributor, _)), Some((cpu, _))) = (gic.reg(0), gic.reg(1)) else { return };
         let (distributor, cpu) = unsafe { (Registers::new(distributor), Registers::new(cpu)) };
@@ -128,6 +145,7 @@ pub fn init() {
         distributor.write32(0x100, 1 << TIMER_INTERRUPT); // enable
         cpu.write32(0x004, 0xFF); // let all priorities through
         cpu.write32(0x000, 1); // CPU interface on
+        TIMER_WAKES.store(true, Ordering::Relaxed);
     }
 }
 

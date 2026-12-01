@@ -123,16 +123,16 @@ pub(crate) const COMPILE_STOPPED: &str = "compile stopped by the host";
 crate::thread_local! {
     /// The running compile's watch (the state's interrupt and deadline), steps since the
     /// last look, and the limit that stopped it.
-    static COMPILE_WATCH: crate::nostd::cell::RefCell<Option<(crate::stdlib::pattern::Watch, Option<crate::LimitKind>)>> =
+    pub(crate) static COMPILE_WATCH: crate::nostd::cell::RefCell<Option<(crate::stdlib::pattern::Watch, Option<crate::LimitKind>)>> =
         const { crate::nostd::cell::RefCell::new(None) };
-    static COMPILE_TICKS: crate::nostd::cell::Cell<u32> = const { crate::nostd::cell::Cell::new(0) };
+    pub(crate) static COMPILE_TICKS: crate::nostd::cell::Cell<u32> = const { crate::nostd::cell::Cell::new(0) };
     /// The running compile's scan work (`compile_work`) and the most it may do.
-    static COMPILE_WORK: crate::nostd::cell::Cell<(u64, u64)> = const { crate::nostd::cell::Cell::new((0, u64::MAX)) };
+    pub(crate) static COMPILE_WORK: crate::nostd::cell::Cell<(u64, u64)> = const { crate::nostd::cell::Cell::new((0, u64::MAX)) };
     /// Whether the running compile must stop (its watch or its scan work said so).
-    static COMPILE_STOP: crate::nostd::cell::Cell<bool> = const { crate::nostd::cell::Cell::new(false) };
+    pub(crate) static COMPILE_STOP: crate::nostd::cell::Cell<bool> = const { crate::nostd::cell::Cell::new(false) };
     /// What the parse reading from `load`'s reader holds as it asks for more, and the room
     /// it has after the reader ran (`parse_reading`).
-    static PARSE_READING: crate::nostd::cell::Cell<(usize, Option<usize>)> = const { crate::nostd::cell::Cell::new((0, None)) };
+    pub(crate) static PARSE_READING: crate::nostd::cell::Cell<(usize, Option<usize>)> = const { crate::nostd::cell::Cell::new((0, None)) };
 }
 
 /// Exchanged around `load`'s reader: the parser sets what it holds before it reads on,
@@ -309,7 +309,7 @@ crate::thread_local! {
     /// next compile or call from the host instead of before this one returns (freeing a
     /// multi-megabyte source's tokens and syntax tree took tens of milliseconds, after
     /// the interrupt or after a successful compile, with no look at the interrupt).
-    static DEFERRED: crate::nostd::cell::RefCell<Deferred> = const { crate::nostd::cell::RefCell::new(Vec::new()) };
+    pub(crate) static DEFERRED: crate::nostd::cell::RefCell<Deferred> = const { crate::nostd::cell::RefCell::new(Vec::new()) };
 }
 
 /// What waits to be freed, each with the bytes charged for it.
@@ -338,7 +338,7 @@ pub(crate) fn take_deferred() -> Deferred {
 crate::thread_local! {
     /// Whether what the running compile is done with is freed later (`release`): for a
     /// compile from the host, whose next call frees it.
-    static DEFERRING: crate::nostd::cell::Cell<bool> = const { crate::nostd::cell::Cell::new(false) };
+    pub(crate) static DEFERRING: crate::nostd::cell::Cell<bool> = const { crate::nostd::cell::Cell::new(false) };
 }
 
 /// Sets whether `release` defers, for the compile about to run: what it was.
@@ -482,14 +482,19 @@ pub(crate) fn compile_ticks(n: u32) -> bool {
         // Past its scan work, or told to stop during it, a compile stops at once.
         return COMPILE_STOP.with(crate::nostd::cell::Cell::get);
     }
-    let stop = COMPILE_WATCH.with(|w| {
-        let mut w = w.borrow_mut();
-        let Some((watch, stop)) = w.as_mut() else { return false };
-        if stop.is_none() {
-            *stop = watch.stop();
+    // (tom-os: the host's clock may run another thread's Lua, so the watch is taken out
+    // while it is asked, not borrowed)
+    let stop = match COMPILE_WATCH.with(|w| w.borrow_mut().take()) {
+        None => false,
+        Some((watch, mut stop)) => {
+            if stop.is_none() {
+                stop = watch.stop();
+            }
+            let stopped = stop.is_some();
+            COMPILE_WATCH.with(|w| w.replace(Some((watch, stop))));
+            stopped
         }
-        stop.is_some()
-    });
+    };
     if stop {
         COMPILE_STOP.with(|s| s.set(true));
     }

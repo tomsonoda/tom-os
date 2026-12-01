@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Memory-mapped device registers, and the address space.
 
 use core::arch::asm;

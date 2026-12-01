@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! virtio devices, "legacy" interface: the queues shared with a device.
 //! How a device is found and its registers are reached differs between
 //! machines (PCI I/O ports on a PC, memory-mapped registers on ARM); that

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The tom-os kernel. Everything is Rust except the boot code and the
 //! thread switch (arch/x86_64/boot.asm).
 #![no_std]
@@ -14,6 +15,7 @@ pub(crate) use arch::{cpu, sound};
 mod agent;
 mod apps;
 mod console;
+mod dhcp;
 mod fs;
 mod gfx;
 mod home;
@@ -22,11 +24,18 @@ mod json;
 mod lua;
 mod mem;
 mod net;
+mod package;
 mod run;
 mod sched;
+mod sha256;
 mod shell;
+mod snapshot;
 mod start;
+mod store;
 mod tcp;
+mod vault;
 mod virtio;
 mod virtio_net;
 mod wm;
+#[cfg(target_arch = "aarch64")]
+mod wpa;

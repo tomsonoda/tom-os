@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Kernel entry point.
 
 use crate::arch::display;
 use crate::rt::{self, ui};
-use crate::{console, cpu, home, kprint, mem, net, shell, sound, wm};
+use crate::{console, cpu, home, kprint, mem, net, shell, sound, store, wm};
 
 /// Graphical mode unless gui=0 was passed or no suitable display exists.
 fn start_graphics() {
@@ -66,5 +67,15 @@ pub fn main(boot_arg: usize) -> ! {
         "not found"
     };
     kprint!("{memory} MiB memory, network {network}. Type /help for commands.\n\n{}", ui::END);
+    // a phone has no other place to say how its touch screen's start went:
+    // a note on the home screen (which hides the lines above)
+    #[cfg(target_arch = "aarch64")]
+    if let Some(report) = crate::arch::input::touch_report() {
+        kprint!("{}{report}\n{}", ui::NOTE, ui::END);
+    }
+    if let Some(trouble) = store::init() {
+        kprint!("{}{trouble}\n{}", ui::NOTE, ui::END);
+    }
+    crate::arch::wifi_start();
     shell::run()
 }

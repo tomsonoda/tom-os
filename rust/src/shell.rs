@@ -1,14 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The top-level prompt: slash commands are handled locally, everything
 //! else goes to the agent.
 
 
+use alloc::string::String;
+
 use crate::apps::{self, Started};
-use crate::rt::{self, console, lossy, ui};
-use crate::{agent, cpu, fs, home, kprint, mem, net, run, sound, wm};
+use crate::rt::{self, console, lossy, plain, plain_line, ui};
+use crate::vault::{self, Access};
+use crate::{agent, cpu, fs, home, kprint, mem, net, run, sound, store, wm};
 
 const HELP: &str = "Type what you want in plain language; the agent answers or builds an app for it.
 Commands:
-  /apps          list files (apps are saved as apps/<name>.lua)
+  /apps          list files (an app is apps/<name>/main.lua)
   /run <name>    start an app (Ctrl-C stops it)
   /ps, /kill <id>  list and stop running apps (graphical mode)
   /display <w>x<h> [scale]  change the screen size (graphical mode)
@@ -21,8 +25,12 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
   /cat <path>    show a file
   /rm <path>     delete a file
   /lua <code>    run one line of Lua
+  /pack <name> [author]  make one file of an app, to pass on
+  /install <path>  add an app from such a file (asks first)
   /clear         forget the conversation
   /info          memory, network and LLM settings
+  /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a);
+                 /wifi forget  leaves it and forgets its key
   /set llm <ip:port> | model <name> | path <url path>
                  change which LLM server and model are used
   /reboot, /halt
@@ -50,18 +58,15 @@ fn cmd_info() {
     kprint!("tom-os {}\n", rt::VERSION);
     let (used, total) = (mem::used(), mem::total());
     kprint!("memory : {} KiB used of {} MiB\n", used / 1024, total >> 20);
-    if let Some((mac, ip)) = net::address() {
-        let [a, b, c, d, e, f] = mac;
-        kprint!(
-            "network: virtio-net {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {}.{}.{}.{}\n",
-            ip >> 24,
-            (ip >> 16) & 255,
-            (ip >> 8) & 255,
-            ip & 255
-        );
-    } else {
+    let cards = net::cards();
+    if cards.is_empty() {
         kprint!("network: no device\n");
     }
+    for (what, [a, b, c, d, e, f], ip) in cards {
+        let [i, j, k, l] = ip.to_be_bytes();
+        kprint!("network: {what} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {i}.{j}.{k}.{l}\n");
+    }
+    kprint!("storage: {}\n", store::describe());
     if graphical() {
         let (w, h, scale) = wm::display();
         let layout = if full_screen() { "full screen" } else { "windows" };
@@ -129,6 +134,42 @@ fn cmd_layout(arg: &str) {
     }
 }
 
+/// Asks before adding an app somebody else made.
+fn install(path: &[u8]) {
+    let p = match apps::open_package(path) {
+        Ok(p) => p,
+        Err(e) => return error(&e),
+    };
+    let size = p.files.iter().map(|f| f.1.len()).sum::<usize>();
+    let author = match p.facts.get(b"author") {
+        b"" => String::from("not given"),
+        a => plain_line(a),
+    };
+    kprint!(
+        "app: {} ({})\nauthor, as the sender wrote it (not checked): {author}\n{} files, {size} bytes{}\n",
+        plain_line(p.facts.get(b"name")),
+        plain_line(p.facts.get(b"title")),
+        p.files.len(),
+        if p.facts.share() { "" } else { "; not to be passed on" }
+    );
+    if !console_yes("add it? (y/n) ") {
+        return console(b"not added\n");
+    }
+    match apps::install(&p) {
+        Ok(name) => kprint!("added; start it with /run {}\n", plain_line(&name)),
+        Err(e) => error(&e),
+    }
+}
+
+/// Asks the user; anything but y means no. What was typed before the
+/// question is not an answer to it.
+pub fn console_yes(question: &str) -> bool {
+    crate::console::forget_typed();
+    kprint!("{question}");
+    let answer = crate::console::readline(8, false);
+    answer.is_some_and(|a| matches!(a.trim_ascii(), b"y" | b"Y" | b"yes"))
+}
+
 fn command(line: &[u8]) {
     let line = lossy(line);
     let (name, arg) = match line.split_once(' ') {
@@ -140,7 +181,12 @@ fn command(line: &[u8]) {
         "/apps" | "/ls" => {
             let files = fs::list();
             for (name, len) in &files {
-                kprint!("  {:<40} {len} bytes\n", lossy(name));
+                let of = match vault::split(name) {
+                    Some((b"apps", app, _)) if fs::received(app) => "  (received)",
+                    None if name.starts_with(b"apps/") => "  (old kind: cannot be run; copy it to apps/<name>/main.lua)",
+                    _ => "",
+                };
+                kprint!("  {:<40} {len} bytes{of}\n", plain_line(name));
             }
             if files.is_empty() {
                 console(b"  (no files yet - ask the agent to make an app)\n");
@@ -163,43 +209,57 @@ fn command(line: &[u8]) {
                 console(b"usage: /kill <id>   (ids are shown by /ps)\n");
             }
         }
-        "/cat" => match fs::read(arg.as_bytes()) {
+        "/cat" => match fs::read_as(&Access::User, arg.as_bytes()) {
             None => kprint!("no such file: {arg}\n"),
             Some(data) => {
-                console(&data);
+                console(plain(&data).as_bytes());
                 if data.last().is_some_and(|&b| b != b'\n') {
                     console(b"\n");
                 }
             }
         },
         "/rm" => {
-            if fs::delete(arg.as_bytes()) {
+            if fs::delete_as(&Access::User, arg.as_bytes()) {
                 kprint!("deleted {arg}\n");
             } else {
                 kprint!("no such file: {arg}\n");
             }
         }
         "/lua" => {
-            if let Err(e) = run::lua_run("lua", arg.as_bytes(), true, 0).0 {
-                error(&e);
+            if let Err(e) = run::lua_run("lua", arg.as_bytes(), Access::User, true, 0).0 {
+                error(&plain(e.as_bytes()));
             }
         }
+        "/pack" => {
+            let (app, author) = arg.split_once(' ').unwrap_or((arg, ""));
+            match apps::pack(app.as_bytes(), author.trim().as_bytes()) {
+                Ok(path) => kprint!("made {path} (the program only, not what the app has kept)\n"),
+                Err(e) => error(&e),
+            }
+        }
+        "/install" => install(arg.as_bytes()),
         "/clear" => {
             agent::reset();
             console(b"conversation cleared\n");
         }
         "/set" => match arg.split_once(' ').map(|(key, value)| (key, value.trim_start_matches(' '))) {
             Some((key, value)) if agent::set(key, value.as_bytes()) => {
+                store::set(key, Some(value.as_bytes()));
                 kprint!("{key} = {}\n", lossy(&agent::setting(key)));
             }
             _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
         },
         "/info" => cmd_info(),
+        "/wifi" => crate::arch::wifi(arg),
         "/halt" => {
             console(b"powering off\n");
+            store::flush();
             cpu::poweroff();
         }
-        "/reboot" => cpu::reboot(),
+        "/reboot" => {
+            store::flush();
+            cpu::reboot()
+        }
         _ => kprint!("unknown command {name} (try /help)\n"),
     }
 }

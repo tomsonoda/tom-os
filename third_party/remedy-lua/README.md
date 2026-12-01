@@ -20,5 +20,10 @@ tom-os runs it inside the kernel, so the crate was changed to build with
 - Left out: `src/front_oracle` (a test-only feature), tests, benches and
   examples. `Cargo.toml` lists the two new dependencies.
 
+- `src/park.rs` (new) saves and restores what the crate keeps "per thread",
+  for the kernel's thread switch; the statics it needs are `pub(crate)`, and
+  `diag::compile_ticks` no longer holds a borrow while it asks the clock
+  (which may switch threads).
+
 Nothing else was changed. The port was checked on a host build against the
 unported crate and against C Lua 5.4.6 with a set of comparison scripts.

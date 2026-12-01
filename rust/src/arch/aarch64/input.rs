@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Keyboard and pointer: virtio input devices (a keyboard, and a tablet
 //! that reports where the host's pointer is). They send the same events
-//! as Linux input devices: (type, code, value).
+//! as Linux input devices: (type, code, value). On a phone, its touch
+//! screen is the pointer.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::{display, touch};
 use crate::rt::KCell;
 use crate::virtio::{self, Kind, Queue, Transport};
 use crate::{console, wm};
@@ -66,7 +70,14 @@ fn scancode(key: u16) -> Option<(u8, bool)> {
 
 /// The host pointer is followed exactly.
 pub fn pointer_absolute() -> bool {
-    INPUT.with(|i| !i.devices.is_empty())
+    INPUT.with(|i| !i.devices.is_empty()) || touch::present()
+}
+
+/// What the touch screen's driver has to say about its start, once.
+static TOUCH_REPORT: KCell<Option<String>> = KCell::new(None);
+
+pub fn touch_report() -> Option<String> {
+    TOUCH_REPORT.with(Option::take)
 }
 
 /// Starts the keyboard and the pointer (graphical mode).
@@ -83,6 +94,10 @@ pub fn init_pointer() {
         devices.push(Device { dev, events });
     }
     INPUT.with(|i| i.devices = devices);
+    if let Some(size) = display::native_size() {
+        let report = touch::start(size);
+        TOUCH_REPORT.with(|r| *r = report);
+    }
 }
 
 enum Event {
@@ -142,6 +157,11 @@ pub fn poll() {
         }
         out
     });
+    if let Some((x, y, down)) = touch::poll() {
+        if wm::active() {
+            wm::mouse_abs(x, y, down as i32, 0);
+        }
+    }
     for e in events {
         match e {
             Event::Key(code, extended, down) => console::key(code, extended, down),
@@ -154,8 +174,14 @@ pub fn poll() {
     }
 }
 
-/// Is there a pointer whose arrow should be drawn? (Not on a phone, until
-/// its touch screen has a driver.)
+/// Is there a pointer whose arrow should be drawn? (Not on a phone: a
+/// finger needs none.)
 pub fn has_pointer() -> bool {
     INPUT.with(|i| !i.devices.is_empty())
+}
+
+/// Should a keyboard be shown on the screen? (Where there is a touch
+/// screen and no keys.)
+pub fn wants_keyboard() -> bool {
+    touch::present() && INPUT.with(|i| i.devices.is_empty())
 }

@@ -17,6 +17,12 @@ SECTIONS
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)
     }
+    /* the radio firmware, in images built with it (Makefile: FIRMWARE) */
+    .firmware : ALIGN(4096) {
+        __firmware_start = .;
+        KEEP(*firmware.pack(.data))
+        __firmware_end = .;
+    }
     .data : ALIGN(4096) {
         *(.data .data.*)
         *(.got .got.*)

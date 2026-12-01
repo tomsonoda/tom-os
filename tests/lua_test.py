@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Lua compatibility test: runs the scripts in tests/lua inside tom-os and
 compares their output with what C Lua 5.4 printed (the .expected files, made
 with `lua5.4 name.lua` in that directory). Also checks the limits that keep
@@ -52,8 +53,8 @@ def main():
             vm.expect("interrupted", 20), vm.expect(PROMPT)))
 
         step("errors name the file and line, with a traceback", lambda: (
-            vm.command('/lua tomos.write_file("apps/bad.lua", "local x = 1\\nlocal function f() error(\\"deep\\") end\\nf()\\n")', PROMPT),
-            vm.command("/run bad", "apps/bad.lua:2: deep", "stack traceback", PROMPT)))
+            vm.command('/lua tomos.write_file("apps/bad/main.lua", "local x = 1\\nlocal function f() error(\\"deep\\") end\\nf()\\n")', PROMPT),
+            vm.command("/run bad", "apps/bad/main.lua:2: deep", "stack traceback", PROMPT)))
 
         step("require, loadfile and dofile read the in-memory filesystem", lambda: (
             vm.command('/lua tomos.write_file("lib/m.lua", "return {v = 41}") tomos.write_file("d.lua", "return 1")', PROMPT),

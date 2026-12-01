@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Japanese display and input test (graphical mode): text drawn with the
 Japanese font, and the input method driven from the QEMU keyboard: romaji to
 kana, conversion through the (mock) LLM, katakana, editing."""
@@ -188,7 +189,7 @@ def main():
         step("UTF-8 typed on the serial console still works", serial_utf8)
 
         def app_text():
-            vm.command('/lua tomos.write_file("apps/jp.lua", [[gfx.mode(320, 100, "日本語") '
+            vm.command('/lua tomos.write_file("apps/jp/main.lua", [[gfx.mode(320, 100, "日本語") '
                        'while true do gfx.clear(0) gfx.text(0, 0, "日本", 0xFFFFFF) gfx.flip() end]])', PROMPT)
             vm.command("/run jp", "running", PROMPT)
             time.sleep(1.0)

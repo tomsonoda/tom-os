@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Sound: Intel AC'97 audio driver (QEMU -device AC97) and a small
 //! software synthesizer. Output is 48 kHz, 16-bit stereo. A ring of 32 DMA
 //! buffers is kept filled a little ahead of the play position by `poll`,
@@ -17,6 +18,9 @@ const FRAMES: usize = 512;
 /// buffers mixed ahead of the play position: about 85 ms
 const AHEAD: usize = 8;
 const MAX_VOICES: usize = 96;
+/// for one app, so that the others can be heard
+const MAX_OF_ONE: usize = 64;
+const LONGEST_MS: i32 = 60_000;
 
 // bus master registers, PCM out channel
 const PO_BDBAR: u16 = 0x10;
@@ -237,7 +241,8 @@ impl Sound {
     }
 
     fn add(&mut self, voice: Voice) -> bool {
-        let room = self.voices.len() < MAX_VOICES;
+        let of_one = self.voices.iter().filter(|v| v.owner == voice.owner).count();
+        let room = self.voices.len() < MAX_VOICES && of_one < MAX_OF_ONE;
         if room {
             self.voices.push(voice);
         }
@@ -268,6 +273,7 @@ pub fn tone(freq: f64, ms: i32, vol: f64, wave: Wave, delay_ms: i32, owner: usiz
     if !(freq > 0.0 && freq <= 20000.0) || ms <= 0 {
         return false;
     }
+    let (ms, delay_ms) = (ms.min(LONGEST_MS), delay_ms.clamp(0, 2 * LONGEST_MS));
     let step = (freq / RATE as f64 * 4294967296.0) as u32;
     let noise = 0x9E37_79B9 ^ cpu::time_ms() as u32 ^ step;
     let source = Source::Wave { wave, phase: 0, step, noise };
@@ -302,6 +308,19 @@ pub fn stop(owner: usize) {
     })
 }
 
+/// Its program has ended: what `owner` still has to play ends soon.
+pub fn fade(owner: usize) {
+    SOUND.with(|s| {
+        if let Some(s) = s {
+            let most = frames(5000);
+            s.voices.retain(|v| v.owner != owner || v.delay < most);
+            for v in s.voices.iter_mut().filter(|v| v.owner == owner) {
+                v.len = v.len.min(v.pos + most - v.delay);
+            }
+        }
+    })
+}
+
 /// Is a sound of `owner` (0: any) playing or waiting to play?
 pub fn busy(owner: usize) -> bool {
     SOUND.with(|s| s.as_ref().is_some_and(|s| s.voices.iter().any(|v| owner == 0 || v.owner == owner)))
@@ -322,8 +341,12 @@ pub fn melody(notes: &[u8], default_ms: i32, vol: f64, wave: Wave, owner: usize)
         let ms = length
             .and_then(|l| core::str::from_utf8(&l[..digits]).ok()?.parse::<i32>().ok())
             .filter(|&ms| ms > 0)
-            .unwrap_or(default_ms);
-        let name = head[0].to_ascii_uppercase();
+            .unwrap_or(default_ms)
+            .min(LONGEST_MS);
+        if at > LONGEST_MS {
+            break;
+        }
+        let Some(name) = head.first().map(u8::to_ascii_uppercase) else { continue };
         if matches!(name, b'R' | b'-') {
             at += ms; // a rest
             continue;

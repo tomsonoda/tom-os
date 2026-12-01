@@ -6,9 +6,9 @@ There are no pre-installed applications. The system boots straight into an agent
 
 ```
 tom-os> make a number guessing game
-  [write_file] apps/guess.lua (612 bytes)
+  [write_file] apps/guess/main.lua (612 bytes)
   [run_lua] 58 bytes ... ok
-  [launch_app] apps/guess.lua
+  [launch_app] apps/guess/main.lua
 Guess a number from 1 to 100: _
 ```
 
@@ -18,7 +18,7 @@ The project was inspired by [llm.asm](https://github.com/alesha-pro/llm.asm) but
 
 ## Status
 
-Runs under QEMU as a PC (x86-64) and as a 64-bit ARM machine (aarch64, QEMU's `virt` machine), and in a web browser (the kernel compiled to WebAssembly; see [In a browser](#in-a-browser)). The ARM version is the first step towards Android devices; it does not run on a real phone yet.
+Runs under QEMU as a PC (x86-64) and as a 64-bit ARM machine (aarch64, QEMU's `virt` machine), and in a web browser (the kernel compiled to WebAssembly; see [In a browser](#in-a-browser)). The ARM version is the first step towards Android devices; it also runs natively on one phone, the Nothing Phone (3a), experimentally (see below).
 
 | Works | Not yet |
 |---|---|
@@ -28,10 +28,10 @@ Runs under QEMU as a PC (x86-64) and as a 64-bit ARM machine (aarch64, QEMU's `v
 | Graphical desktop: a chat-style home screen for the prompt and full-screen apps on top (switched by dragging the bottom bar), or overlapping windows; mouse; apps that draw pixels | GPU acceleration, touch gestures from a trackpad |
 | Sound: an AC'97 driver and a synthesizer (tones, melodies, samples) for apps (PC version) | Sound in the ARM version; recording, sound files (WAV/MP3) |
 | Screen size and 2x/3x/4x scaling, at boot or with `/display` | Following the host window size automatically (QEMU scales the picture instead) |
-| Several apps running at once | Process isolation between apps |
+| Several apps running at once, kept apart from each other by the Lua runtime ([Apps from others](#apps-from-others)) | Isolation by the CPU (user mode); sending apps between devices |
 | Booting from an ISO (BIOS) | UEFI boot, installing to disk |
-| In-memory filesystem | Storage that survives a reboot |
-| LLM access over plain HTTP | TLS, DHCP, DNS |
+| In-memory filesystem; kept across restarts on the Nothing Phone (3a) if chosen when building | Storage on other machines |
+| LLM access over plain HTTP | TLS, DNS |
 
 ## Requirements
 
@@ -117,9 +117,9 @@ Without further settings the script starts a small stand-in for the LLM on the p
 
 The script has been tried on Linux with the same QEMU options, not on a phone: expect the Termux packages or the speed to need adjusting.
 
-**Natively on the Nothing Phone (3a)** (experimental): tom-os instead of Android, started with `fastboot boot`, which writes nothing to the phone: holding the power button until it restarts brings Android back.
+**Natively on the Nothing Phone (3a)** (experimental): tom-os instead of Android, started with `fastboot boot`, which installs nothing on the phone (unless the image is made to keep data, see "Storage" below, tom-os writes nothing either): holding the power button until it restarts brings Android back.
 
-What works so far: tom-os starts and shows its home screen on the phone's own display (it draws into the framebuffer the boot loader leaves on). There is no input yet (the touch screen needs a driver) and no network, so nothing can be typed. A band at the bottom of the screen fills up during start-up, and a fatal error shows a red screen with the message, because a phone has no serial port to report on.
+What works so far, tried on the phone: tom-os starts and shows its home screen on the phone's own display (it draws into the framebuffer the boot loader leaves on), the touch screen works, and a keyboard on the screen types into the shell and into apps. Dragging scrolls the conversation. The network is the USB cable: the phone appears as a network card (CDC Ethernet) of the computer it is plugged into, so the computer runs the LLM gateway (step 3). Wi-Fi works in an image built with the radio's firmware (below). Apps and settings can outlive a restart (below). The CPU does not sleep between events yet, so the phone gets warm. A band at the bottom of the screen fills up during start-up, and a fatal error shows a red screen with the message, because a phone has no serial port to report on.
 
 1. Unlock the boot loader. This erases everything on the phone. Before doing it, download the firmware matching the phone's current Nothing OS build from the community [Nothing OS Firmware Archive](https://spike0en.github.io/nothing_archive/docs/firmware), to be able to restore the phone later. In Android: Settings -> About phone -> tap the build number 7 times; Settings -> System -> Developer options -> turn on "OEM unlocking" and "USB debugging". Then, with the phone connected to a computer that has the Android platform tools (`brew install android-platform-tools` on a Mac):
 
@@ -137,9 +137,35 @@ What works so far: tom-os starts and shows its home screen on the phone's own di
 
    `make phone` builds the same image (`build/aarch64/tomos-nothing-phone-3a.img`).
 
-3. To go back to Android, hold the power button until the phone restarts. To restore it completely and lock the boot loader again, flash the stock firmware first (see the archive's guides) and only then run `fastboot flashing lock`; locking a phone that is not fully stock can make it unbootable.
+3. With the cable connected, the computer gets the address 10.0.2.2 from the phone (a Mac may ask whether to allow the accessory). Run the gateway there, so that the phone can reach it:
 
-Facts this relies on (from people who have booted other systems on this phone, not yet checked by tom-os on a real phone): the boot loader accepts an unsigned image with `fastboot boot`, enters the kernel at EL1 with the MMU off, passes its device tree in `x0`, and leaves the splash screen at `0xe3940000`, 1080x2392, 4 bytes per pixel. To avoid resetting the phone, tom-os maps only the memory the boot loader lists (the firmware's own memory is not in that list) and never touches anything else. `tests/native_phone_test.py` imitates this start in QEMU.
+   ```sh
+   python3 tools/claude_gateway.py --bind 10.0.2.2
+   ```
+
+   `/info` on the phone shows the state of the cable.
+
+4. To go back to Android, hold the power button until the phone restarts. To restore it completely and lock the boot loader again, flash the stock firmware first (see the archive's guides) and only then run `fastboot flashing lock`; locking a phone that is not fully stock can make it unbootable.
+
+Facts this relies on (found to hold on a phone with Nothing OS build B4.1-260928-1204): the boot loader accepts an unsigned image with `fastboot boot`, enters the kernel at EL1 with the MMU off, passes its device tree in `x0`, and leaves the splash screen at `0xe3940000`, 1080x2392, 4 bytes per pixel. To avoid resetting the phone, tom-os maps only the memory the boot loader lists (the firmware's own memory is not in that list) and never touches anything else. `tests/native_phone_test.py` imitates this start in QEMU.
+
+The touch screen (`rust/src/arch/aarch64/touch.rs`) is a FocalTech FT3683G on an SPI bus of the Qualcomm chip. Getting to it takes more than the bus: the controller's two power supplies are switched on through the power controller (RPMh); the firmware has closed the bus's queues to the CPU, so bytes go through the chip's DMA engine for serial engines (GSI); and the unit in front of memory (the SMMU) restarts the phone when a device it has no entry for touches memory, so both the DMA engine and the serial engines get an entry and a translation table that maps two pages for them. The on-screen keyboard is in the window manager and is tested in QEMU (`tests/osk_test.py`, with `osk=1`).
+
+**Wi-Fi.** The radio's firmware is the phone maker's and is not part of tom-os. To build an image with it for your own phone (do not pass such an image on), take the files of `image/qca6750/` from the modem partition (`modem.img`, a FAT file system) of the firmware that matches the phone, and:
+
+```
+python3 tools/phone_firmware.py <directory> build/firmware.pack
+make phone FIRMWARE=build/firmware.pack
+fastboot boot build/aarch64/tomos-nothing-phone-3a-wifi.img
+```
+
+[docs/nothing-phone-3a-firmware.md](docs/nothing-phone-3a-firmware.md) explains the files, how the driver works, and what to change for another country or phone.
+
+On the phone, `/wifi` lists the networks and `/wifi <name>` joins one; it asks for the password. Networks with WPA2 and a password can be used (tried: 5 GHz; not WPA3-only ones, not ones without a password), at the rates of 802.11a/g, and the radio is set up for Japan (`COUNTRY` in `wifi/station.rs`). A lost connection is made again. The LLM gateway then has to be reachable on that network (`/set llm <ip:port>`); tom-os talks plain HTTP to it, and the gateway asks nobody for a password, so let only the phone reach it.
+
+**Storage.** Files (apps), what `/set` changed, and the name and key of the Wi-Fi network joined last are saved a second or so after a change; `/info` shows how much. They are in 64 MiB of the phone's storage (UFS) that belong to no partition: blocks 1030144 to 1046527 (of 4096 bytes) of logical unit 4. This was found free on one phone; another one, or another version of its software, may have something there. So at every start tom-os reads the partition table and uses the place only if the table is intact and leaves it free, and the first time only if all of it is blank; otherwise nothing is saved, and a note says why. The only function that writes (`write` in `ufs.rs`) refuses anything outside. Even so it is off unless the image is made with `make phone STORAGE=1` (the kernel argument `storage=1`); use that only on a phone whose contents you can lose. The image published for download does not have it. Two copies are written in turn (`snapshot.rs`), so that the previous one remains if the power goes meanwhile. Nothing is encrypted: whoever can start something of their own on the phone can read the Wi-Fi key. `/wifi forget` removes it and overwrites the old copies; flash memory may keep remains that software cannot reach. Settings are not files, so apps and the LLM do not see them.
+
+The USB port (`usb.rs`) is a DWC3 controller the boot loader leaves powered and stopped; its accesses to memory go through the translation the boot loader set up for it, which lets them through as they are. `make phone-debug` makes an image in which the computer at the other end of the cable can read and write the phone's memory and call its firmware (`debug.rs`, `tools/phone_debug.py`), for writing drivers. Whoever is at the other end of the cable then controls the phone, so it is off in the ordinary image.
 
 Running the ARM kernel at full speed needs the Android Virtualization Framework, which only some devices offer for custom virtual machines; the kernel supports that kind of machine (`DEVICES=pci` above) but has not been tried there.
 
@@ -305,13 +331,14 @@ On macOS, `make run-gui` also starts QEMU with `-display cocoa,zoom-to-fit=on`, 
 | Command | What it does |
 |---|---|
 | (plain text) | Ask the agent |
-| `/apps` | List files (apps are saved as `apps/<name>.lua`) |
+| `/apps` | List files (an app is `apps/<name>/main.lua`) |
 | `/run <name>` | Start an app (graphical mode: on its own screen or window) |
 | `/ps` `/kill <id>` | List and stop running apps (graphical mode) |
 | `/display <w>x<h> [scale]` | Change the screen size (graphical mode) |
 | `/layout full` `/layout windows` | One app at a time, or overlapping windows (graphical mode) |
 | `/cat <path>` `/rm <path>` | Show or delete a file |
 | `/lua <code>` | Run one line of Lua |
+| `/pack <name> [author]` `/install <path>` | Make one file of an app, to pass on; add an app from such a file (asks first) |
 | `/clear` | Forget the conversation |
 | `/info` | Memory, network and LLM settings |
 | `/set llm <IP:port>` `/set model <name>` `/set path <path>` | Change the LLM server and model after boot |
@@ -427,20 +454,20 @@ python3 tools/claude_gateway.py
 
 - Memory safety: the kernel is Rust, and `unsafe` is confined to the code that touches hardware or raw memory: the machine-specific modules under `rust/src/arch` (port and register access, the interrupt table, boot information, the thread switch, the display and sound hardware), the heap allocator (`mem.rs`), the rings and buffers shared with virtio devices (`virtio.rs`), the framebuffer surface (`gfx.rs`), and a few lines in `sched.rs`, `start.rs` and `rt.rs`. The agent, the shell, HTTP, JSON, TCP/IP, the file system, the window manager, the home screen, the console, app management and the Lua bindings contain no `unsafe` at all. Windows, terminals and threads are named by ids that are never reused, so code that holds a stale one finds nothing instead of touching freed memory.
 - The home screen's chat view (`rust/src/home.rs`) reads the shell's ordinary output. Private escape sequences, which terminals ignore, mark what each piece of text is (an answer, a step, an error, the waiting indicator, or something to leave out), so the serial console and the windows layout still show the plain text.
-- Single address space. Threads are cooperative: an app gives up the CPU whenever it waits for input, sleeps or shows a frame, and the Lua runtime also yields every few thousand instructions, so a busy app cannot freeze the others.
+- Single address space. Threads are cooperative: an app gives up the CPU whenever it waits for input, sleeps or shows a frame, and the Lua runtime also yields every few thousand instructions, so a busy app slows the others down but does not stop them (a single call of a library function runs to its end, and those are limited in size).
 - All devices are polled; interrupts are only used to wake the CPU from `HLT`, so the system does not spin while idle.
 - Graphics use the linear framebuffer of QEMU's standard display adapter (1024x768). The window manager keeps one buffer per window and redraws only the part of the screen that changed. The 8x16 font is read from the VGA adapter at boot.
-- Every app run gets a fresh Lua state with a memory limit. `Ctrl-C`, closing the window and time limits can always stop it; a script cannot catch that stop with `pcall`. The interpreter contains no `unsafe` code, so a bug in it cannot corrupt kernel memory the way a bug in a C interpreter could.
+- Every app run gets a fresh Lua state with a memory limit. `Ctrl-C`, closing the window and time limits stop it, the next time the interpreter looks; a script cannot catch that stop with `pcall`. The interpreter contains no `unsafe` code, so a bug in it cannot corrupt kernel memory the way a bug in a C interpreter could.
 - The LLM protocol is chat completions JSON with `tools`. Responses with `Content-Length` and with chunked encoding are both handled.
 
 ### API available to apps
 
 In addition to Lua's `string`, `table`, `math`, `utf8` and `coroutine`:
 
-- `io.write` `io.read` `io.lines` `io.open` (reading and writing the in-memory filesystem)
+- `io.write` `io.read` `io.lines` `io.open` (the app's own files: paths start in its folder)
 - `os.time` `os.date` `os.clock` `os.remove` `os.rename` `os.exit`
 - `tomos.cls()` `tomos.getkey([timeout_ms])` `tomos.sleep(ms)` `tomos.readline([prompt])` `tomos.time_ms()` `tomos.files()` `tomos.read_file(path)` `tomos.write_file(path, data)`
-- `require('name')` (looks for `name.lua`, `apps/name.lua`, `lib/name.lua`)
+- `require('name')` (looks for `name.lua` and `lib/name.lua` in the app's folder)
 - Text screen control through ANSI escape sequences (colors, cursor movement, clearing)
 
 Sound (when `sound.available()` is true). Every call except `wait` returns at once, and sounds mix:
@@ -471,13 +498,28 @@ while not gfx.key("escape") do
 end
 ```
 
+## Apps from others
+
+An app somebody gave you should not be able to do more than be a good or a bad app. What tom-os does for that:
+
+- **Files.** An app's program is in `apps/<name>/` and what it keeps in `data/<name>/`. An app sees only these two, as one folder, and can change only the second. Every path goes through `rust/src/vault.rs`, which refuses what is not plain (`..`, empty parts, control characters) instead of repairing it.
+- **What there is no function for.** Network, the LLM, settings, the Wi-Fi key, other apps, starting programs, native code. `load` takes source text only.
+- **Limits.** 1 MiB and 64 files of data per app, 512 KiB and 64 files of program, 16 MiB in all; 12 to 64 MiB of memory per running app; 32 open files; sounds of at most a minute.
+- **Looks.** The status bar begins with the name the kernel knows the app by, and says `(received)` for one that came with `/install`. An app can paint anything below the bar, including something that looks like the home screen: type passwords only when the bar says `tom-os`.
+- **The model** sees programs (not data) and can write to `apps/` only. What comes from a received app is marked as data for it, and from then on until `/clear` you are asked before the model writes, deletes or starts anything.
+- **Packages** (`/pack`, `rust/src/package.rs`) carry the program and never the data. A package has a SHA-256 check value, which finds damage and identifies the program; it does not prove who made it. An author can ask that an app not be passed on (`share`), which `/pack` respects; nothing can enforce that on a device its owner controls.
+
+[docs/marketplace.md](docs/marketplace.md) has what selling apps would need.
+
+`tests/isolation_test.py` tries to get around this. What it does not protect from: bugs in the Lua interpreter or the kernel, an app that is slow on purpose, and an app that shows you something untrue.
+
 ## Limitations
 
-- Generated apps run with the same privileges as the kernel. They are confined to the Lua runtime, but there is no process isolation or memory protection.
-- Files live in memory and are lost on reboot.
+- Apps are kept apart by the Lua runtime and the kernel's checks, not by the CPU: there is no user mode or memory protection, so a bug in either could let an app out.
+- Files live in memory and are lost on reboot, except on the Nothing Phone (3a) with an image made with `STORAGE=1`, where they are saved (the conversation is not).
 - The IP address is static (default `10.0.2.15`, gateway `10.0.2.2`; change with the kernel arguments `ip=`, `gw=`, `mask=`).
 - The conversation history is never trimmed. Use `/clear` when it gets long.
-- The ARM version has no sound, and runs only on QEMU's `virt` machine (it has not been tried on real ARM hardware or on other virtual machine monitors).
+- The ARM version has no sound, and runs only on QEMU's `virt` machine and the Nothing Phone (3a) (not tried on other virtual machine monitors).
 - Booting on real PC hardware has not been tested. virtio-net is the only network driver, and graphical mode needs the display interface of QEMU's standard VGA adapter.
 - The mode is chosen at boot; switching between graphical and text mode needs a reboot.
 - Windows cannot be resized by the user, and the screen size does not follow the host window by itself (QEMU scales the picture; `/display` changes the real size).
@@ -490,9 +532,13 @@ end
 4. Android devices: the ARM version supports the devices that Android's virtual machine framework (crosvm) offers; next is trying it on a device that allows custom virtual machines, and packaging it as an app
 5. Other scripts on screen (a larger Unicode font), keyboard layouts other than US, a local kana-kanji dictionary
 6. Images, sound files, and a richer widget set for apps
-7. App isolation (user mode, memory protection)
+7. Sending apps to devices nearby; isolation by the CPU (user mode, memory protection)
 
 ## License
+
+tom-os is free software under the GNU General Public License, version 2 only ([LICENSE](LICENSE)), except for the parts below; [docs/origins.md](docs/origins.md) says where things come from.
+
+Apps are their authors': a program that runs on tom-os by using what is described under "API available to apps" is not considered a work derived from tom-os, and may be under any terms, also sold. (This says how the license is meant by tom-os's author; it does not change the license of tom-os itself or of the parts of others.)
 
 `third_party/remedy-lua` is RemedyLua 0.1.2 by Ahmi Darrow, licensed MIT OR Apache-2.0, with the changes described in `third_party/remedy-lua/README.md`. It depends on the `hashbrown` (MIT OR Apache-2.0) and `libm` (MIT) crates, which cargo downloads.
 

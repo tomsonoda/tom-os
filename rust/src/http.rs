@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! HTTP/1.1 client: one POST per connection, Content-Length or chunked reply.
 
 use alloc::format;

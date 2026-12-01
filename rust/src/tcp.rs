@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Minimal TCP client: one connection at a time, in-order receive,
 //! go-back-N retransmission.
 
@@ -117,7 +118,7 @@ impl Net {
         }
         let remote = t.remote_ip;
         let h = &mut h[..hlen];
-        let check = fold(sum(sum(pseudo_sum(self.ip, remote, hlen + data.len()), h), data));
+        let check = fold(sum(sum(pseudo_sum(self.source(remote), remote, hlen + data.len()), h), data));
         put16(&mut h[16..], check);
         self.ip_send(remote, PROTO_TCP, h, data)
     }
@@ -128,7 +129,7 @@ impl Net {
     }
 
     pub(crate) fn tcp_input(&mut self, src: u32, seg: &[u8]) {
-        let my_ip = self.ip;
+        let my_ip = self.source(src);
         let t = &mut self.tcp;
         if seg.len() < 20 || t.state == State::Closed {
             return;

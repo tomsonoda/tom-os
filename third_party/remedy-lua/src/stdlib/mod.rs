@@ -33,7 +33,7 @@ pub(crate) type R = Result<Flow, LuaError>;
 
 crate::thread_local! {
     /// Fuel owed by library functions running on this thread, not yet charged.
-    static OWED: crate::nostd::cell::Cell<u64> = const { crate::nostd::cell::Cell::new(0) };
+    pub(crate) static OWED: crate::nostd::cell::Cell<u64> = const { crate::nostd::cell::Cell::new(0) };
 }
 
 /// Records `n` units of fuel of work done, charged when the library function returns.
@@ -55,7 +55,7 @@ crate::thread_local! {
     /// Bytes of library functions' buffers on this thread given back to the memory account
     /// when the buffer went (see `MemHold`), not yet released: `call_native` releases what
     /// a function added.
-    static HELD_BACK: crate::nostd::cell::Cell<usize> = const { crate::nostd::cell::Cell::new(0) };
+    pub(crate) static HELD_BACK: crate::nostd::cell::Cell<usize> = const { crate::nostd::cell::Cell::new(0) };
 }
 
 /// The bytes given back (see `HELD_BACK`): `call_native` takes what a function added.

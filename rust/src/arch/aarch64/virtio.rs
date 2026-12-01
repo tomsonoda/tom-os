@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! virtio devices with memory-mapped registers (virtio-mmio), in both
 //! versions of the interface: 1 ("legacy") and 2. Devices on PCI are in
 //! pci.rs.

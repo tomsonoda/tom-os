@@ -35,10 +35,11 @@ jobs:
       - name: Add the ARM images (for tools/android-termux.sh and for the Nothing Phone (3a))
         run: |
           make ARCH=aarch64 phone
+          python3 tools/check_public_image.py build/aarch64/Image build/aarch64/tomos-nothing-phone-3a.img
           mkdir -p web/downloads
           cp build/aarch64/Image web/downloads/tomos-aarch64-Image
           cp build/aarch64/tomos-nothing-phone-3a.img web/downloads/
-          cp tools/mock_llm.py tools/android-termux.sh web/downloads/
+          cp tools/mock_llm.py tools/android-termux.sh LICENSE web/downloads/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

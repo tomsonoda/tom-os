@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Reaching the LLM by other means than the kernel's own network stack:
 //! not on this machine.
 

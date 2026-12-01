@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Reaching the LLM: the page sends the request (browsers cannot open
 //! plain network connections, and the page knows the user's settings).
 

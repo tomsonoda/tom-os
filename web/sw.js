@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Lets tom-os be installed ("Add to Home screen") and start without a
 // connection. Files are taken from the network when it answers, so a new
 // version is picked up at once, and from the last copy otherwise.

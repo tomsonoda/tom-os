@@ -59,7 +59,7 @@ KERNEL := $(BUILD)/tomos.elf
 else
 RUSTLIB := rust/target/aarch64-unknown-none/release/libtomos_rt.a
 # A Linux-style kernel image: what QEMU's -kernel and ARM boot loaders take.
-KERNEL := $(BUILD)/aarch64/Image
+KERNEL := $(BUILD)/aarch64/Image$(if $(FIRMWARE),-wifi)
 endif
 
 # LLM endpoint as seen from inside the VM (10.0.2.2 is the host under QEMU user networking)
@@ -127,10 +127,12 @@ $(RUSTLIB): $(RUST_SRCS)
 # The linker and objcopy that come with the Rust toolchain.
 RUST_BIN = $(shell cd rust && rustc --print sysroot)/lib/rustlib/$(shell cd rust && rustc -vV | sed -n 's/host: //p')/bin
 
-$(KERNEL): $(RUSTLIB) arch/aarch64/linker.ld
+$(KERNEL): $(RUSTLIB) arch/aarch64/linker.ld $(FIRMWARE)
 	@mkdir -p $(dir $@)
+	$(if $(FIRMWARE),cp $(FIRMWARE) $(BUILD)/aarch64/firmware.pack)
 	$(RUST_BIN)/rust-lld -flavor gnu -nostdlib -pie --no-dynamic-linker -z max-page-size=0x1000 --gc-sections \
-	    -T arch/aarch64/linker.ld -o $(BUILD)/aarch64/tomos.elf $(RUSTLIB)
+	    -T arch/aarch64/linker.ld -o $(BUILD)/aarch64/tomos.elf $(RUSTLIB) \
+	    $(if $(FIRMWARE),--format=binary $(BUILD)/aarch64/firmware.pack --format=default)
 	$(RUST_BIN)/rust-objcopy -O binary $(BUILD)/aarch64/tomos.elf $@
 	@ls -l $@ | awk '{printf "built %s (%d KiB)\n", $$NF, $$5 / 1024}'
 endif
@@ -148,17 +150,31 @@ $(BUILD)/arch/x86_64/boot.o: arch/x86_64/boot.asm
 endif
 
 # The ARM version for the Nothing Phone (3a), as an Android boot image to
-# start with `fastboot boot` (nothing is written to the phone). The boot
+# start with `fastboot boot` (which installs nothing on the phone). The boot
 # loader leaves the splash screen on; its address and size are passed on
-# the command line.
-PHONE_IMG := $(BUILD)/aarch64/tomos-nothing-phone-3a.img
+# the command line. FIRMWARE=<pack> adds the radio's firmware, for Wi-Fi: it
+# is the phone maker's, so such an image is for your own phone only
+# (tools/phone_firmware.py).
+# STORAGE=1 lets tom-os keep apps and settings in a part of the phone's
+# storage that no partition uses. It writes to the phone, and has been tried
+# on one phone only: see README.md before using it.
+STORAGE ?= 0
+PHONE_ARGS := fb=0xe3940000 res=1080x2392 stride=4320$(if $(filter 1,$(STORAGE)), storage=1)
+PHONE_IMG := $(BUILD)/aarch64/tomos-nothing-phone-3a$(if $(FIRMWARE),-wifi).img
 
 phone:
 	$(MAKE) ARCH=aarch64 $(PHONE_IMG)
 
-$(PHONE_IMG): $(BUILD)/aarch64/Image tools/mkbootimg.py
-	python3 tools/mkbootimg.py --kernel $(BUILD)/aarch64/Image \
-	    --cmdline "fb=0xe3940000 res=1080x2392 stride=4320" -o $@
+$(PHONE_IMG): $(BUILD)/aarch64/Image$(if $(FIRMWARE),-wifi) tools/mkbootimg.py FORCE
+	python3 tools/mkbootimg.py --kernel $< \
+	    --cmdline "$(PHONE_ARGS)" -o $@
+
+# The same, with a way for the computer at the other end of the USB cable to
+# read and write the phone's memory (for writing drivers; see debug.rs).
+phone-debug: phone
+	python3 tools/mkbootimg.py --kernel $(BUILD)/aarch64/Image$(if $(FIRMWARE),-wifi) \
+	    --cmdline "$(PHONE_ARGS) debug=1" \
+	    -o $(BUILD)/aarch64/tomos-nothing-phone-3a$(if $(FIRMWARE),-wifi)-debug.img
 
 # The browser version: the kernel compiled to WebAssembly, next to the page
 # that is its machine (web/). Needs wasm-opt from Binaryen (apt/brew install
@@ -193,12 +209,20 @@ run-gui: $(KERNEL)
 run-vga: $(KERNEL)
 	$(QEMU) $(QEMU_FLAGS) -append "$(ARGS) gui=0" -serial mon:stdio
 
+# Parts of the kernel that need no machine, tested on this computer.
+test-host:
+	@mkdir -p $(BUILD)
+	cd rust && rustc --edition 2024 --test -O ../tests/host/main.rs -o ../$(BUILD)/host_test
+	$(BUILD)/host_test
+
 # The ARM version has no sound driver yet, so there is no sound test for it.
 test: $(KERNEL)
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/boot_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/lua_test.py
+	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/isolation_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/gui_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/phone_test.py
+	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/osk_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/ime_test.py
 ifeq ($(ARCH),x86_64)
 	python3 tests/sound_test.py
@@ -232,4 +256,7 @@ test-iso: $(ISO)
 clean:
 	rm -rf $(BUILD) rust/target
 
-.PHONY: phone web run-web test-web all run run-gui run-vga test iso run-iso test-iso clean
+# (for what depends on settings as well as on files)
+FORCE:
+
+.PHONY: FORCE phone phone-debug web run-web test-web all run run-gui run-vga test test-host iso run-iso test-iso clean

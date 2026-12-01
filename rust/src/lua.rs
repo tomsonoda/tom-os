@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The Lua runtime for apps.
 //!
 //! The interpreter is RemedyLua (third_party/remedy-lua), which has no unsafe
@@ -117,12 +118,22 @@ fn draw(f: impl FnOnce(&mut Surface)) -> R {
 
 // ------------------------------------------------------------- io streams
 
+/// Shows text, in pieces: other threads run in between.
+fn show(text: &[u8]) {
+    for piece in text.chunks(2048) {
+        console(piece);
+        if text.len() > 2048 && run::poll() {
+            return; // (the interpreter notices the stop by itself)
+        }
+    }
+}
+
 /// The console as `io.stdout` / `io.stderr`.
 struct ConsoleOut;
 
 impl Stream for ConsoleOut {
     fn write(&mut self, data: &[u8]) -> Result<(), IoError> {
-        console(data);
+        show(data);
         Ok(())
     }
 }
@@ -155,7 +166,12 @@ impl Stream for ConsoleIn {
     }
 }
 
+fn no_room() -> IoError {
+    IoError::new("No space left on device", 28)
+}
+
 /// A file of the in-memory filesystem; written back when flushed or closed.
+/// `path` is whole, as the program's access allowed when it was opened.
 struct RamFile {
     path: Vec<u8>,
     data: Vec<u8>,
@@ -164,14 +180,19 @@ struct RamFile {
     writable: bool,
     append: bool,
     dirty: bool,
+    /// how long it may get
+    most: usize,
 }
 
 impl RamFile {
-    fn save(&mut self) {
+    fn save(&mut self) -> Result<(), IoError> {
         if self.dirty {
-            fs::write(&self.path, &self.data);
             self.dirty = false;
+            if !fs::write(&self.path, &self.data) {
+                return Err(no_room());
+            }
         }
+        Ok(())
     }
 }
 
@@ -180,8 +201,9 @@ impl Stream for RamFile {
         if !self.readable {
             return Err(IoError::new("Bad file descriptor", 9));
         }
-        let n = buf.len().min(self.data.len().saturating_sub(self.pos));
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        let rest = self.data.get(self.pos..).unwrap_or_default();
+        let n = buf.len().min(rest.len());
+        buf[..n].copy_from_slice(&rest[..n]);
         self.pos += n;
         Ok(n)
     }
@@ -192,6 +214,11 @@ impl Stream for RamFile {
         }
         if self.append {
             self.pos = self.data.len();
+        }
+        // (what is held here is outside the program's memory limit)
+        let end = self.pos.checked_add(data.len()).filter(|&end| end <= self.most).ok_or_else(no_room)?;
+        if end > self.data.capacity() && (!fs::room(2 * end) || self.data.try_reserve(end - self.data.len()).is_err()) {
+            return Err(no_room());
         }
         if self.pos > self.data.len() {
             self.data.resize(self.pos, 0);
@@ -205,18 +232,17 @@ impl Stream for RamFile {
     }
 
     fn flush(&mut self) -> Result<(), IoError> {
-        self.save();
-        Ok(())
+        self.save()
     }
 
     fn seek(&mut self, pos: remedy_lua::nostd::io::SeekFrom) -> Result<u64, IoError> {
         use remedy_lua::nostd::io::SeekFrom;
         let target = match pos {
             SeekFrom::Start(n) => n as i64,
-            SeekFrom::Current(d) => self.pos as i64 + d,
-            SeekFrom::End(d) => self.data.len() as i64 + d,
+            SeekFrom::Current(d) => (self.pos as i64).saturating_add(d),
+            SeekFrom::End(d) => (self.data.len() as i64).saturating_add(d),
         };
-        if target < 0 {
+        if !(0..1 << 31).contains(&target) {
             return Err(IoError::new("Invalid argument", 22));
         }
         self.pos = target as usize;
@@ -224,27 +250,45 @@ impl Stream for RamFile {
     }
 
     fn close(&mut self) -> Result<(), IoError> {
-        self.save();
-        Ok(())
+        self.save()
     }
 }
 
 impl Drop for RamFile {
     fn drop(&mut self) {
-        self.save();
+        _ = self.save();
+        run::file_closed();
     }
 }
 
 fn open_file(path: &str, mode: &str) -> Result<Box<dyn Stream>, IoError> {
     let kind = mode.as_bytes().first().copied().unwrap_or(b'r');
     let plus = mode.contains('+');
-    let existing = fs::read(path.as_bytes());
+    let access = run::access();
+    let file = match kind {
+        b'r' if !plus => fs::find_as(&access, path.as_bytes()),
+        // (changed from what it is now, which may be part of the program)
+        _ => access.writable(path.as_bytes()),
+    };
+    let Some(file) = file else {
+        return Err(IoError::new("No such file or directory", 2));
+    };
+    let existing = fs::find_as(&access, path.as_bytes());
     if kind == b'r' && existing.is_none() {
         return Err(IoError::new("No such file or directory", 2));
     }
+    let data = match existing {
+        Some(from) if kind != b'w' => fs::read(&from).ok_or(IoError::new("Cannot allocate memory", 12))?,
+        _ => Vec::new(),
+    };
+    if !run::file_opened() {
+        return Err(IoError::new("Too many open files", 24));
+    }
+    let most = fs::most(&file).unwrap_or(0);
     let mut f = RamFile {
-        path: path.as_bytes().to_vec(),
-        data: if kind == b'w' { Vec::new() } else { existing.unwrap_or_default() },
+        most,
+        path: file,
+        data,
         pos: 0,
         readable: kind == b'r' || plus,
         writable: kind != b'r' || plus,
@@ -252,20 +296,16 @@ fn open_file(path: &str, mode: &str) -> Result<Box<dyn Stream>, IoError> {
         dirty: kind == b'w', // create or truncate even if nothing is written
     };
     if kind == b'w' {
-        f.save();
+        f.save()?;
     }
     Ok(Box::new(f))
 }
 
-/// `require`: name.lua, apps/name.lua, lib/name.lua or the name itself.
+/// `require`: an app's modules are in its own folder.
 fn find_module(name: &str) -> Option<ModuleSource> {
-    let rel = name.replace('.', "/");
-    for path in [format!("{rel}.lua"), format!("apps/{rel}.lua"), format!("lib/{rel}.lua"), rel.clone()] {
-        if let Some(code) = fs::read(path.as_bytes()) {
-            return Some(ModuleSource::new(code, format!("@{path}")));
-        }
-    }
-    None
+    let file = run::access().modules(name).into_iter().find(|f| fs::exists(f))?;
+    let code = fs::read(&file)?;
+    Some(ModuleSource::new(code, format!("@{}", String::from_utf8_lossy(&file))))
 }
 
 // -------------------------------------------------------------- libraries
@@ -315,7 +355,7 @@ fn register_tomos(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     let i = intr.clone();
     lua.register("tomos.readline", move |lua, a| {
         if is_given(a, 0) {
-            console(&bytes(lua, a, 0)?);
+            show(&bytes(lua, a, 0)?);
         }
         match run::readline() {
             Line::Stopped => stop(&i),
@@ -326,18 +366,19 @@ fn register_tomos(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     lua.register("tomos.time_ms", |_, _| Ok(vec![Value::Int(cpu::time_ms() as i64)]))?;
     lua.register("tomos.files", |lua, _| {
         let t = lua.create_table()?;
-        for (n, (name, _)) in fs::list().into_iter().enumerate() {
+        for (n, name) in fs::list_as(&run::access()).into_iter().enumerate() {
             let v = lua.create_string(name)?;
             lua.table_set(t, Value::Int(n as i64 + 1), v)?;
         }
         Ok(vec![Value::Table(t)])
     })?;
-    lua.register("tomos.read_file", |lua, a| match fs::read(&bytes(lua, a, 0)?) {
+    lua.register("tomos.read_file", |lua, a| match fs::read_as(&run::access(), &bytes(lua, a, 0)?) {
         Some(d) => Ok(vec![lua.create_string(d)?]),
         None => Ok(vec![Value::Nil]),
     })?;
     lua.register("tomos.write_file", |lua, a| {
-        Ok(vec![Value::Bool(fs::write(&bytes(lua, a, 0)?, &bytes(lua, a, 1)?))])
+        let (path, data) = (run::access().writable(&bytes(lua, a, 0)?), bytes(lua, a, 1)?);
+        Ok(vec![Value::Bool(path.is_some_and(|p| fs::write(&p, &data)))])
     })?;
     Ok(())
 }
@@ -350,7 +391,7 @@ fn register_os(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     })?;
     lua.register("os.remove", |lua, a| {
         let path = bytes(lua, a, 0)?;
-        if fs::delete(&path) {
+        if fs::delete_as(&run::access(), &path) {
             return Ok(vec![Value::Bool(true)]);
         }
         let msg = lua.create_string(format!("{}: No such file or directory", String::from_utf8_lossy(&path)))?;
@@ -358,7 +399,7 @@ fn register_os(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     })?;
     lua.register("os.rename", |lua, a| {
         let (from, to) = (bytes(lua, a, 0)?, bytes(lua, a, 1)?);
-        if fs::rename(&from, &to) {
+        if fs::rename_as(&run::access(), &from, &to) {
             return Ok(vec![Value::Bool(true)]);
         }
         let msg = lua.create_string(format!("{}: No such file or directory", String::from_utf8_lossy(&from)))?;
@@ -411,7 +452,8 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         draw(|s| s.circle(x, y, r, c, fill))
     })?;
     lua.register("gfx.text", |lua, a| {
-        let text = display(lua, a.get(2));
+        let mut text = display(lua, a.get(2));
+        text.truncate(2000);
         let (x, y) = (int(lua, a, 0)?, int(lua, a, 1)?);
         let (c, scale) = (color(lua, a, 3, 0xFF_FFFF)?, opt_int(lua, a, 4, 1)?);
         draw(|s| s.text(x, y, &text, c, None, scale))
@@ -492,7 +534,8 @@ fn register_sound(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         Ok(vec![Value::Bool(ok)])
     })?;
     lua.register("sound.note", |lua, a| {
-        let name = bytes(lua, a, 0)?;
+        let mut name = bytes(lua, a, 0)?;
+        name.truncate(8);
         let ms = opt_int(lua, a, 1, 200)?;
         let (wave, vol, _) = sound_opts(lua, a, 2)?;
         let mut spec = name;
@@ -501,7 +544,8 @@ fn register_sound(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         Ok(vec![])
     })?;
     lua.register("sound.melody", |lua, a| {
-        let notes = bytes(lua, a, 0)?;
+        let mut notes = bytes(lua, a, 0)?;
+        notes.truncate(8000);
         let mut len = 200;
         let (wave, vol, _) = if let Some(t @ Value::Table(_)) = a.get(1) {
             let k = lua.create_string("length")?;
@@ -523,6 +567,9 @@ fn register_sound(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         let n = lua.table_len(*t).max(0) as usize;
         if n > 48000 * 30 {
             return Err(Error::runtime("too many samples (at most 30 seconds)"));
+        }
+        if !fs::room(n * 8) {
+            return Err(Error::runtime("not enough memory"));
         }
         let mut samples = Vec::with_capacity(n);
         for i in 1..=n {
@@ -565,7 +612,7 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
     });
     lua.set_time_limit(Some((clock, Duration::from_secs(1 << 40))));
 
-    lua.set_print(|s| console(s.as_bytes()));
+    lua.set_print(|s| show(s.as_bytes()));
     lua.set_stdout(Some(Box::new(ConsoleOut)));
     lua.set_stderr(Some(Box::new(ConsoleOut)));
     lua.set_stdin(Some(Box::new(ConsoleIn { line: Vec::new(), pos: 0, intr: intr.clone() })));

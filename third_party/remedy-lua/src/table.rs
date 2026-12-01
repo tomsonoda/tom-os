@@ -362,7 +362,7 @@ crate::thread_local! {
     /// (or the fast loop tried first) costs the same either way; an instruction does a
     /// bounded number of lookups, so the charge stays proportional to the work. Integer
     /// layout depends only on the program, so the fuel is the same run to run.
-    static PROBES: crate::nostd::cell::Cell<u64> = const { crate::nostd::cell::Cell::new(0) };
+    pub(crate) static PROBES: crate::nostd::cell::Cell<u64> = const { crate::nostd::cell::Cell::new(0) };
     /// Slots of new array tails made on this thread (`grow_arr`), for `Lua::table_slots_staged`.
     static STAGED: crate::nostd::cell::Cell<u64> = const { crate::nostd::cell::Cell::new(0) };
     /// Slots of an array part copied into a new buffer on this thread (a growth's reserve),

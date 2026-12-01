@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! virtio-net driver (polled).
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::net::Card;
 use crate::virtio::{self, Kind, Queue, Transport};
 
 const FEATURE_MAC: u32 = 1 << 5;
@@ -10,7 +13,7 @@ const BUF_SIZE: usize = 2048;
 const RX_BUFS: u16 = 128;
 const TX_BUFS: u16 = 256;
 
-pub struct Nic {
+pub struct VirtioNet {
     dev: Box<dyn Transport>,
     mac: [u8; 6],
     rx: Queue,
@@ -21,9 +24,9 @@ pub struct Nic {
     header: usize,
 }
 
-impl Nic {
+impl VirtioNet {
     /// Finds and starts the network card.
-    pub fn find() -> Option<Nic> {
+    pub fn find() -> Option<VirtioNet> {
         let mut dev = virtio::find(Kind::Net).into_iter().next()?;
         dev.set_status(0);
         dev.set_status(1); // acknowledge
@@ -39,15 +42,22 @@ impl Nic {
         dev.set_status(1 | 2 | 4); // driver ok
         rx.fill(dev.as_mut());
         let header = if dev.modern() { 12 } else { 10 };
-        Some(Nic { dev, mac, rx, tx, rx_returned: false, header })
+        Some(VirtioNet { dev, mac, rx, tx, rx_returned: false, header })
     }
 
-    pub fn mac(&self) -> [u8; 6] {
+}
+
+impl Card for VirtioNet {
+    fn describe(&self) -> String {
+        String::from("virtio-net")
+    }
+
+    fn mac(&self) -> [u8; 6] {
         self.mac
     }
 
     /// Sends one Ethernet frame given in pieces.
-    pub fn send(&mut self, parts: &[&[u8]]) {
+    fn send(&mut self, parts: &[&[u8]]) {
         let len: usize = parts.iter().map(|p| p.len()).sum();
         if len > BUF_SIZE - self.header {
             return;
@@ -82,7 +92,7 @@ impl Nic {
     }
 
     /// Copies the next received frame into `frame`; false if there is none.
-    pub fn receive(&mut self, frame: &mut Vec<u8>) -> bool {
+    fn receive(&mut self, frame: &mut Vec<u8>) -> bool {
         while let Some((id, len)) = self.rx.pop_used() {
             let (slot, len) = (id as u16, len as usize);
             if id >= self.rx.slots as u32 {
@@ -104,7 +114,7 @@ impl Nic {
     }
 
     /// Tells the device about the buffers `receive` gave back.
-    pub fn receive_done(&mut self) {
+    fn receive_done(&mut self) {
         if self.rx_returned {
             self.rx_returned = false;
             self.rx.notify(self.dev.as_mut());

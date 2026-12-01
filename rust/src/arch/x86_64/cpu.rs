@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Interrupt table, interrupt controller, timer, clock and power of the PC.
 
 use core::arch::asm;

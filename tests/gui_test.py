@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Graphical-mode test: boots tom-os with a display, drives it through the
 serial port and QEMU's monitor (key presses, mouse, screenshots) and checks
 pixels on the screen."""
@@ -183,7 +184,7 @@ def main():
             vm.expect("display: graphical (windows)"), vm.expect(PROMPT)))
 
         def run_box():
-            vm.command('/lua tomos.write_file("apps/box.lua", [[%s]])' % BOX_APP, PROMPT)
+            vm.command('/lua tomos.write_file("apps/box/main.lua", [[%s]])' % BOX_APP, PROMPT)
             vm.command("/run box", "box is running in its own window", PROMPT)
             scr.wait_pixel(AX + 300, AY + 150, NAVY, "app canvas background")
             scr.wait_pixel(AX + 30, AY + 70, RED, "square drawn by the app")
@@ -192,7 +193,7 @@ def main():
 
         step("the shell stays usable while the app runs", lambda: (
             vm.command("/lua print(6 * 7)", "42", PROMPT),
-            vm.command("/ps", "apps/box.lua", PROMPT)))
+            vm.command("/ps", "box", PROMPT)))
 
         def keys_to_app():
             mon.keys("right")
@@ -228,28 +229,28 @@ def main():
         step("Alt+Q closes the app", close)
 
         def text_app():
-            vm.command('/lua tomos.write_file("apps/ask.lua", [[%s]])' % ASK_APP, PROMPT)
+            vm.command('/lua tomos.write_file("apps/ask/main.lua", [[%s]])' % ASK_APP, PROMPT)
             vm.command("/run ask", "ask is running in its own window", PROMPT)
             mon.keys("t", "o", "m", "ret")
             time.sleep(0.5)
-            vm.command("/cat out.txt", "got:tom", PROMPT)
+            vm.command("/cat data/ask/out.txt", "got:tom", PROMPT)
             mon.keys("spc")  # dismiss "press a key to close"
             time.sleep(0.5)
             vm.command("/ps", "(no apps are running)", PROMPT)
         step("a text app gets its own terminal window and keyboard input", text_app)
 
         step("start-up errors are reported to the shell", lambda: (
-            vm.command('/lua tomos.write_file("apps/bad.lua", "error(\'boom\')")', PROMPT),
+            vm.command('/lua tomos.write_file("apps/bad/main.lua", "error(\'boom\')")', PROMPT),
             vm.command("/run bad", "[error]", "boom", PROMPT),
             mon.keys("spc"), time.sleep(0.5)))
 
         def agent_launch():
             vm.command("make me a greeter app", "Done. Run it with /run greet", PROMPT)
-            vm.command("launch", "[launch_app] apps/greet.lua",
+            vm.command("launch", "[launch_app] apps/greet/main.lua",
                        "launch result: the app started without errors and is running in its own window",
                        PROMPT)
             vm.command("/kill 99", "usage: /kill", PROMPT)
-            vm.command("/ps", "apps/greet.lua", PROMPT)
+            vm.command("/ps", "greet", PROMPT)
             mon.keys("q", "ret")       # the greeter quits on "q"
             time.sleep(0.5)
             mon.keys("spc")

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Runtime support shared by the Rust parts of the kernel: the allocator,
 //! the panic handler, console output and small helpers around the C side.
 
@@ -57,6 +58,19 @@ pub fn console(bytes: &[u8]) {
 
 pub fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Text that somebody else chose (a file's name, its contents, an error an
+/// app raised), to be shown among the kernel's own: without what would
+/// change how the rest is shown.
+pub fn plain(bytes: &[u8]) -> String {
+    let shown = |c: &char| matches!(c, '\n' | '\t') || !(c.is_control() || crate::vault::is_invisible(*c));
+    lossy(bytes).chars().filter(shown).collect()
+}
+
+/// `plain`, on one line.
+pub fn plain_line(bytes: &[u8]) -> String {
+    plain(bytes).replace(['\n', '\t'], " ")
 }
 
 /// `print!` for the kernel console (the calling thread's terminal).

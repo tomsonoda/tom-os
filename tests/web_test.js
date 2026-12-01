@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: GPL-2.0-only
 // Tests the browser version (web/): loads the page in headless Chromium
 // through Playwright and drives it with the keyboard, the pointer and
 // touch. The demo "model" built into the page answers, so no key is needed.
@@ -102,14 +103,14 @@ async function open(browser, url, options) {
   await step("asked for it, the agent builds an app and runs it on its own thread", async () => {
     await desk.page.keyboard.type("balls", { delay: 10 });
     await desk.page.keyboard.press("Enter");
-    await desk.expect("[write_file] apps/balls.lua");
-    await desk.expect("[launch_app] apps/balls.lua");
+    await desk.expect("[write_file] apps/balls/main.lua");
+    await desk.expect("[launch_app] apps/balls/main.lua");
     await desk.expect("It is running.");
     await desk.until("the app's picture", async () => (await desk.pixel(20, 300)) === BALLS);
   });
   await step("the shell stays usable while the app runs", async () => {
     await desk.page.evaluate(() => { for (const c of "/ps\n") window.tomos.serial.push(c.charCodeAt(0)); });
-    await desk.expect("apps/balls.lua");
+    await desk.expect("  balls");
   });
   await step("keys reach the app: Esc ends it and the home screen is back", async () => {
     await desk.page.keyboard.down("Escape"); // held for a moment, as a finger does
@@ -141,7 +142,7 @@ async function open(browser, url, options) {
     await phone.page.locator("#typing").focus();
     await phone.page.keyboard.insertText("paint");
     await phone.page.keyboard.insertText("\n");
-    await phone.expect("[launch_app] apps/paint.lua");
+    await phone.expect("[launch_app] apps/paint/main.lua");
     await phone.until("the drawing pad", async () => (await phone.pixel(200, 400)) === WHITE);
   });
   await step("touch draws in the app", async () => {

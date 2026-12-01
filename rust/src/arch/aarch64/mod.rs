@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! 64-bit ARM (aarch64), on the "virt" machine that QEMU and other virtual
 //! machine monitors provide: a device tree, a PL011 serial port, the ARM
 //! generic timer and interrupt controller, and virtio devices with
@@ -8,10 +9,42 @@ pub mod cpu;
 pub mod display;
 pub mod input;
 pub mod llm;
+mod debug;
 mod fdt;
 mod mmio;
 mod pci;
+mod qcom;
 pub mod serial;
 pub mod sound;
 pub mod thread;
+mod touch;
+mod ufs;
+mod usb;
 pub mod virtio;
+mod wifi;
+
+/// The disk to keep things on, if there is one, or what is wrong with it.
+pub fn storage() -> Option<Result<alloc::boxed::Box<dyn crate::snapshot::Disk>, alloc::string::String>> {
+    Some(ufs::open()?.map(|u| alloc::boxed::Box::new(u) as _))
+}
+
+/// Joins the Wi-Fi network that was used last.
+pub fn wifi_start() {
+    wifi::start();
+}
+
+/// The `/wifi` command.
+pub fn wifi(name: &str) {
+    wifi::command(name);
+}
+
+/// A network card that is not virtio: a phone's USB port. (Our address,
+/// that of the computer at the other end, and the network mask.)
+pub fn network_card(ip: u32, peer: u32, mask: u32) -> Option<alloc::boxed::Box<dyn crate::net::Card>> {
+    usb::card(ip, peer, mask)
+}
+
+/// A debugger's datagram to `port`; returns the answer, if there is one.
+pub fn debug_request(port: u16, data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    (port == debug::PORT).then(|| debug::request(data)).flatten()
+}

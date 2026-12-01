@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The serial console: a PL011 UART (QEMU) or a 16550 (crosvm), whichever
 //! the device tree names.
 

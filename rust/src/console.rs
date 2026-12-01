@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Terminals and console I/O.
 //!
 //! Output: each thread writes to its tty, which feeds a terminal (the VGA
@@ -631,6 +632,16 @@ pub fn clear_break() {
     break_pending();
 }
 
+/// Drops what has been typed on the calling thread's tty and not read yet.
+pub fn forget_typed() {
+    poll_input();
+    CONSOLE.with(|c| {
+        if let Some(t) = c.tty(current()) {
+            t.input.clear();
+        }
+    })
+}
+
 /// The next input byte; `timeout_ms` < 0 waits forever. KEY_BREAK on
 /// Ctrl-C or when the thread is being stopped, KEY_TIMEOUT when time is up.
 pub fn getc(timeout_ms: i32) -> i32 {
@@ -968,6 +979,42 @@ fn read_escape() -> (Option<u8>, bool) {
         _ => return (None, lone),
     };
     (Some(key), lone)
+}
+
+/// Reads a line that is not shown: a * for each character. None on Ctrl-C.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn read_secret(max: usize) -> Option<Vec<u8>> {
+    let home = has_home(current());
+    let show = |line: &[u8]| {
+        if home {
+            let stars = vec![b'*'; line.len()];
+            home::with(|v| v.set_input(&stars, stars.len(), b"", false));
+        }
+    };
+    let mut line = Vec::new();
+    let done = loop {
+        show(&line);
+        match getc(-1) {
+            KEY_BREAK => break false,
+            0x0A => break true,
+            0x08 => {
+                if line.pop().is_some() {
+                    write(b"\x08 \x08");
+                }
+            }
+            0x1B => {
+                read_escape();
+            }
+            c @ 0x20..0x7F if line.len() < max => {
+                line.push(c as u8);
+                write(b"*");
+            }
+            _ => {}
+        }
+    };
+    write(b"\n");
+    show(b"");
+    done.then_some(line)
 }
 
 /// Line editor; returns the line (at most `max` bytes), or None on Ctrl-C.

@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-2.0-only
 ; tom-os boot: Multiboot1 entry (32-bit protected mode) -> 64-bit long mode -> kmain
 ;
 ; Identity-maps the first 4 GiB with 2 MiB pages, enables SSE and the x87 FPU,
