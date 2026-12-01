@@ -970,6 +970,42 @@ fn read_escape() -> (Option<u8>, bool) {
     (Some(key), lone)
 }
 
+/// Reads a line that is not shown: a * for each character. None on Ctrl-C.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn read_secret(max: usize) -> Option<Vec<u8>> {
+    let home = has_home(current());
+    let show = |line: &[u8]| {
+        if home {
+            let stars = vec![b'*'; line.len()];
+            home::with(|v| v.set_input(&stars, stars.len(), b"", false));
+        }
+    };
+    let mut line = Vec::new();
+    let done = loop {
+        show(&line);
+        match getc(-1) {
+            KEY_BREAK => break false,
+            0x0A => break true,
+            0x08 => {
+                if line.pop().is_some() {
+                    write(b"\x08 \x08");
+                }
+            }
+            0x1B => {
+                read_escape();
+            }
+            c @ 0x20..0x7F if line.len() < max => {
+                line.push(c as u8);
+                write(b"*");
+            }
+            _ => {}
+        }
+    };
+    write(b"\n");
+    show(b"");
+    done.then_some(line)
+}
+
 /// Line editor; returns the line (at most `max` bytes), or None on Ctrl-C.
 /// Keys: left/right or Ctrl-B/F move, Home/End or Ctrl-A/E jump, Backspace
 /// and Delete (Ctrl-D) remove, Ctrl-K / Ctrl-U cut to the end / start,

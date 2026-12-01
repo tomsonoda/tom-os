@@ -20,6 +20,12 @@ const POWER_LIST: usize = 0x81C6_0000;
 /// the unit that decides which memory devices may reach (an ARM SMMU)
 pub const GATE: usize = 0x1500_0000;
 
+/// Waits for earlier writes to memory.
+pub fn barrier() {
+    // SAFETY: changes nothing
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
 pub fn wait_ms(ms: u64) {
     let end = cpu::time_ms() + ms;
     while cpu::time_ms() < end {
@@ -102,6 +108,46 @@ pub fn gate_entry(stream: u32) -> Option<(usize, u32)> {
         .map(|i| (i, g.read32(0x800 + 4 * i)))
         .find(|(_, entry)| entry >> 31 != 0 && (entry ^ stream) & !(entry >> 16) & 0x7FFF == 0)
         .map(|(i, _)| (i, g.read32(0xC00 + 4 * i)))
+}
+
+/// Lets a device (`stream`, with a mask of bits not compared) reach all
+/// memory, through a translation that translates nothing: the way the boot
+/// loader gives the devices it uses.
+pub fn let_through(stream: u32, mask: u32) -> Result<(), String> {
+    // SAFETY: the unit's registers
+    let g = unsafe { Registers::new(GATE) };
+    let (id0, id1) = (g.read32(0x20), g.read32(0x24));
+    let (groups, banks) = ((id0 & 0xFF) as usize, (id1 & 0xFF).min(128) as usize);
+    let shift = if id1 >> 31 != 0 { 16 } else { 12 };
+    if gate_entry(stream).is_some() {
+        return Ok(()); // from an earlier time
+    }
+    let (mut free, mut used) = (None, 0u128);
+    for i in 0..groups {
+        let action = g.read32(0xC00 + 4 * i);
+        if g.read32(0x800 + 4 * i) >> 31 == 0 {
+            free = free.or(Some(i));
+        } else if action >> 16 & 3 == 0 {
+            used |= 1 << (action & 0x7F);
+        }
+    }
+    // (7 is known to work)
+    let bank = (7..banks).chain(0..banks.min(7)).find(|b| used >> b & 1 == 0);
+    let (Some(i), Some(bank)) = (free, bank) else { return Err(String::from("no way to memory")) };
+    // SAFETY: the registers of translation `bank`
+    let t = unsafe { Registers::new(gate_bank(bank)) };
+    t.write32(0, 0);
+    g.write32((1 << shift) + 0x800 + 4 * bank, 1);
+    g.write32((1 << shift) + 4 * bank, 0x1_F000);
+    [0x30, 0x10, 0x20, 0x24, 0x28, 0x2C, 0x38, 0x3C].into_iter().for_each(|r| t.write32(r, 0));
+    t.write32(0x618, 0); // forget anything cached
+    t.write32(0x7F0, 0);
+    wait_for(10, || t.read32(0x7F4) & 1 == 0);
+    t.write32(0x58, !0);
+    t.write32(0, 0xE0);
+    g.write32(0xC00 + 4 * i, bank as u32);
+    g.write32(0x800 + 4 * i, 1 << 31 | mask << 16 | stream);
+    Ok(())
 }
 
 /// Sends the devices of entry `index` to what `action` says.

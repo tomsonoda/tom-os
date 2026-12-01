@@ -31,3 +31,5 @@ mod tcp;
 mod virtio;
 mod virtio_net;
 mod wm;
+#[cfg(target_arch = "aarch64")]
+mod wpa;

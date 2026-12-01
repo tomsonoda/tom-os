@@ -12,7 +12,7 @@
 use alloc::vec::Vec;
 use core::arch::asm;
 
-use super::qcom;
+use super::{qcom, wifi};
 use crate::rt::KCell;
 
 pub const PORT: u16 = 5577;
@@ -112,6 +112,15 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
         8 => {
             let at = qcom::low_memory(0x8_0000, 0x10_0000).unwrap_or(0);
             out.extend((at as u64).to_le_bytes());
+        }
+        // text for the shell
+        9 => crate::console::type_text(data),
+        // what the Wi-Fi driver has done
+        10 => out.extend(wifi::log().into_bytes()),
+        // the key of a Wi-Fi network, and its name
+        11 if data.len() > 32 => {
+            let key = core::array::from_fn(|i| data[i]);
+            wifi::know(&data[32..], key);
         }
         _ => return Err(1),
     }

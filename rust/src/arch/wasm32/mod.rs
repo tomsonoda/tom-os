@@ -62,3 +62,8 @@ pub fn network_card(_ip: u32, _peer: u32, _mask: u32) -> Option<alloc::boxed::Bo
 pub fn debug_request(_port: u16, _data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     None
 }
+
+/// The `/wifi` command (there is none here).
+pub fn wifi(_name: &str) {
+    crate::kprint!("this machine has no Wi-Fi that tom-os can use\n");
+}

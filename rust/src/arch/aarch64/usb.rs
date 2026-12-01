@@ -17,12 +17,10 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::fdt;
 use super::mmio::Registers;
-use super::qcom::{self, wait_for, wait_ms};
+use super::qcom::{self, barrier, wait_for, wait_ms};
 use crate::cpu;
 use crate::dhcp;
 use crate::net::Card;
@@ -187,18 +185,6 @@ struct Counts {
     dropped: u32,
 }
 
-fn barrier() {
-    // SAFETY: waits for earlier writes to memory
-    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
-}
-
-static IS_CARD: AtomicBool = AtomicBool::new(false);
-
-/// Is the USB port the network card?
-pub fn is_card() -> bool {
-    IS_CARD.load(Ordering::Relaxed)
-}
-
 /// The USB port as a network card, on the phone this is for.
 pub fn card(ip: u32, peer: u32, mask: u32) -> Option<Box<dyn Card>> {
     let tree = fdt::tree()?;
@@ -210,7 +196,6 @@ pub fn card(ip: u32, peer: u32, mask: u32) -> Option<Box<dyn Card>> {
     let block = qcom::low_memory(LOW_OFFSET, SHARED + TABLES_SIZE)?;
     // SAFETY: the controller's registers
     let r = unsafe { Registers::new(CONTROLLER) };
-    IS_CARD.store(true, Ordering::Relaxed);
     Some(Box::new(Usb {
         r,
         block,
@@ -838,6 +823,10 @@ impl Card for Usb {
 
     fn mac(&self) -> [u8; 6] {
         OUR_MAC
+    }
+
+    fn debugger(&self) -> bool {
+        true
     }
 
     fn send(&mut self, parts: &[&[u8]]) {

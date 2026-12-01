@@ -23,6 +23,7 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
   /lua <code>    run one line of Lua
   /clear         forget the conversation
   /info          memory, network and LLM settings
+  /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a)
   /set llm <ip:port> | model <name> | path <url path>
                  change which LLM server and model are used
   /reboot, /halt
@@ -50,18 +51,13 @@ fn cmd_info() {
     kprint!("tom-os {}\n", rt::VERSION);
     let (used, total) = (mem::used(), mem::total());
     kprint!("memory : {} KiB used of {} MiB\n", used / 1024, total >> 20);
-    if let Some((mac, ip)) = net::address() {
-        let [a, b, c, d, e, f] = mac;
-        kprint!(
-            "network: {} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {}.{}.{}.{}\n",
-            net::describe().unwrap_or_default(),
-            ip >> 24,
-            (ip >> 16) & 255,
-            (ip >> 8) & 255,
-            ip & 255
-        );
-    } else {
+    let cards = net::cards();
+    if cards.is_empty() {
         kprint!("network: no device\n");
+    }
+    for (what, [a, b, c, d, e, f], ip) in cards {
+        let [i, j, k, l] = ip.to_be_bytes();
+        kprint!("network: {what} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {i}.{j}.{k}.{l}\n");
     }
     if graphical() {
         let (w, h, scale) = wm::display();
@@ -196,6 +192,7 @@ fn command(line: &[u8]) {
             _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
         },
         "/info" => cmd_info(),
+        "/wifi" => crate::arch::wifi(arg),
         "/halt" => {
             console(b"powering off\n");
             cpu::poweroff();
