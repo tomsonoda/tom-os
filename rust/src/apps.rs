@@ -237,7 +237,11 @@ pub fn pack(app: &[u8], author: &[u8]) -> Result<String, String> {
 
 pub fn open_package(path: &[u8]) -> Result<Package, String> {
     let file = vault::whole(path).and_then(|p| fs::read(&p)).ok_or("no such file")?;
-    Package::unpack(&file).map_err(String::from)
+    read_package(&file)
+}
+
+pub fn read_package(file: &[u8]) -> Result<Package, String> {
+    Package::unpack(file).map_err(String::from)
 }
 
 /// Adds an app somebody made, under its name or, if that is taken (also

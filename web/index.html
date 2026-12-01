@@ -60,6 +60,18 @@
   <div class="row"><button class="plain" id="erase">Erase everything...</button><button class="main" id="save">OK</button></div>
 </dialog>
 
+<dialog id="file">
+  <h2 id="file-title"></h2>
+  <p id="file-text"></p>
+  <input id="file-input" type="file" hidden>
+  <div class="row">
+    <button class="plain" id="file-close" onclick="document.getElementById('file').close()">Close</button>
+    <button class="main" id="file-choose">Choose a file...</button>
+    <button class="main" id="file-share">Share...</button>
+    <button class="main" id="file-save">Save</button>
+  </div>
+</dialog>
+
 <div id="stopped"><div><h2>tom-os has stopped</h2><button class="main" onclick="location.reload()">Start again</button></div></div>
 <script type="module" src="tomos.js"></script>
 </body>

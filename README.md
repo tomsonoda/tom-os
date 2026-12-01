@@ -340,7 +340,8 @@ On macOS, `make run-gui` also starts QEMU with `-display cocoa,zoom-to-fit=on`, 
 | `/layout full` `/layout windows` | One app at a time, or overlapping windows (graphical mode) |
 | `/cat <path>` `/rm <path>` | Show or delete a file |
 | `/lua <code>` | Run one line of Lua |
-| `/pack <name> [author]` `/install <path>` | Make one file of an app, to pass on; add an app from such a file (asks first) |
+| `/pack <name> [author]` `/install <path>` | Make one file of an app, to pass on; add an app from such a file (asks first). In a browser, `/pack` offers the file to save or share, and `/install` alone lets you choose one |
+| `/send <name> [author]` `/receive [address]` | Offer an app to people on the same Wi-Fi for five minutes; fetch one that is offered there (asks first) |
 | `/clear` | Forget the conversation |
 | `/info` | Memory, network and LLM settings |
 | `/set llm <IP:port>` `/set model <name>` `/set path <path>` | Change the LLM server and model after boot |
@@ -508,6 +509,7 @@ An app somebody gave you should not be able to do more than be a good or a bad a
 - **What there is no function for.** Network, the LLM, settings, the Wi-Fi key, other apps, starting programs, native code. `load` takes source text only.
 - **Limits.** 1 MiB and 64 files of data per app, 512 KiB and 64 files of program, 16 MiB in all; 12 to 64 MiB of memory per running app; 32 open files; sounds of at most a minute.
 - **Looks.** The status bar begins with the name the kernel knows the app by, and says `(received)` for one that came with `/install`. An app can paint anything below the bar, including something that looks like the home screen: type passwords only when the bar says `tom-os`.
+- **Passing on.** Only the program is passed on, never what the app has kept. With `/send` a device answers questions from its own network, and with `/receive` another one asks; the port (UDP 7843) is open only while one of the two runs, and nothing can be pushed onto a device. What is sent is not encrypted: others on the network can read it, and can offer apps of their own. Both screens show a code that follows from the contents: compare them before answering `y`. The code says that it is the app your friend means; it does not say who wrote it or that it is harmless (that is what the isolation is for). Networks that keep devices apart (guest Wi-Fi, schools, shops) do not let this through; pass on a file then.
 - **The model** sees programs (not data) and can write to `apps/` only. What comes from a received app is marked as data for it, and from then on until `/clear` you are asked before the model writes, deletes or starts anything.
 - **Packages** (`/pack`, `rust/src/package.rs`) carry the program and never the data. A package has a SHA-256 check value, which finds damage and identifies the program; it does not prove who made it. An author can ask that an app not be passed on (`share`), which `/pack` respects; nothing can enforce that on a device its owner controls.
 
