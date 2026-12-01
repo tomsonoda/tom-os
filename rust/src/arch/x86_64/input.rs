@@ -84,10 +84,13 @@ const VMMOUSE_COMMAND: u32 = 41;
 fn vmport(cmd: u32, arg: u32) -> [u32; 4] {
     let (mut a, mut b, mut c, mut d) = (VMPORT_MAGIC, arg as u64, cmd, VMPORT_PORT);
     // SAFETY: on real hardware this is an ordinary read of an unused port;
-    // rbx is swapped in and out because the compiler reserves it
+    // rbx is swapped in and out because the compiler reserves it. Some
+    // versions of QEMU also cut rsi and rdi to 32 bits, so nothing may be
+    // kept there, least of all rbx.
     unsafe {
         asm!("xchg rbx, {b}", "in eax, dx", "xchg rbx, {b}",
              b = inout(reg) b, inout("eax") a, inout("ecx") c, inout("edx") d,
+             out("rsi") _, out("rdi") _,
              options(nomem, nostack, preserves_flags));
     }
     [a, b as u32, c, d]
