@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Tests the ARM kernel the way the Nothing Phone (3a) starts it, as far as
 QEMU can imitate that: entered at EL2 (a hypervisor's level) with PSCI
 through smc, a GICv3, no serial input, no network card, no input devices,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Ethernet, ARP and IPv4 (static address, no fragmentation).
 //!
 //! All network state lives in one `Net` value. Code that works on it never

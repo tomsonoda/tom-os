@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The browser: tom-os compiled to WebAssembly, with a web page as the
 //! machine (web/tomos.js). The page's canvas is the display, its events
 //! are the keyboard and pointer, and it carries requests to the LLM.

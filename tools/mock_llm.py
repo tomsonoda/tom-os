@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Scripted stand-in for an OpenAI-compatible chat completions server.
 
 Used by tests/boot_test.py so the whole agent loop (HTTP, JSON, tool calls,

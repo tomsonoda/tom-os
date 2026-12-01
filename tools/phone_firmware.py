@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Packs the Wi-Fi firmware of the Nothing Phone (3a) for `make phone
 FIRMWARE=<pack>`. The firmware is the phone maker's: take it from the
 firmware of your own phone, and do not pass the pack (or an image that

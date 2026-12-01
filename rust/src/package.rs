@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! An app as one file, to pass on. It carries the app's program, never what
 //! the app has kept (data/).
 //!

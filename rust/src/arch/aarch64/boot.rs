@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Start-up: the first instructions, and what the boot loader passed (a
 //! device tree).
 

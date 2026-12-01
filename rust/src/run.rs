@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Running a Lua program on the calling thread: the state of the run (how
 //! it can be stopped) and what the Lua libraries need from the kernel.
 

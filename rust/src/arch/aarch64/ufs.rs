@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The Nothing Phone (3a)'s storage (UFS), of which tom-os uses a small part
 //! that belongs to none of Android's partitions: 64 MiB near the end of
 //! logical unit 4.

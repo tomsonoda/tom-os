@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The display: a framebuffer the boot loader left on (a phone's splash
 //! screen), QEMU's "ramfb" (a framebuffer in ordinary memory whose
 //! address and size the guest tells QEMU through the fw_cfg device) or a

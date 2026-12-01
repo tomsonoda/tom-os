@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Terminals and console I/O.
 //!
 //! Output: each thread writes to its tty, which feeds a terminal (the VGA

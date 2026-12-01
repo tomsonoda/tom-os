@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The top-level prompt: slash commands are handled locally, everything
 //! else goes to the agent.
 

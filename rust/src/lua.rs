@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The Lua runtime for apps.
 //!
 //! The interpreter is RemedyLua (third_party/remedy-lua), which has no unsafe

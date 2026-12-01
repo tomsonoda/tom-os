@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! What outlives a restart: the files, and settings. Kept on a disk if the
 //! machine has one that may be used (only the Nothing Phone (3a), so far).
 //! Settings are not files, so that apps and the LLM do not see them.

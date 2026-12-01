@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The agent: conversation state, LLM calls (chat completions over plain
 //! HTTP) and the tools the model can use.
 

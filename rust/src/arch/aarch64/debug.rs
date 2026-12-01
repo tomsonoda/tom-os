@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! A way for the computer at the other end of the phone's USB cable to read
 //! and write memory and to call the firmware, for writing drivers: trying
 //! something out takes no new kernel then (tools/phone_debug.py). Whoever

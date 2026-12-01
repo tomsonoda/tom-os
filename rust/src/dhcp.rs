@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! DHCP: a server that hands the computer at the other end of a USB cable
 //! its address (it names no router and no name server, so the computer
 //! keeps using its other networks for everything else), and a client that

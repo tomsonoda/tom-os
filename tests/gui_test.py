@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Graphical-mode test: boots tom-os with a display, drives it through the
 serial port and QEMU's monitor (key presses, mouse, screenshots) and checks
 pixels on the screen."""

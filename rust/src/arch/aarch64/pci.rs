@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! PCI on machines described by a device tree ("pci-host-ecam-generic"):
 //! configuration space is memory-mapped, and nobody has given the devices
 //! addresses before us, so we do.

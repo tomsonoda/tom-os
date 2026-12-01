@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Boot information and the kernel heap (boundary-tag, first-fit allocator).
 
 use alloc::string::String;

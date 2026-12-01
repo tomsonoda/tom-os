@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Builds an Android boot image (header version 4) around a kernel, for
 `fastboot boot` on phones whose boot loader takes Android boot images.
 

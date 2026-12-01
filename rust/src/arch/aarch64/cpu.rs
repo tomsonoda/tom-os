@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Interrupt controller, timer, clock and power of the ARM "virt" machine.
 
 use core::arch::asm;

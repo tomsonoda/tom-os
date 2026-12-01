@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """On-screen keyboard test: a phone-sized screen with osk=1 (as on a machine
 with a touch screen and no keys). Taps on the keys, with QEMU's absolute
 pointer, type into the shell: letters, a capital, a sign, Enter.

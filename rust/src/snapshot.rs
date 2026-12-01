@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Keeping things on a disk: everything is written at once, alternately to
 //! two places, so that there is always a complete copy even if the power
 //! goes while one is being written. No access to hardware.

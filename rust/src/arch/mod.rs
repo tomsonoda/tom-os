@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! What differs between machines: start-up, interrupts and clocks, the
 //! serial line, keyboard and pointer, the display, the thread switch and
 //! where devices are found. Each machine provides the same modules:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! What a program may read and write. Every path that comes from a program
 //! or from the LLM goes through here; the file system below knows only whole
 //! paths.

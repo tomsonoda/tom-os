@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Plain-HTTP to HTTPS relay for chat-completions style endpoints.
 
 tom-os has no TLS. Servers that already speak plain HTTP on the host

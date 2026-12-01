@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Tests of parts of the kernel that need no machine, run on the computer
 //! it is built on: `make test-host`.
 #![allow(dead_code)]

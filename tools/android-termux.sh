@@ -1,4 +1,5 @@
 #!/usr/bin/env sh
+# SPDX-License-Identifier: GPL-2.0-only
 # Runs the ARM version of tom-os on an Android phone, inside QEMU in Termux
 # (https://termux.dev - install it from F-Droid). No root is needed. QEMU
 # emulates the machine, so this is slow, but it is the real ARM kernel.

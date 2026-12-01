@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The screen, fonts and 2D drawing.
 
 use alloc::vec::Vec;

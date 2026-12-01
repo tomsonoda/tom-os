@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The thread switch (the code itself is in arch/x86_64/boot.asm).
 
 unsafe extern "C" {

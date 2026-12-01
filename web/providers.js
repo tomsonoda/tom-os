@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // The way to the LLM. The kernel sends the same request to every backend
 // (the "chat completions" wire format: messages, tools) and expects that
 // format back; this file passes it to the service chosen in the settings.

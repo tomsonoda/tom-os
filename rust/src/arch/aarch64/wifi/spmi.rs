@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The power management chips' registers, through the bus they are on
 //! (SPMI): the radio needs a clock and a supply that the boot loader leaves
 //! off.

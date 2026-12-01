@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Runtime support shared by the Rust parts of the kernel: the allocator,
 //! the panic handler, console output and small helpers around the C side.
 

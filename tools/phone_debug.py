@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Reads and writes the memory of a phone that runs tom-os, over its USB
 cable, and calls its firmware: for writing drivers (see
 rust/src/arch/aarch64/debug.rs; the kernel must have been started with

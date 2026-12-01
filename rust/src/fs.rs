@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! In-memory flat file system: path -> bytes. Kept on a disk if there is
 //! one (store.rs), otherwise lost on reboot.
 //!

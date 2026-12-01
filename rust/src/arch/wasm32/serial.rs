@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The serial console: a text log on the page.
 
 use super::js;

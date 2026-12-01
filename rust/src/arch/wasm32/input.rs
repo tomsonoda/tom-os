@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Keyboard and pointer: the page's events. The page turns key events
 //! into PC scancodes; text from on-screen keyboards and input methods
 //! arrives as text.

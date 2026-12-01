@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The touch screen of the Nothing Phone (3a): a FocalTech controller
 //! (FT3683G or FT3681) behind an SPI bus of the phone's Qualcomm chip
 //! (SM7635, "volcano").

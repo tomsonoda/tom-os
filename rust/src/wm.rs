@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Window manager and compositor.
 //!
 //! Two layouts:

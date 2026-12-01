@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! WPA2 with a shared key (CCMP): the key derivations and the exchange of
 //! keys with an access point (IEEE 802.11, 12.7). No access to hardware:
 //! the radio encrypts.

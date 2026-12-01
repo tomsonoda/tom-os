@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Cooperative threads. A thread runs until it calls `yield_now` or
 //! `idle`; the Lua runtime yields every few thousand steps, so running
 //! apps share the CPU without being able to hog it.

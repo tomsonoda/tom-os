@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Wi-Fi on the Nothing Phone (3a): a Qualcomm WCN6750-like radio whose
 //! firmware runs on a processor of its own.
 //!

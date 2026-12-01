@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Full-screen ("phone") layout test: the shell is the home screen, apps open
 on top of it, the bottom bar goes home or switches apps, and the card view
 shows the running apps. Drives

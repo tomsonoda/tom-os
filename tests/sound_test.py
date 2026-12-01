@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Sound test: plays tones, a melody, a chord and a stopped tone through the
 AC'97 driver, records what QEMU outputs with its WAV backend, and checks the
 pitches and timing."""

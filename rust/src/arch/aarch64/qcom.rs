@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Parts of the Qualcomm chip in the Nothing Phone (3a) that several
 //! drivers need: the power controller (RPMh), which switches supplies and
 //! buses on, the unit between devices and memory (SMMU), and memory for

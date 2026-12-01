@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Builds rust/assets/font_ja.bin, the Japanese font tom-os draws with.
 
 Source: the Shinonome (東雲) 16-dot gothic font, shnmk16.pcf(.gz), which is

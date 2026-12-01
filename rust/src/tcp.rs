@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Minimal TCP client: one connection at a time, in-order receive,
 //! go-back-N retransmission.
 

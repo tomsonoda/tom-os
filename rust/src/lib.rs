@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The tom-os kernel. Everything is Rust except the boot code and the
 //! thread switch (arch/x86_64/boot.asm).
 #![no_std]

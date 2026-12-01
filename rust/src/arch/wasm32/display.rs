@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The display: a canvas on the page. The pixels are in our memory; the
 //! page copies the changed part to the canvas when told to.
 

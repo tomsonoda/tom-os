@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Keyboard and pointer: virtio input devices (a keyboard, and a tablet
 //! that reports where the host's pointer is). They send the same events
 //! as Linux input devices: (type, code, value). On a phone, its touch

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The network of the Nothing Phone (3a): its USB port, as a network card
 //! (CDC Ethernet, "ECM") of the computer the phone is plugged into.
 //! Computers know that kind of device without a driver.

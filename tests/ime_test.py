@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Japanese display and input test (graphical mode): text drawn with the
 Japanese font, and the input method driven from the QEMU keyboard: romaji to
 kana, conversion through the (mock) LLM, katakana, editing."""

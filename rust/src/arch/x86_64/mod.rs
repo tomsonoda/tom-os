@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The PC (x86-64): started by a Multiboot loader, with the classic PC
 //! devices and PCI.
 

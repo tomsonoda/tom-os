@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Written with Linux's ath11k driver as the reference, which is under
+// BSD-3-Clause-Clear (LICENSES/):
+// Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 //! The processor that runs the radio's firmware (Qualcomm's "WPSS"): loads
 //! it, has the phone's firmware check and start it, and talks to it.
 //!

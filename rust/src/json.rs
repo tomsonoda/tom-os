@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! JSON: a parser to a tree and string quoting. Strings are bytes: what an
 //! LLM server sends is not trusted to be valid UTF-8.
 

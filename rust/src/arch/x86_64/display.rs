@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The display: the VGA text screen, and the linear framebuffer of QEMU's
 //! standard display adapter (the Bochs "BGA" interface).
 

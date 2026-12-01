@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """What apps cannot do: reach each other's files, take the system down, use
 more than their share, or pass for the kernel."""
 import os

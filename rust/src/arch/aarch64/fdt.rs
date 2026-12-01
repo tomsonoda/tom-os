@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The device tree the boot loader passes: which devices the machine has
 //! and where. Just enough of the format to find nodes and read properties.
 

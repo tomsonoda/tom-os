@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The home screen in full-screen layout: the prompt as a friendly chat.
 //!
 //! The shell still writes plain text to its terminal (and the serial line);

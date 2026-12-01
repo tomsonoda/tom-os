@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Running apps. In text mode an app takes over the console until it exits.
 //! In graphics mode each app gets its own thread, terminal and window.
 

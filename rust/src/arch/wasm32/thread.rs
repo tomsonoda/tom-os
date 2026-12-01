@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Threads in WebAssembly. Each thread has a control block that the page
 //! reads and writes (web/tomos.js):
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! I/O ports and PCI configuration space.
 
 use core::arch::asm;

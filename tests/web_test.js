@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: GPL-2.0-only
 // Tests the browser version (web/): loads the page in headless Chromium
 // through Playwright and drives it with the keyboard, the pointer and
 // touch. The demo "model" built into the page answers, so no key is needed.

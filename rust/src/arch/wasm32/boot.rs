@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Start-up: the page calls `kmain`.
 
 use core::arch::wasm32::{memory_grow, memory_size};

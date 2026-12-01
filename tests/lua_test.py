@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Lua compatibility test: runs the scripts in tests/lua inside tom-os and
 compares their output with what C Lua 5.4 printed (the .expected files, made
 with `lua5.4 name.lua` in that directory). Also checks the limits that keep

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // The machine tom-os runs on in a browser: this page. It loads the kernel
 // (tomos.wasm), switches its threads, and provides the screen (a canvas),
 // keyboard and pointer events, clocks, and the way to the LLM.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The radio's firmware. It is the phone maker's, so it is not part of
 //! tom-os: whoever builds an image for their own phone can add it
 //! (tools/phone_firmware.py, `make phone FIRMWARE=...`).

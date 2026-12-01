@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! virtio devices: the browser has none.
 
 use alloc::boxed::Box;

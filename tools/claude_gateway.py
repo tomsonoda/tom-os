@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Host-side gateway that lets tom-os talk to Claude.
 
 tom-os has no TLS, so it sends plain-HTTP chat requests (the wire format it

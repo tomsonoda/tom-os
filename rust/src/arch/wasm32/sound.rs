@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Sound: the browser version has no sound yet, so nothing plays. The
 //! functions are those of the PC's driver (arch/x86_64/sound.rs).
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! virtio devices on PCI: the legacy interface through I/O ports.
 
 use alloc::boxed::Box;

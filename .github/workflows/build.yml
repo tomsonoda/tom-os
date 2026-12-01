@@ -27,6 +27,12 @@ jobs:
         run: make test-iso
       - name: Build kernel (ARM)
         run: make ARCH=aarch64
+      - name: Image for the Nothing Phone (3a), without anything that must not be published
+        run: |
+          make phone
+          python3 tools/check_public_image.py build/aarch64/Image build/aarch64/tomos-nothing-phone-3a.img
+      - name: Test (parts that need no machine)
+        run: make test-host
       - name: Test (ARM)
         run: make ARCH=aarch64 test
       - name: Test (ARM, virtio on PCI and virtio-gpu)

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Written with Linux's ath11k driver as the reference, which is under
+// BSD-3-Clause-Clear (LICENSES/):
+// Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 //! The radio: the rings through which it and the CPU exchange buffers, the
 //! messages to its firmware (HTC, carrying WMI commands and events), and
 //! Ethernet frames. Follows Linux's ath11k driver for the WCN6750.

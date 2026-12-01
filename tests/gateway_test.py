@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Tests tools/claude_gateway.py end to end: tom-os in QEMU talks to the real
 gateway, and the gateway talks to a fake Claude client that streams a slow
 reply. No API key or network access is needed. Skipped if the anthropic

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Sound: Intel AC'97 audio driver (QEMU -device AC97) and a small
 //! software synthesizer. Output is 48 kHz, 16-bit stereo. A ring of 32 DMA
 //! buffers is kept filled a little ahead of the play position by `poll`,

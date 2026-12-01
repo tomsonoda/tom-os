@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! Keyboard and pointer: the PS/2 keyboard and mouse, and the absolute
 //! pointer that QEMU provides ("vmmouse").
 
