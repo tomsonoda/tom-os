@@ -15,6 +15,8 @@ use crate::{agent, arch, cpu, fs, sched};
 
 const FILE: u8 = b'F';
 const SETTING: u8 = b'S';
+/// the name of an app that came from somebody else
+const RECEIVED: u8 = b'A';
 
 static AREA: KCell<Option<Area<Box<dyn Disk>>>> = KCell::new(None);
 static SETTINGS: KCell<BTreeMap<Vec<u8>, Vec<u8>>> = KCell::new(BTreeMap::new());
@@ -48,9 +50,8 @@ pub fn init() -> Option<String> {
         Ok((area, records)) => {
             for (kind, name, data) in records {
                 match kind {
-                    FILE => {
-                        fs::write(&name, &data);
-                    }
+                    FILE => fs::load(name, data),
+                    RECEIVED => fs::set_received(&name),
                     SETTING => {
                         if let Ok(key) = core::str::from_utf8(&name) {
                             agent::set(key, &data);
@@ -61,6 +62,7 @@ pub fn init() -> Option<String> {
                 }
             }
             CHANGED.with(|c| *c = None);
+            fs::move_old_apps();
             AREA.with(|a| *a = Some(area));
             sched::spawn(Box::new(keeper), sched::tty());
             None
@@ -111,11 +113,16 @@ pub fn flush() -> bool {
     }
     let Some(since) = CHANGED.with(Option::take) else { return true };
     let mut records: Vec<Record> = Vec::new();
-    for (name, _) in fs::list() {
-        if let Some(data) = fs::read(&name) {
-            records.push((FILE, name, data));
-        }
+    for (name, _) in fs::list().into_iter().filter(|(name, _)| !name.starts_with(b"tmp/")) {
+        // (without one of them, the copy kept before is the better one)
+        let Some(data) = fs::read(&name) else {
+            CHANGED.with(|c| *c = Some(since));
+            TROUBLE.with(|t| *t = Some(String::from("too little memory to save")));
+            return false;
+        };
+        records.push((FILE, name, data));
     }
+    records.extend(fs::all_received().into_iter().map(|name| (RECEIVED, name, Vec::new())));
     SETTINGS.with(|s| records.extend(s.iter().map(|(k, v)| (SETTING, k.clone(), v.clone()))));
     let data = encode(&records);
     let result = AREA.with(|a| a.as_mut().map(|a| a.save(&data)));

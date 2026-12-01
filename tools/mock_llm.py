@@ -21,7 +21,7 @@ end
 print("bye")
 '''
 
-CHECK_CODE = 'local f = assert(loadfile("apps/greet.lua"))\nprint("syntax ok", 6 * 7)\n'
+CHECK_CODE = 'local f = assert(loadfile("apps/greet/main.lua"))\nprint("syntax ok", 6 * 7)\n'
 
 BIG_TEXT = "".join("line %05d of the big reply\n" % i for i in range(4000)) + "END-OF-BIG"
 
@@ -71,9 +71,9 @@ def reply_for(req):
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "lua")
         if len(tool_results) == 0:
             code = open(os.path.join(here, name + ".lua"), encoding="utf-8", errors="surrogateescape").read()
-            return tool_call("call_c1", "write_file", {"path": "%s.lua" % name, "content": code}), False
+            return tool_call("call_c1", "write_file", {"path": "apps/compat/%s.lua" % name, "content": code}), False
         if len(tool_results) == 1:
-            return tool_call("call_c2", "run_lua", {"code": 'dofile("%s.lua")' % name}), False
+            return tool_call("call_c2", "run_lua", {"code": 'local f = io.open("apps/compat/%s.lua") local s = f:read("a") f:close() assert(load(s, "@%s.lua"))()' % (name, name)}), False
         want = open(os.path.join(here, name + ".expected"), encoding="utf-8", errors="replace").read().rstrip("\n")
         got = tool_results[1]["content"].rstrip("\n")
         if got == want:
@@ -84,18 +84,28 @@ def reply_for(req):
             if gl != wl:
                 return {"role": "assistant", "content": "COMPAT %s DIFF line %d\n got: %s\nwant: %s" % (name, i + 1, gl[:300], wl[:300])}, False
 
+    for word, tool, argument in (("readfile ", "read_file", "path"), ("runlua ", "run_lua", "code"), ("writefile ", "write_file", "path")):
+        # tests/isolation_test.py
+        if user_text.startswith(word):
+            if tool_results:
+                return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
+            args = {argument: user_text[len(word):]}
+            if tool == "write_file":
+                args["content"] = "print(1)"
+            return tool_call("call_i", tool, args), False
+
     if user_text == "big":
         return {"role": "assistant", "content": BIG_TEXT}, False
 
     if user_text == "launch":
         if not tool_results:
-            return tool_call("call_l1", "launch_app", {"path": "apps/greet.lua"}), False
+            return tool_call("call_l1", "launch_app", {"path": "apps/greet/main.lua"}), False
         return {"role": "assistant", "content": "launch result: " + tool_results[-1]["content"]}, True
 
     if "app" in user_text:
         if len(tool_results) == 0:
             return tool_call("call_1", "write_file",
-                             {"path": "apps/greet.lua", "content": GREET_APP},
+                             {"path": "apps/greet/main.lua", "content": GREET_APP},
                              "Writing the app. あ"), False
         if len(tool_results) == 1:
             return tool_call("call_2", "run_lua", {"code": CHECK_CODE}), True

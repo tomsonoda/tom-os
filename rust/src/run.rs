@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 
 use crate::console::{self, KEY_BREAK, KEY_TIMEOUT};
 use crate::rt::KCell;
-use crate::{cpu, lua, mem, sched, sound};
+use crate::vault::Access;
+use crate::{cpu, fs, lua, mem, sched, sound};
 
 /// Why a run has to stop.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,11 @@ struct Run {
     interactive: bool,
     /// 0 = none
     deadline: u64,
+    /// bytes of memory it may use
+    memory: usize,
+    /// its files that are open
+    open: usize,
+    access: Access,
 }
 
 static RUNS: KCell<Vec<Run>> = KCell::new(Vec::new());
@@ -74,6 +80,40 @@ pub fn exit() {
 
 fn set_break() {
     with_run(|r| r.stop = Some(Stop::Break));
+}
+
+/// Does the calling thread run a Lua program?
+pub fn running() -> bool {
+    with_run(|_| ()).is_some()
+}
+
+/// What the program may read and write (nothing it could reach without one).
+pub fn access() -> Access {
+    with_run(|r| r.access.clone()).unwrap_or(Access::App(Vec::new()))
+}
+
+const MAX_OPEN: usize = 32;
+
+/// Counts a file as open, if it is not one too many.
+pub fn file_opened() -> bool {
+    with_run(|r| {
+        let fine = r.open < MAX_OPEN;
+        r.open += fine as usize;
+        fine
+    }) == Some(true)
+}
+
+pub fn file_closed() {
+    with_run(|r| r.open = r.open.saturating_sub(1));
+}
+
+/// Memory for one more program: not all that is free, so that the kernel
+/// and the other programs keep some.
+fn share() -> Option<usize> {
+    let pool = mem::total() / 2;
+    let taken = RUNS.with(|runs| runs.iter().map(|r| r.memory).sum::<usize>());
+    let share = (pool / 12).clamp(12 << 20, 64 << 20);
+    (taken + share <= pool && fs::room(share / 2)).then_some(share)
 }
 
 fn interactive() -> bool {
@@ -195,22 +235,24 @@ pub fn sound_wait() -> bool {
 ///
 /// Interactive runs use the console; the others have no keyboard and their
 /// output (up to 16 KiB) is returned. `timeout_ms` 0 means no time limit.
-pub fn lua_run(name: &str, code: &[u8], interactive: bool, timeout_ms: u64) -> (Result<(), String>, Vec<u8>) {
+pub fn lua_run(name: &str, code: &[u8], access: Access, interactive: bool, timeout_ms: u64) -> (Result<(), String>, Vec<u8>) {
     if with_run(|_| ()).is_some() {
         return (Err(String::from("a Lua program is already running on this thread")), Vec::new());
     }
+    let Some(memory) = share() else {
+        return (Err(String::from("not enough memory; close an app first")), Vec::new());
+    };
     let now = cpu::time_ms();
     let deadline = if timeout_ms > 0 { now + timeout_ms } else { 0 };
     let key = NEXT_KEY.with(|k| core::mem::replace(k, *k + 1));
-    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline }));
+    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access }));
     sched::set_data(key);
     console::clear_break();
     if !interactive {
         console::capture_start(16384);
     }
 
-    let free = mem::total() - mem::used();
-    let result = lua::exec(name, code, free / 2);
+    let result = lua::exec(name, code, memory);
     let stop = with_run(|r| r.stop).flatten();
     let result = match (result, stop) {
         (Err(_), Some(Stop::Exit)) => Ok(()),
@@ -222,6 +264,8 @@ pub fn lua_run(name: &str, code: &[u8], interactive: bool, timeout_ms: u64) -> (
     // a stopped one is silenced.
     if matches!(stop, Some(Stop::Break | Stop::Timeout)) || sched::killed() {
         sound::stop(key);
+    } else {
+        sound::fade(key);
     }
     let output = if interactive { Vec::new() } else { console::capture_end() };
     sched::set_data(0);

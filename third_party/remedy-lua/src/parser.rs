@@ -35,7 +35,7 @@ pub(crate) fn parse_within(src: &[u8], chunk: &str, dialect: Dialect, memory: us
 crate::thread_local! {
     /// The heap bytes the tree of this thread's last successful parse holds: its vectors
     /// at capacity, boxes, names and strings, as counted while it was built (`tree_bytes`).
-    static TREE_BYTES: crate::nostd::cell::Cell<usize> = const { crate::nostd::cell::Cell::new(0) };
+    pub(crate) static TREE_BYTES: crate::nostd::cell::Cell<usize> = const { crate::nostd::cell::Cell::new(0) };
 }
 
 /// The heap bytes the tree of this thread's last successful parse holds (what it is

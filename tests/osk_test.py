@@ -86,7 +86,7 @@ def main():
         step("shift gives one capital, the signs layer a sign, <- deletes", capital_and_sign)
 
         def home_bar():
-            vm.command('/lua tomos.write_file("apps/green.lua", "gfx.mode(\'green\') '
+            vm.command('/lua tomos.write_file("apps/green/main.lua", "gfx.mode(\'green\') '
                        'while true do gfx.clear(0x205020) gfx.flip() end")', PROMPT)
             vm.command("/run green", "running", PROMPT)
             scr.wait_pixel(W // 2, 100, 0x205020, "the app")

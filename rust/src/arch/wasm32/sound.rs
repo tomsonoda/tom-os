@@ -24,6 +24,7 @@ pub fn pcm(_samples: &[f32], _rate: i32, _vol: f64, _delay_ms: i32, _owner: usiz
     false
 }
 pub fn stop(_owner: usize) {}
+pub fn fade(_owner: usize) {}
 pub fn busy(_owner: usize) -> bool {
     false
 }

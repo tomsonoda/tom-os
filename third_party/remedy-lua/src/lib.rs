@@ -63,6 +63,7 @@
 
 extern crate alloc;
 pub mod nostd;
+pub use park::{Parked, park};
 #[allow(unused_imports)]
 use crate::nostd::prelude::*;
 
@@ -84,6 +85,7 @@ mod front_oracle;
 mod heap;
 mod lexer;
 mod number;
+mod park;
 mod parser;
 mod shardmap;
 mod stdlib;

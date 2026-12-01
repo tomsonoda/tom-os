@@ -148,10 +148,13 @@ fn switch_next(idle: bool) {
         Some((&raw mut s.threads[from].rsp, s.threads[to].rsp))
     });
     if let Some((save, new)) = switch {
+        // what the Lua interpreter keeps for this thread
+        let lua = remedy_lua::park(Default::default());
         // SAFETY: `save` points into the static thread table; `new` was
         // saved by an earlier switch or built by `spawn`. The scheduler
         // state is not borrowed here.
         unsafe { thread::ctx_switch(save, new) };
+        remedy_lua::park(lua);
     }
 }
 

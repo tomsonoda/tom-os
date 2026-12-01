@@ -219,6 +219,7 @@ test-host:
 test: $(KERNEL)
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/boot_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/lua_test.py
+	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/isolation_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/gui_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/phone_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/osk_test.py

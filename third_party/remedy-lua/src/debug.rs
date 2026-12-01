@@ -11,7 +11,7 @@ crate::thread_local! {
     /// Bytecode, local-variable entries and constant bytes read to name things in error
     /// messages since the last `take_work`: charged by `Lua::charge_error`, so an error
     /// raised over and over at the end of a huge function pays for the scans.
-    static WORK: crate::nostd::cell::Cell<usize> = const { crate::nostd::cell::Cell::new(0) };
+    pub(crate) static WORK: crate::nostd::cell::Cell<usize> = const { crate::nostd::cell::Cell::new(0) };
 }
 
 fn add_work(n: usize) {

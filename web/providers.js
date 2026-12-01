@@ -207,10 +207,10 @@ function demo(request) {
     tool_calls: [{ id: "demo_" + Date.now(), type: "function", function: { name, arguments: JSON.stringify(args) } }],
   });
   if (steps === 0) {
-    return call("write_file", { path: `apps/${pick.name}.lua`, content: pick.code },
+    return call("write_file", { path: `apps/${pick.name}/main.lua`, content: pick.code },
       `Here is ${pick.about}, one of the demo's two ready-made apps.`);
   }
-  if (steps === 1) return call("launch_app", { path: `apps/${pick.name}.lua` }, null);
+  if (steps === 1) return call("launch_app", { path: `apps/${pick.name}/main.lua` }, null);
   return reply({
     role: "assistant",
     content: "It is running. Drag the bar at the bottom up to come back here.",

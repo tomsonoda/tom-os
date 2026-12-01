@@ -123,6 +123,8 @@ struct Window {
     y: i32,
     w: i32,
     h: i32,
+    /// what the kernel calls it; a title the app gives comes after it
+    label: String,
     title: String,
     /// what the compositor shows
     front: Vec<u32>,
@@ -691,6 +693,7 @@ impl Wm {
             y: TITLE_H + 12 + step * 30,
             w,
             h,
+            label: lossy(&title[..title.len().min(47)]),
             title: lossy(&title[..title.len().min(47)]),
             front,
             back: Vec::new(),
@@ -797,7 +800,8 @@ impl Wm {
 
     fn set_title(&mut self, id: Id, title: &[u8]) {
         let Some(w) = self.win_mut(id) else { return };
-        w.title = lossy(&title[..title.len().min(47)]);
+        let given = crate::rt::plain_line(&title[..title.len().min(47)]);
+        w.title = if given.is_empty() || given == w.label { w.label.clone() } else { format!("{}: {given}", w.label) };
         if self.layout == LAYOUT_FULL {
             self.damage(0, 0, self.sw, STATUS_H);
         } else {

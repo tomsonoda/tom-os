@@ -52,8 +52,8 @@ def main():
             vm.expect("interrupted", 20), vm.expect(PROMPT)))
 
         step("errors name the file and line, with a traceback", lambda: (
-            vm.command('/lua tomos.write_file("apps/bad.lua", "local x = 1\\nlocal function f() error(\\"deep\\") end\\nf()\\n")', PROMPT),
-            vm.command("/run bad", "apps/bad.lua:2: deep", "stack traceback", PROMPT)))
+            vm.command('/lua tomos.write_file("apps/bad/main.lua", "local x = 1\\nlocal function f() error(\\"deep\\") end\\nf()\\n")', PROMPT),
+            vm.command("/run bad", "apps/bad/main.lua:2: deep", "stack traceback", PROMPT)))
 
         step("require, loadfile and dofile read the in-memory filesystem", lambda: (
             vm.command('/lua tomos.write_file("lib/m.lua", "return {v = 41}") tomos.write_file("d.lua", "return 1")', PROMPT),

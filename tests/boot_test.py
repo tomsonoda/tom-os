@@ -151,11 +151,11 @@ def main():
 
         step("agent writes and checks an app via tool calls", lambda: vm.command(
             "make me a greeter app",
-            "Writing the app. \u3042", "[write_file] apps/greet.lua", "[run_lua]", "ok",
+            "Writing the app. \u3042", "[write_file] apps/greet/main.lua", "[run_lua]", "ok",
             "Done. Run it with /run greet", PROMPT))
 
         step("the generated app is listed", lambda: vm.command(
-            "/apps", "apps/greet.lua", PROMPT))
+            "/apps", "apps/greet/main.lua", PROMPT))
 
         def run_app():
             vm.command("/run greet", "Your name? ")
@@ -164,7 +164,7 @@ def main():
         step("the user runs the generated app interactively", run_app)
 
         def launch():
-            vm.command("launch", "[launch_app] apps/greet.lua", "Your name? ")
+            vm.command("launch", "[launch_app] apps/greet/main.lua", "Your name? ")
             vm.command("Ada", "Hello, Ada! (3 letters)", "Your name? ")
             vm.command("q", "bye", "launch result: the app ran and exited normally", PROMPT)
         step("the agent launches the app for the user", launch)

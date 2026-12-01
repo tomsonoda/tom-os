@@ -8,3 +8,9 @@ mod dhcp;
 mod snapshot;
 #[path = "../../rust/src/wpa.rs"]
 mod wpa;
+#[path = "../../rust/src/package.rs"]
+mod package;
+#[path = "../../rust/src/sha256.rs"]
+mod sha256;
+#[path = "../../rust/src/vault.rs"]
+mod vault;

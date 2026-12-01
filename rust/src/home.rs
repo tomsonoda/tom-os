@@ -63,6 +63,8 @@ pub struct HomeView {
     status: Vec<u8>,
     /// an escape sequence is being read into `esc_buf`
     in_esc: bool,
+    /// whether the last piece of output was the kernel's
+    ours: bool,
     esc_buf: Vec<u8>,
     input: Vec<u8>,
     /// the input method's composition, shown at the cursor
@@ -245,6 +247,7 @@ impl HomeView {
             status_on: false,
             status: Vec::new(),
             in_esc: false,
+            ours: true,
             esc_buf: Vec::new(),
             input: Vec::new(),
             comp: Vec::new(),
@@ -301,9 +304,17 @@ impl HomeView {
         }
     }
 
-    /// Takes a piece of the shell's output.
-    fn feed(&mut self, bytes: &[u8]) {
+    /// Takes a piece of the shell's output. What a program writes (not
+    /// `ours`) is text only: it cannot pass for an answer or a note.
+    fn feed(&mut self, bytes: &[u8], ours: bool) {
+        if ours != self.ours {
+            self.ours = ours;
+            self.in_esc = false; // nobody ends what another began
+        }
         for &c in bytes {
+            if !ours && self.entries.back().is_some_and(|e| self.open && e.text.len() > 20_000) {
+                break;
+            }
             if self.in_esc {
                 if self.esc_buf.len() < 23 {
                     self.esc_buf.push(c);
@@ -312,7 +323,9 @@ impl HomeView {
                 if ((b'@'..=b'~').contains(&c) && n > 1) || (n == 1 && c != b'[') {
                     if let [b'[', b'?', digits @ .., b'h' | b'l'] = self.esc_buf.as_slice() {
                         let code = core::str::from_utf8(digits).ok().and_then(|d| d.parse().ok()).unwrap_or(0);
-                        self.marker(code, c == b'h');
+                        if ours {
+                            self.marker(code, c == b'h');
+                        }
                     }
                     self.in_esc = false;
                 }
@@ -517,7 +530,8 @@ pub fn with<R>(f: impl FnOnce(&mut HomeView) -> R) -> Option<R> {
 
 /// Takes a piece of the shell's output.
 pub fn feed(bytes: &[u8]) {
-    with(|v| v.feed(bytes));
+    let ours = !crate::run::running();
+    with(|v| v.feed(bytes, ours));
 }
 
 /// Shows a line the user sent, if the calling thread writes to the view.

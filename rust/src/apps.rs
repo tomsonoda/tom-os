@@ -9,8 +9,10 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use crate::console::{self, TtyId};
-use crate::rt::{KCell, lossy};
+use crate::package::{self, Package};
+use crate::rt::{KCell, plain, plain_line};
 use crate::sched::{self, ThreadId};
+use crate::vault::{self, Access};
 use crate::{cpu, fs, kprint, run, wm};
 
 const MAX_APPS: usize = 10;
@@ -26,7 +28,7 @@ struct Outcome {
 /// What the app's thread owns.
 struct App {
     id: i32,
-    path: Vec<u8>,
+    name: Vec<u8>,
     code: Vec<u8>, // private copy: the app may rewrite its own file
     tty: TtyId,
     window: wm::Id,
@@ -35,7 +37,7 @@ struct App {
 
 struct Running {
     id: i32,
-    path: String,
+    label: String,
     thread: ThreadId,
     outcome: Rc<Outcome>,
 }
@@ -50,23 +52,37 @@ pub enum Started {
     Running,
 }
 
-/// Finds the source for "name", "apps/name.lua" or a full path.
-fn resolve(name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let name = lossy(name);
-    [format!("{name}"), format!("apps/{name}.lua"), format!("apps/{name}")]
-        .into_iter()
-        .find_map(|path| fs::read(path.as_bytes()).map(|code| (path.into_bytes(), code)))
+/// The app that "name", "apps/name/main.lua" or "apps/name.lua" means, and
+/// its program.
+fn resolve(app: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let name = match vault::whole(app) {
+        Some(path) if vault::split(&path).is_some() => {
+            vault::split(&path).filter(|s| s.0 == b"apps" && s.2 == b"main.lua")?.1.to_vec()
+        }
+        _ => app.to_vec(),
+    };
+    if !vault::valid_name(&name) {
+        return None;
+    }
+    let code = fs::read(&vault::main_of(&name))?;
+    Some((name, code))
 }
 
-/// Runs a program on the calling thread, with the keyboard.
-fn run_app(path: &[u8], code: &[u8]) -> Result<(), String> {
-    run::lua_run(&lossy(path), code, true, 0).0
+/// Runs an app on the calling thread, with the keyboard.
+fn run_app(name: &[u8], code: &[u8]) -> Result<(), String> {
+    let path = plain_line(&vault::main_of(name));
+    run::lua_run(&path, code, Access::App(name.to_vec()), true, 0).0.map_err(|e| plain(e.as_bytes()))
+}
+
+/// What the kernel calls the app where it can be seen.
+pub fn label(name: &[u8]) -> String {
+    format!("{}{}", plain_line(name), if fs::received(name) { " (received)" } else { "" })
 }
 
 /// The app's thread.
 fn app_main(app: App) {
     sched::set_window(app.window); // the scheduler keeps the id for the Lua gfx library
-    let result = run_app(&app.path, &app.code);
+    let result = run_app(&app.name, &app.code);
     app.outcome.failed.set(result.is_err());
     if let Err(e) = &result {
         *app.outcome.error.borrow_mut() = e.clone();
@@ -94,13 +110,13 @@ fn app_main(app: App) {
     RUNNING.with(|r| r.retain(|a| a.id != app.id));
 }
 
-fn launch_windowed(path: Vec<u8>, code: Vec<u8>) -> Result<Started, String> {
+fn launch_windowed(name: Vec<u8>, code: Vec<u8>) -> Result<Started, String> {
     if RUNNING.with(|r| r.len()) >= MAX_APPS {
         return Err(String::from("too many apps are running; close one first"));
     }
     let failed = || Err(String::from("could not start the app (out of memory or too many windows)"));
     let Some(tty) = console::tty_create(80, 25) else { return failed() };
-    let Some(window) = wm::create(&path, tty, 0) else {
+    let Some(window) = wm::create(label(&name).as_bytes(), tty, 0) else {
         console::tty_destroy(tty);
         return failed();
     };
@@ -109,15 +125,15 @@ fn launch_windowed(path: Vec<u8>, code: Vec<u8>) -> Result<Started, String> {
         *n - 1
     });
     let outcome = Rc::new(Outcome::default());
-    let shown = lossy(&path);
-    let app = App { id, path, code, tty, window, outcome: outcome.clone() };
+    let shown = label(&name);
+    let app = App { id, name, code, tty, window, outcome: outcome.clone() };
     let Some(thread) = sched::spawn(Box::new(move || app_main(app)), tty) else {
         wm::destroy(window);
         console::tty_destroy(tty);
         return failed();
     };
     wm::set_owner(window, thread); // closing the window stops the app
-    RUNNING.with(|r| r.push(Running { id, path: shown, thread, outcome: outcome.clone() }));
+    RUNNING.with(|r| r.push(Running { id, label: shown, thread, outcome: outcome.clone() }));
 
     // Give it a moment so start-up errors can be reported to the caller.
     let until = cpu::time_ms() + 2500;
@@ -135,13 +151,13 @@ fn launch_windowed(path: Vec<u8>, code: Vec<u8>) -> Result<Started, String> {
 
 /// Starts an app by name or path.
 pub fn launch(name: &[u8]) -> Result<Started, String> {
-    let Some((path, code)) = resolve(name) else {
-        return Err(format!("no such app: {}", lossy(name)));
+    let Some((name, code)) = resolve(name) else {
+        return Err(format!("no such app: {}", plain_line(name)));
     };
     if wm::active() {
-        return launch_windowed(path, code);
+        return launch_windowed(name, code);
     }
-    let result = run_app(&path, &code);
+    let result = run_app(&name, &code);
     console::write(b"\x1b[0m\n");
     result.map(|()| Started::Finished)
 }
@@ -150,7 +166,7 @@ pub fn launch(name: &[u8]) -> Result<Started, String> {
 pub fn list() {
     let lines: Vec<String> = RUNNING.with(|r| {
         r.iter()
-            .map(|a| format!("  {:2}  {}{}\n", a.id, a.path, if a.outcome.done.get() { "  (finished)" } else { "" }))
+            .map(|a| format!("  {:2}  {}{}\n", a.id, a.label, if a.outcome.done.get() { "  (finished)" } else { "" }))
             .collect()
     });
     if lines.is_empty() {
@@ -168,4 +184,61 @@ pub fn kill(id: i32) -> bool {
         sched::kill(t);
     }
     thread.is_some()
+}
+
+/// Which app a name or path means.
+pub fn named(app: &[u8]) -> Option<Vec<u8>> {
+    resolve(app).map(|(name, _)| name)
+}
+
+// ------------------------------------------------------------- passing on
+
+/// Makes a package of an app; returns the package's path.
+pub fn pack(app: &[u8], author: &[u8]) -> Result<String, String> {
+    let name = named(app).ok_or("no such app")?;
+    let prefix = [b"apps/", &name[..], b"/"].concat();
+    let mut files = Vec::new();
+    for (path, _) in fs::list() {
+        if let Some(rest) = path.strip_prefix(&prefix[..]) {
+            files.push((rest.to_vec(), fs::read(&path).ok_or("not enough memory")?));
+        }
+    }
+    let path = format!("share/{}.tomapp", plain_line(&name));
+    let bytes = package::pack(&Package { name, author: author.to_vec(), files })?;
+    if !fs::write(path.as_bytes(), &bytes) {
+        return Err(String::from("there is no room for it"));
+    }
+    Ok(path)
+}
+
+pub fn open_package(path: &[u8]) -> Result<Package, String> {
+    let file = vault::whole(path).and_then(|p| fs::read(&p)).ok_or("no such file")?;
+    package::unpack(&file).map_err(String::from)
+}
+
+/// Adds an app somebody made, under its name or, if that is taken (also
+/// by what an app of that name has kept), a similar one. Returns the name.
+pub fn install(p: &Package) -> Result<Vec<u8>, String> {
+    let taken = |name: &[u8]| {
+        let data = [b"data/", name, b"/"].concat();
+        fs::has_app(name) || fs::list().iter().any(|(f, _)| f.starts_with(&data))
+    };
+    let numbered = |i: u32| {
+        let suffix = format!("-{i}").into_bytes();
+        let keep = p.name.len().min(vault::NAME_MAX - suffix.len());
+        [&p.name[..keep], &suffix].concat()
+    };
+    let name = core::iter::once(p.name.clone()).chain((2..1000).map(numbered)).find(|n| !taken(n)).ok_or("the name is taken")?;
+    // (marked before there is anything to run)
+    fs::set_received(&name);
+    for (path, data) in &p.files {
+        if !fs::write(&[b"apps/", &name[..], b"/", path].concat(), data) {
+            for (path, _) in &p.files {
+                fs::delete(&[b"apps/", &name[..], b"/", path].concat());
+            }
+            fs::forget_received(&name);
+            return Err(String::from("there is no room for it"));
+        }
+    }
+    Ok(name)
 }
