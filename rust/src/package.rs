@@ -2,77 +2,138 @@
 //! An app as one file, to pass on. It carries the app's program, never what
 //! the app has kept (data/).
 //!
-//!   "TOMAPP1\0", then texts and numbers: a number is 4 bytes (little
-//!   endian), a text its length and its bytes.
-//!   name, author, how many files; for each file its path and its contents;
-//!   then the SHA-256 of everything before it.
+//! A number is 4 bytes (little endian), a text its length and its bytes.
 //!
-//! The check value finds damage and tells packages apart. It does not say
-//! who made one: the author is whatever the sender wrote.
+//!   content: "TOMAPP1\0"; how many facts, and for each its key and value;
+//!            how many files, and for each its path and contents
+//!   the SHA-256 of the content: what identifies this very program
+//!   how many seals, and for each its kind and its bytes
+//!   the SHA-256 of everything before it, to find damage
+//!
+//! Keys and paths are in ascending order, so the same app always has the
+//! same content. A seal is something said about the content by its SHA-256,
+//! such as a publisher's signature; it can be added without changing the
+//! content. There are no kinds that this version can check yet, so a seal
+//! proves nothing here, and the author is whatever the sender wrote.
+//!
+//! Facts: "name" (the folder), "title", "author", "version" (a number),
+//! "id" (what a shop knows the app by), "share" ("no": not to be passed
+//! on), "api" (the least API it needs). Others are kept and ignored, except
+//! that one whose key begins with "!" must be understood.
 
+use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::sha256::sha256;
 use crate::vault;
 
+/// What programs can rely on; raised when something is added for them.
+pub const API: u32 = 1;
 pub const MAX: usize = 600 << 10;
 const FILES: usize = 64;
 const BYTES: usize = 512 << 10;
+const FACTS: usize = 32;
+const SEALS: usize = 8;
+
+/// Whether a text has nothing in it that changes how others are shown.
+fn fine(text: &[u8], most: usize) -> bool {
+    let ok = |s: &str| !s.chars().any(|c| c.is_control() || vault::is_invisible(c));
+    text.len() <= most && core::str::from_utf8(text).is_ok_and(ok)
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Facts(pub BTreeMap<Vec<u8>, Vec<u8>>);
+
+impl Facts {
+    pub fn new(name: &[u8], title: &[u8], author: &[u8]) -> Facts {
+        let mut f = Facts::default();
+        f.set(b"name", name);
+        f.set(b"title", title);
+        f.set(b"author", author);
+        f.set(b"version", b"1");
+        f.set(b"api", b"1");
+        f
+    }
+    pub fn set(&mut self, key: &[u8], value: &[u8]) {
+        self.0.insert(key.to_vec(), value.to_vec());
+    }
+    pub fn get(&self, key: &[u8]) -> &[u8] {
+        self.0.get(key).map_or(&[], |v| v)
+    }
+    fn number(&self, key: &[u8]) -> Option<u32> {
+        match self.get(key) {
+            b"" => Some(0),
+            v if v.len() <= 9 && v.iter().all(u8::is_ascii_digit) => core::str::from_utf8(v).ok()?.parse().ok(),
+            _ => None,
+        }
+    }
+    /// May it be passed on?
+    pub fn share(&self) -> bool {
+        self.get(b"share") != b"no"
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        if self.0.len() > FACTS || self.0.iter().any(|(k, v)| !fine(k, 32) || !fine(v, 500)) {
+            return Err("what it says about itself is not acceptable");
+        }
+        if self.0.keys().any(|k| k.first() == Some(&b'!')) || self.number(b"api").is_none_or(|n| n > API) {
+            return Err("it needs a newer tom-os");
+        }
+        if !vault::valid_name(self.get(b"name")) {
+            return Err("the name is not acceptable");
+        }
+        let id = self.get(b"id");
+        let plain = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b':');
+        if self.get(b"title").len() > 100 || self.get(b"author").len() > 100 || id.len() > 100 || !id.iter().all(plain) {
+            return Err("what it says about itself is not acceptable");
+        }
+        if self.number(b"version").is_none() || !matches!(self.get(b"share"), b"" | b"yes" | b"no") {
+            return Err("what it says about itself is not acceptable");
+        }
+        Ok(())
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        put_number(out, self.0.len());
+        for (k, v) in &self.0 {
+            put(out, k);
+            put(out, v);
+        }
+    }
+
+    fn take(b: &mut &[u8]) -> Option<Facts> {
+        let pairs = take_pairs(b, FACTS)?;
+        pairs.is_sorted_by(|a, b| a.0 < b.0).then(|| Facts(pairs.into_iter().collect()))
+    }
+}
+
+pub type Pair = (Vec<u8>, Vec<u8>);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Package {
-    pub name: Vec<u8>,
-    pub author: Vec<u8>,
-    /// paths within the app's folder, and contents
-    pub files: Vec<(Vec<u8>, Vec<u8>)>,
+    pub facts: Facts,
+    /// paths within the app's folder, and contents; ascending
+    pub files: Vec<Pair>,
+    /// kinds and bytes
+    pub seals: Vec<Pair>,
+}
+
+fn put_number(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&(n as u32).to_le_bytes());
 }
 
 fn put(out: &mut Vec<u8>, text: &[u8]) {
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    put_number(out, text.len());
     out.extend_from_slice(text);
 }
 
-/// Why it is not acceptable, if it is not.
-fn check(p: &Package) -> Result<(), &'static str> {
-    if !vault::valid_name(&p.name) {
-        return Err("the name is not acceptable");
+fn put_pairs(out: &mut Vec<u8>, pairs: &[Pair]) {
+    put_number(out, pairs.len());
+    for (a, b) in pairs {
+        put(out, a);
+        put(out, b);
     }
-    let author = core::str::from_utf8(&p.author).map_err(|_| "the author is not text")?;
-    if author.len() > 64 || author.chars().any(|c| c.is_control() || vault::is_invisible(c)) {
-        return Err("the author is not acceptable");
-    }
-    if p.files.len() > FILES || p.files.iter().map(|f| f.1.len()).sum::<usize>() > BYTES {
-        return Err("it is too big");
-    }
-    for (i, (path, _)) in p.files.iter().enumerate() {
-        if path.len() > 120 || vault::plain(path) != Some(&path[..]) {
-            return Err("a file's name is not acceptable");
-        }
-        // (a file twice, or a file that is also a folder)
-        let clash = |q: &[u8]| q == &path[..] || q.strip_prefix(&path[..]).is_some_and(|r| r.first() == Some(&b'/'));
-        if p.files.iter().enumerate().any(|(j, f)| i != j && clash(&f.0)) {
-            return Err("two files have the same name");
-        }
-    }
-    if !p.files.iter().any(|f| f.0 == b"main.lua") {
-        return Err("it has no main.lua");
-    }
-    Ok(())
-}
-
-pub fn pack(p: &Package) -> Result<Vec<u8>, &'static str> {
-    check(p)?;
-    let mut out = b"TOMAPP1\0".to_vec();
-    put(&mut out, &p.name);
-    put(&mut out, &p.author);
-    out.extend_from_slice(&(p.files.len() as u32).to_le_bytes());
-    for (path, data) in &p.files {
-        put(&mut out, path);
-        put(&mut out, data);
-    }
-    let check = sha256(&out);
-    out.extend_from_slice(&check);
-    Ok(out)
 }
 
 fn number(b: &mut &[u8]) -> Option<usize> {
@@ -88,27 +149,119 @@ fn text<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(t)
 }
 
-pub fn unpack(bytes: &[u8]) -> Result<Package, &'static str> {
-    if bytes.len() > MAX {
-        return Err("it is too big");
-    }
-    let damaged = "it is damaged";
-    let (body, sum) = bytes.split_last_chunk::<32>().ok_or(damaged)?;
-    let mut b = body.strip_prefix(b"TOMAPP1\0").ok_or("it is not an app")?;
-    if sha256(body) != *sum {
-        return Err(damaged);
-    }
-    let mut parse = || {
-        let (name, author, count) = (text(&mut b)?.to_vec(), text(&mut b)?.to_vec(), number(&mut b)?);
-        let mut files = Vec::new();
-        for _ in 0..count.min(FILES + 1) {
-            files.push((text(&mut b)?.to_vec(), text(&mut b)?.to_vec()));
+fn take_pairs(b: &mut &[u8], most: usize) -> Option<Vec<Pair>> {
+    let n = number(b).filter(|&n| n <= most)?;
+    (0..n).map(|_| Some((text(b)?.to_vec(), text(b)?.to_vec()))).collect()
+}
+
+impl Package {
+    /// Why it is not acceptable, if it is not.
+    fn check(&self) -> Result<(), &'static str> {
+        self.facts.check()?;
+        if self.files.len() > FILES || self.files.iter().map(|f| f.1.len()).sum::<usize>() > BYTES {
+            return Err("it is too big");
         }
-        b.is_empty().then_some(Package { name, author, files })
-    };
-    let p = parse().ok_or(damaged)?;
-    check(&p)?;
-    Ok(p)
+        if self.seals.len() > SEALS || self.seals.iter().any(|s| !fine(&s.0, 32) || s.1.len() > 2000) {
+            return Err("its seals are not acceptable");
+        }
+        if !self.files.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err("its files are not in order");
+        }
+        for (path, _) in &self.files {
+            if path.len() > 120 || vault::plain(path) != Some(&path[..]) {
+                return Err("a file's name is not acceptable");
+            }
+            // (a file that is also a folder)
+            let folder = [&path[..], b"/"].concat();
+            if self.files.iter().any(|f| f.0.starts_with(&folder)) {
+                return Err("a file's name is not acceptable");
+            }
+        }
+        if !self.files.iter().any(|f| f.0 == b"main.lua") {
+            return Err("it has no main.lua");
+        }
+        Ok(())
+    }
+
+    fn content(&self) -> Vec<u8> {
+        let mut out = b"TOMAPP1\0".to_vec();
+        self.facts.put(&mut out);
+        put_pairs(&mut out, &self.files);
+        out
+    }
+
+    /// What identifies the program.
+    pub fn digest(&self) -> [u8; 32] {
+        sha256(&self.content())
+    }
+
+    pub fn pack(&self) -> Result<Vec<u8>, &'static str> {
+        self.check()?;
+        let mut out = self.content();
+        let digest = sha256(&out);
+        out.extend_from_slice(&digest);
+        put_pairs(&mut out, &self.seals);
+        let check = sha256(&out);
+        out.extend_from_slice(&check);
+        Ok(out)
+    }
+
+    pub fn unpack(bytes: &[u8]) -> Result<Package, &'static str> {
+        if bytes.len() > MAX {
+            return Err("it is too big");
+        }
+        let damaged = "it is damaged";
+        let (body, sum) = bytes.split_last_chunk::<32>().ok_or(damaged)?;
+        let mut b = body.strip_prefix(b"TOMAPP1\0").ok_or("it is not an app")?;
+        if sha256(body) != *sum {
+            return Err(damaged);
+        }
+        let mut parse = || {
+            let (facts, files) = (Facts::take(&mut b)?, take_pairs(&mut b, FILES)?);
+            let digest = b.split_off(..32)?;
+            let seals = take_pairs(&mut b, SEALS)?;
+            let p = Package { facts, files, seals };
+            (b.is_empty() && p.digest() == digest).then_some(p)
+        };
+        let p = parse().ok_or(damaged)?;
+        p.check()?;
+        Ok(p)
+    }
+}
+
+/// What is remembered about an app that came from somebody else. It is kept
+/// apart from files: neither apps nor the model can change it.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Origin {
+    pub digest: [u8; 32],
+    pub facts: Facts,
+    pub seals: Vec<Pair>,
+    /// its program is not what came any more
+    pub changed: bool,
+}
+
+impl Origin {
+    pub fn of(p: &Package) -> Origin {
+        Origin { digest: p.digest(), facts: p.facts.clone(), seals: p.seals.clone(), changed: false }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = [&[1, self.changed as u8], &self.digest[..]].concat();
+        self.facts.put(&mut out);
+        put_pairs(&mut out, &self.seals);
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Origin> {
+        let (&[1, changed], rest) = b.split_first_chunk::<2>()? else { return None };
+        let (digest, mut rest) = rest.split_first_chunk::<32>()?;
+        let (facts, seals) = (Facts::take(&mut rest)?, take_pairs(&mut rest, SEALS)?);
+        rest.is_empty().then_some(Origin { digest: *digest, facts, seals, changed: changed != 0 })
+    }
+
+    pub fn author(&self) -> String {
+        String::from_utf8_lossy(self.facts.get(b"author")).into_owned()
+    }
 }
 
 #[cfg(test)]
@@ -117,34 +270,69 @@ mod tests {
 
     fn some() -> Package {
         Package {
-            name: b"snake".to_vec(),
-            author: "トム".as_bytes().to_vec(),
-            files: vec![(b"main.lua".to_vec(), b"print(1)".to_vec()), (b"lib/a.lua".to_vec(), vec![0, 255, 10])],
+            facts: Facts::new(b"snake", "へび".as_bytes(), "トム".as_bytes()),
+            files: vec![(b"lib/a.lua".to_vec(), vec![0, 255, 10]), (b"main.lua".to_vec(), b"print(1)".to_vec())],
+            seals: vec![],
         }
     }
 
-    /// What an attacker can do: any contents, with a check value that fits.
-    fn signed(mut body: Vec<u8>) -> Vec<u8> {
-        let sum = sha256(&body);
-        body.extend_from_slice(&sum);
-        body
+    fn with(key: &str, value: &str) -> Package {
+        let mut p = some();
+        p.facts.set(key.as_bytes(), value.as_bytes());
+        p
+    }
+
+    /// What somebody else's program might write: no checks but the sums.
+    fn forged(p: &Package) -> Vec<u8> {
+        let mut out = p.content();
+        let digest = sha256(&out);
+        out.extend_from_slice(&digest);
+        put_pairs(&mut out, &p.seals);
+        let sum = sha256(&out);
+        out.extend_from_slice(&sum);
+        out
     }
 
     #[test]
     fn there_and_back() {
-        assert_eq!(unpack(&pack(&some()).unwrap()).unwrap(), some());
+        let mut p = with("share", "no");
+        assert_eq!(Package::unpack(&p.pack().unwrap()).unwrap(), p);
+        assert!(!p.facts.share() && some().facts.share());
+        // a seal does not change what the program is
+        let before = p.digest();
+        p.seals.push((b"publisher".to_vec(), vec![1; 64]));
+        assert_eq!(p.digest(), before);
+        assert_eq!(Package::unpack(&p.pack().unwrap()).unwrap(), p);
+        let o = Origin::of(&p);
+        assert_eq!(Origin::decode(&o.encode()).unwrap(), o);
+        assert!(Origin::decode(b"").is_none());
+    }
+
+    #[test]
+    fn facts() {
+        assert!(Package::unpack(&with("later", "something").pack().unwrap()).is_ok());
+        for (key, value) in [
+            ("!pay", "x"), ("api", "2"), ("api", "x"), ("version", "-1"), ("version", "9999999999"), ("share", "maybe"),
+            ("id", "a b"), ("id", "é"), ("title", "a\nb"), ("author", "\u{202e}x"), ("author", "a\x1b[31m"),
+            ("name", ""), ("name", ".."), ("name", "a/b"), ("name", "A"), ("k\n", "v"), ("title", &"x".repeat(101)),
+        ] {
+            assert!(with(key, value).pack().is_err(), "{key} {value:?}");
+            assert!(Package::unpack(&forged(&with(key, value))).is_err(), "{key} {value:?}");
+        }
     }
 
     #[test]
     fn damaged() {
-        let good = pack(&some()).unwrap();
+        let mut p = some();
+        p.seals.push((b"s".to_vec(), b"t".to_vec()));
+        let good = p.pack().unwrap();
         for i in 0..good.len() {
-            assert!(unpack(&good[..i]).is_err());
+            assert!(Package::unpack(&good[..i]).is_err());
             let mut bad = good.clone();
             bad[i] ^= 1;
-            assert!(unpack(&bad).is_err());
+            assert!(Package::unpack(&bad).is_err());
         }
-        assert!(unpack(&[&good[..], b"x"].concat()).is_err());
+        assert!(Package::unpack(&[&good[..], b"x"].concat()).is_err());
     }
 
     #[test]
@@ -152,34 +340,24 @@ mod tests {
         for path in ["../x", "/x", "a/../b", "", "main.lua", "main.lua/x", "a\x1bb", "data//x", "./x", "a/./b"] {
             let mut p = some();
             p.files.push((path.as_bytes().to_vec(), vec![]));
-            assert!(pack(&p).is_err(), "{path:?}");
-            // written by somebody else's program
-            let mut body = b"TOMAPP1\0".to_vec();
-            put(&mut body, &p.name);
-            put(&mut body, &p.author);
-            body.extend_from_slice(&(p.files.len() as u32).to_le_bytes());
-            for (path, data) in &p.files {
-                put(&mut body, path);
-                put(&mut body, data);
-            }
-            assert!(unpack(&signed(body)).is_err(), "{path:?}");
+            p.files.sort();
+            assert!(p.pack().is_err(), "{path:?}");
+            assert!(Package::unpack(&forged(&p)).is_err(), "{path:?}");
         }
-        for name in ["", "..", "a/b", "A", "x\n"] {
-            let p = Package { name: name.as_bytes().to_vec(), ..some() };
-            assert!(pack(&p).is_err());
-        }
-        for author in ["a\nb", "a\x1b[31m", "\u{202e}x"] {
-            let p = Package { author: author.as_bytes().to_vec(), ..some() };
-            assert!(pack(&p).is_err());
-        }
-        assert!(pack(&Package { files: vec![], ..some() }).is_err());
+        let mut p = some();
+        p.files.reverse();
+        assert!(Package::unpack(&forged(&p)).is_err());
+        assert!(Package { files: vec![], ..some() }.pack().is_err());
         let big = vec![(b"main.lua".to_vec(), vec![0; BYTES + 1])];
-        assert!(pack(&Package { files: big, ..some() }).is_err());
+        assert!(Package { files: big, ..some() }.pack().is_err());
+        assert!(Package { seals: vec![(b"x".to_vec(), vec![]); 9], ..some() }.pack().is_err());
     }
 
     #[test]
     fn noise() {
-        let good = pack(&some()).unwrap();
+        let mut p = some();
+        p.seals.push((b"s".to_vec(), b"t".to_vec()));
+        let good = p.pack().unwrap();
         let body = &good[..good.len() - 32];
         let mut x = 1u64;
         let mut next = || {
@@ -193,7 +371,10 @@ mod tests {
                 b[at] = next() as u8;
             }
             b.truncate(8 + next() % (b.len() - 7));
-            let _ = unpack(&signed(b)).map(|p| check(&p).unwrap());
+            let _ = Origin::decode(&b);
+            let sum = sha256(&b);
+            b.extend_from_slice(&sum);
+            let _ = Package::unpack(&b).map(|p| p.check().unwrap());
         }
     }
 }

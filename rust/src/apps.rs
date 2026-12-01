@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use crate::console::{self, TtyId};
-use crate::package::{self, Package};
+use crate::package::{Facts, Origin, Package};
 use crate::rt::{KCell, plain, plain_line};
 use crate::sched::{self, ThreadId};
 use crate::vault::{self, Access};
@@ -77,7 +77,11 @@ fn run_app(name: &[u8], code: &[u8]) -> Result<(), String> {
 
 /// What the kernel calls the app where it can be seen.
 pub fn label(name: &[u8]) -> String {
-    format!("{}{}", plain_line(name), if fs::received(name) { " (received)" } else { "" })
+    format!("{}{}", plain_line(name), match fs::origin(name) {
+        None => "",
+        Some(o) if o.changed => " (received, changed)",
+        Some(_) => " (received)",
+    })
 }
 
 /// The app's thread.
@@ -205,8 +209,27 @@ pub fn pack(app: &[u8], author: &[u8]) -> Result<String, String> {
         }
     }
     let path = format!("share/{}.tomapp", plain_line(&name));
-    let bytes = package::pack(&Package { name, author: author.to_vec(), files })?;
-    if !fs::write(path.as_bytes(), &bytes) {
+    let p = match fs::origin(&name) {
+        Some(o) if !o.facts.share() => return Err(String::from("its author does not want it passed on")),
+        // passed on as it came
+        Some(o) if !o.changed => {
+            let p = Package { facts: o.facts, files, seals: o.seals };
+            if p.digest() != o.digest {
+                return Err(String::from("it is not what came any more"));
+            }
+            p
+        }
+        // somebody else's, changed: a new app that says what it is made from
+        Some(o) => {
+            let mut facts = Facts::new(&name, &name, author);
+            let from: String = o.digest.iter().map(|b| format!("{b:02x}")).collect();
+            facts.set(b"from", from.as_bytes());
+            facts.set(b"from-author", o.author().as_bytes());
+            Package { facts, files, seals: Vec::new() }
+        }
+        None => Package { facts: Facts::new(&name, &name, author), files, seals: Vec::new() },
+    };
+    if !fs::write(path.as_bytes(), &p.pack()?) {
         return Err(String::from("there is no room for it"));
     }
     Ok(path)
@@ -214,7 +237,7 @@ pub fn pack(app: &[u8], author: &[u8]) -> Result<String, String> {
 
 pub fn open_package(path: &[u8]) -> Result<Package, String> {
     let file = vault::whole(path).and_then(|p| fs::read(&p)).ok_or("no such file")?;
-    package::unpack(&file).map_err(String::from)
+    Package::unpack(&file).map_err(String::from)
 }
 
 /// Adds an app somebody made, under its name or, if that is taken (also
@@ -224,22 +247,25 @@ pub fn install(p: &Package) -> Result<Vec<u8>, String> {
         let data = [b"data/", name, b"/"].concat();
         fs::has_app(name) || fs::list().iter().any(|(f, _)| f.starts_with(&data))
     };
+    let wanted = p.facts.get(b"name");
     let numbered = |i: u32| {
         let suffix = format!("-{i}").into_bytes();
-        let keep = p.name.len().min(vault::NAME_MAX - suffix.len());
-        [&p.name[..keep], &suffix].concat()
+        let keep = wanted.len().min(vault::NAME_MAX - suffix.len());
+        [&wanted[..keep], &suffix].concat()
     };
-    let name = core::iter::once(p.name.clone()).chain((2..1000).map(numbered)).find(|n| !taken(n)).ok_or("the name is taken")?;
+    let name = core::iter::once(wanted.to_vec()).chain((2..1000).map(numbered)).find(|n| !taken(n)).ok_or("the name is taken")?;
     // (marked before there is anything to run)
-    fs::set_received(&name);
+    fs::set_origin(&name, Origin::of(p));
     for (path, data) in &p.files {
         if !fs::write(&[b"apps/", &name[..], b"/", path].concat(), data) {
             for (path, _) in &p.files {
                 fs::delete(&[b"apps/", &name[..], b"/", path].concat());
             }
-            fs::forget_received(&name);
+            fs::forget_origin(&name);
             return Err(String::from("there is no room for it"));
         }
     }
+    // (writing the files has marked it as changed)
+    fs::set_origin(&name, Origin::of(p));
     Ok(name)
 }

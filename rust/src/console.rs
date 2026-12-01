@@ -632,6 +632,16 @@ pub fn clear_break() {
     break_pending();
 }
 
+/// Drops what has been typed on the calling thread's tty and not read yet.
+pub fn forget_typed() {
+    poll_input();
+    CONSOLE.with(|c| {
+        if let Some(t) = c.tty(current()) {
+            t.input.clear();
+        }
+    })
+}
+
 /// The next input byte; `timeout_ms` < 0 waits forever. KEY_BREAK on
 /// Ctrl-C or when the thread is being stopped, KEY_TIMEOUT when time is up.
 pub fn getc(timeout_ms: i32) -> i32 {

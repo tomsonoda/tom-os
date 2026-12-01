@@ -8,6 +8,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
+use crate::package::Origin;
 use crate::rt::KCell;
 use crate::vault::{self, Access};
 use crate::{mem, store};
@@ -17,7 +18,7 @@ static FILES: KCell<BTreeMap<Vec<u8>, Vec<u8>>> = KCell::new(BTreeMap::new());
 
 /// The apps that came from somebody else. Not a file: neither apps nor the
 /// LLM can change it.
-static RECEIVED: KCell<BTreeSet<Vec<u8>>> = KCell::new(BTreeSet::new());
+static RECEIVED: KCell<BTreeMap<Vec<u8>, Origin>> = KCell::new(BTreeMap::new());
 
 /// What has to stay free for the kernel itself.
 fn reserve() -> usize {
@@ -66,9 +67,37 @@ pub fn write(path: &[u8], data: &[u8]) -> bool {
     let Some(copy) = copy(data) else { return false }; // the old contents stay
     let old = FILES.with(|f| f.insert(path.to_vec(), copy));
     if old.as_deref() != Some(data) && !path.starts_with(b"tmp/") {
+        program_changed(path);
         store::changed();
     }
     true
+}
+
+/// A received app whose program is changed is not its author's any more;
+/// one that is gone leaves its data to nobody: an app that later has the
+/// same name must not find it (the user does, in old/).
+fn program_changed(path: &[u8]) {
+    let Some((b"apps", name, _)) = vault::split(path) else { return };
+    if has_app(name) {
+        return RECEIVED.with(|r| r.get_mut(name).into_iter().for_each(|o| o.changed = true));
+    }
+    if RECEIVED.with(|r| r.remove(name)).is_none() {
+        return;
+    }
+    let data = [b"data/", name, b"/"].concat();
+    let free = |i: &u32| !list().iter().any(|(f, _)| f.starts_with(&old_folder(name, *i)));
+    let to = old_folder(name, (1..).find(free).unwrap_or(0));
+    for (file, _) in list() {
+        if let Some(rest) = file.strip_prefix(&data[..])
+            && let Some(contents) = FILES.with(|f| f.remove(&file))
+        {
+            load([&to[..], rest].concat(), contents);
+        }
+    }
+}
+
+fn old_folder(name: &[u8], i: u32) -> Vec<u8> {
+    [b"old/", name, alloc::format!("-{i}/").as_bytes()].concat()
 }
 
 /// What was kept: taken as it is, also if it is over a limit by now.
@@ -79,11 +108,7 @@ pub fn load(path: Vec<u8>, data: Vec<u8>) {
 pub fn delete(path: &[u8]) -> bool {
     let there = FILES.with(|f| f.remove(path).is_some());
     if there && !path.starts_with(b"tmp/") {
-        if let Some((b"apps", name, _)) = vault::split(path)
-            && !has_app(name)
-        {
-            RECEIVED.with(|r| r.remove(name));
-        }
+        program_changed(path);
         store::changed();
     }
     there
@@ -95,6 +120,7 @@ pub fn rename(from: &[u8], to: &[u8]) -> bool {
     }
     let Some(data) = FILES.with(|f| f.remove(from)) else { return false };
     if write(to, &data) {
+        program_changed(from);
         store::changed();
         return true;
     }
@@ -116,21 +142,25 @@ pub fn has_app(name: &[u8]) -> bool {
 }
 
 pub fn received(name: &[u8]) -> bool {
-    RECEIVED.with(|r| r.contains(name))
+    RECEIVED.with(|r| r.contains_key(name))
 }
 
-pub fn set_received(name: &[u8]) {
-    RECEIVED.with(|r| r.insert(name.to_vec()));
+pub fn origin(name: &[u8]) -> Option<Origin> {
+    RECEIVED.with(|r| r.get(name).cloned())
+}
+
+pub fn set_origin(name: &[u8], origin: Origin) {
+    RECEIVED.with(|r| r.insert(name.to_vec(), origin));
     store::changed();
 }
 
-pub fn forget_received(name: &[u8]) {
+pub fn forget_origin(name: &[u8]) {
     RECEIVED.with(|r| r.remove(name));
     store::changed();
 }
 
-pub fn all_received() -> Vec<Vec<u8>> {
-    RECEIVED.with(|r| r.iter().cloned().collect())
+pub fn origins() -> Vec<(Vec<u8>, Origin)> {
+    RECEIVED.with(|r| r.iter().map(|(n, o)| (n.clone(), o.clone())).collect())
 }
 
 /// Moves apps/x.lua, as apps used to be kept, to apps/x/main.lua.

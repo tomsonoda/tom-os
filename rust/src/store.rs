@@ -10,17 +10,20 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::package::Origin;
 use crate::rt::KCell;
 use crate::snapshot::{Area, Disk, Record, encode};
 use crate::{agent, arch, cpu, fs, sched};
 
 const FILE: u8 = b'F';
 const SETTING: u8 = b'S';
-/// the name of an app that came from somebody else
+/// where an app came from, that came from somebody else
 const RECEIVED: u8 = b'A';
 
 static AREA: KCell<Option<Area<Box<dyn Disk>>>> = KCell::new(None);
 static SETTINGS: KCell<BTreeMap<Vec<u8>, Vec<u8>>> = KCell::new(BTreeMap::new());
+/// What was found that this version does not know.
+static OTHERS: KCell<Vec<Record>> = KCell::new(Vec::new());
 /// When the first and the last change not yet kept were made.
 static CHANGED: KCell<Option<(u64, u64)>> = KCell::new(None);
 /// Why nothing can be kept, or what went wrong last.
@@ -52,14 +55,15 @@ pub fn init() -> Option<String> {
             for (kind, name, data) in records {
                 match kind {
                     FILE => fs::load(name, data),
-                    RECEIVED => fs::set_received(&name),
+                    RECEIVED => fs::set_origin(&name, Origin::decode(&data).unwrap_or_default()),
                     SETTING => {
                         if let Ok(key) = core::str::from_utf8(&name) {
                             agent::set(key, &data);
                         }
                         SETTINGS.with(|s| s.insert(name, data));
                     }
-                    _ => {}
+                    // a later version's (which may be worth money): kept as it is
+                    _ => OTHERS.with(|o| o.push((kind, name, data))),
                 }
             }
             CHANGED.with(|c| *c = None);
@@ -123,7 +127,8 @@ pub fn flush() -> bool {
         };
         records.push((FILE, name, data));
     }
-    records.extend(fs::all_received().into_iter().map(|name| (RECEIVED, name, Vec::new())));
+    records.extend(fs::origins().into_iter().map(|(name, o)| (RECEIVED, name, o.encode())));
+    OTHERS.with(|o| records.extend(o.iter().cloned()));
     SETTINGS.with(|s| records.extend(s.iter().map(|(k, v)| (SETTING, k.clone(), v.clone()))));
     let data = encode(&records);
     let result = AREA.with(|a| a.as_mut().map(|a| a.save(&data)));

@@ -307,7 +307,7 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
                 }
                 fs::clear_tmp();
                 // (it may have read any app)
-                if fs::all_received().is_empty() { text } else { from_others(text) }
+                if fs::origins().is_empty() { text } else { from_others(text) }
             }
         },
         b"launch_app" => match asked {

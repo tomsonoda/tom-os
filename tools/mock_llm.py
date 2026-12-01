@@ -85,6 +85,11 @@ def reply_for(req):
             if gl != wl:
                 return {"role": "assistant", "content": "COMPAT %s DIFF line %d\n got: %s\nwant: %s" % (name, i + 1, gl[:300], wl[:300])}, False
 
+    if user_text.startswith("slow "):
+        import time
+        user_text = user_text[5:]
+        if not tool_results:
+            time.sleep(4)
     for word, tool, argument in (("readfile ", "read_file", "path"), ("runlua ", "run_lua", "code"), ("writefile ", "write_file", "path")):
         # tests/isolation_test.py
         if user_text.startswith(word):

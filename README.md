@@ -507,7 +507,9 @@ An app somebody gave you should not be able to do more than be a good or a bad a
 - **Limits.** 1 MiB and 64 files of data per app, 512 KiB and 64 files of program, 16 MiB in all; 12 to 64 MiB of memory per running app; 32 open files; sounds of at most a minute.
 - **Looks.** The status bar begins with the name the kernel knows the app by, and says `(received)` for one that came with `/install`. An app can paint anything below the bar, including something that looks like the home screen: type passwords only when the bar says `tom-os`.
 - **The model** sees programs (not data) and can write to `apps/` only. What comes from a received app is marked as data for it, and from then on until `/clear` you are asked before the model writes, deletes or starts anything.
-- **Packages** (`/pack`, `rust/src/package.rs`) carry the program and never the data. A package has a SHA-256 check value, which finds damage; it does not prove who made it.
+- **Packages** (`/pack`, `rust/src/package.rs`) carry the program and never the data. A package has a SHA-256 check value, which finds damage and identifies the program; it does not prove who made it. An author can ask that an app not be passed on (`share`), which `/pack` respects; nothing can enforce that on a device its owner controls.
+
+[docs/marketplace.md](docs/marketplace.md) has what selling apps would need.
 
 `tests/isolation_test.py` tries to get around this. What it does not protect from: bugs in the Lua interpreter or the kernel, an app that is slow on purpose, and an app that shows you something untrue.
 
@@ -535,6 +537,8 @@ An app somebody gave you should not be able to do more than be a good or a bad a
 ## License
 
 tom-os is free software under the GNU General Public License, version 2 only ([LICENSE](LICENSE)), except for the parts below; [docs/origins.md](docs/origins.md) says where things come from.
+
+Apps are their authors': a program that runs on tom-os by using what is described under "API available to apps" is not considered a work derived from tom-os, and may be under any terms, also sold. (This says how the license is meant by tom-os's author; it does not change the license of tom-os itself or of the parts of others.)
 
 `third_party/remedy-lua` is RemedyLua 0.1.2 by Ahmi Darrow, licensed MIT OR Apache-2.0, with the changes described in `third_party/remedy-lua/README.md`. It depends on the `hashbrown` (MIT OR Apache-2.0) and `libm` (MIT) crates, which cargo downloads.
 

@@ -141,11 +141,16 @@ fn install(path: &[u8]) {
         Err(e) => return error(&e),
     };
     let size = p.files.iter().map(|f| f.1.len()).sum::<usize>();
-    let author = if p.author.is_empty() { String::from("not given") } else { plain_line(&p.author) };
+    let author = match p.facts.get(b"author") {
+        b"" => String::from("not given"),
+        a => plain_line(a),
+    };
     kprint!(
-        "app: {}\nauthor, as the sender wrote it (not checked): {author}\n{} files, {size} bytes\n",
-        plain_line(&p.name),
-        p.files.len()
+        "app: {} ({})\nauthor, as the sender wrote it (not checked): {author}\n{} files, {size} bytes{}\n",
+        plain_line(p.facts.get(b"name")),
+        plain_line(p.facts.get(b"title")),
+        p.files.len(),
+        if p.facts.share() { "" } else { "; not to be passed on" }
     );
     if !console_yes("add it? (y/n) ") {
         return console(b"not added\n");
@@ -156,8 +161,10 @@ fn install(path: &[u8]) {
     }
 }
 
-/// Asks the user; anything but y means no.
+/// Asks the user; anything but y means no. What was typed before the
+/// question is not an answer to it.
 pub fn console_yes(question: &str) -> bool {
+    crate::console::forget_typed();
     kprint!("{question}");
     let answer = crate::console::readline(8, false);
     answer.is_some_and(|a| matches!(a.trim_ascii(), b"y" | b"Y" | b"yes"))
