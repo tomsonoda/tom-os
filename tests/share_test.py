@@ -207,6 +207,32 @@ def main():
             answer(b, "y", "added; start it with /run gift-2", PROMPT)
         step("no means no; the sender's address can be given", no)
 
+        def two_ways():
+            # as with a phone on both a cable and Wi-Fi: each ask and each
+            # offer also arrives from a second address
+            def twice(frame):
+                m = pc.parse(payload(frame))
+                if m and m[0] == b"A" and frame[26:30] == socket.inet_aton(B):
+                    return [frame, udp(EVIL, A, payload(frame))]
+                if m and m[0] == b"O" and frame[26:30] == socket.inet_aton(A) and frame[30:34] == socket.inet_aton(B):
+                    return [frame, udp(EVIL, B, payload(frame), frame[:6])]
+                return [frame]
+            hub.filter = twice
+            mark_a, mark_b = len(a.raw), len(b.raw)
+            a.pos = mark_a
+            try:
+                b.send("/receive\n")
+                theirs = asked_code(a, B)
+                listed = code(b, "looking for")
+                answer(b, "n", "not added", PROMPT)
+            finally:
+                hub.filter = None
+            assert listed == theirs, (theirs, listed)
+            assert a.raw[mark_a:].decode().count("asks for it") == 1, "one asker was shown twice"
+            shown = b.raw[mark_b:].decode()
+            assert "which one?" not in shown and "\n  2  " not in shown,"one offer was listed twice"
+        step("an offer that arrives over two networks is listed once, with one code", two_ways)
+
         def lossy():
             count = [0]
 

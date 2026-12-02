@@ -4,6 +4,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::curve25519::{x25519, x25519_public};
@@ -48,7 +49,8 @@ fn address(ip: u32) -> String {
 
 /// Somebody who asked, and what was agreed with them.
 struct Asker {
-    from: u32,
+    /// where the ask came from: the same ask may come over more than one network (a cable and Wi-Fi)
+    from: Vec<u32>,
     n: u64,
     key: [u8; 32],
     session: u64,
@@ -89,7 +91,10 @@ pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
         while let Some((from, port, data)) = net::udp_take() {
             let answer = match Message::decode(&data) {
                 Some(Message::Ask(n, key)) => {
-                    if let Some(a) = askers.iter().find(|a| (a.from, a.n, a.key) == (from, n, key)) {
+                    if let Some(a) = askers.iter_mut().find(|a| (a.n, a.key) == (n, key)) {
+                        if !a.from.contains(&from) && a.from.len() < 4 {
+                            a.from.push(from);
+                        }
                         a.answer.clone()
                     } else {
                         if cpu::time_ms() / 1000 != second {
@@ -106,12 +111,12 @@ pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
                         if askers.len() == ASKERS {
                             askers.remove(0);
                         }
-                        askers.push(Asker { from, n, key, session, agreed, answer: answer.clone(), fetched: false });
+                        askers.push(Asker { from: vec![from], n, key, session, agreed, answer: answer.clone(), fetched: false });
                         answer
                     }
                 }
                 Some(Message::Get(session, at)) if at < file.len() => {
-                    let Some(a) = askers.iter_mut().find(|a| a.session == session && a.from == from) else { continue };
+                    let Some(a) = askers.iter_mut().find(|a| a.session == session && a.from.contains(&from)) else { continue };
                     if at == last && !a.fetched {
                         a.fetched = true;
                         kprint!("{} has fetched it\n", address(from));
@@ -134,6 +139,8 @@ pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
 /// An offer that was found, opened with what was agreed with its sender.
 struct Found {
     from: u32,
+    /// the sender's key: the same for everything one /send offers
+    key: [u8; 32],
     session: u64,
     agreed: Agreed,
     offer: Offer,
@@ -156,7 +163,7 @@ fn look(only: Option<u32>) -> Result<Vec<Found>, String> {
         }
         while let Some((from, port, data)) = net::udp_take() {
             let Some(Message::Offer(n, session, key, sealed)) = Message::decode(&data) else { continue };
-            let new = n == number && port == PORT && only.is_none_or(|ip| ip == from) && !found.iter().any(|f| f.from == from && f.session == session);
+            let new = n == number && port == PORT && only.is_none_or(|ip| ip == from) && !found.iter().any(|f| (f.from, f.session) == (from, session) || f.key == key);
             // (each costs a key agreement)
             if !new || found.len() >= OFFERS || tried >= 4 * OFFERS {
                 continue;
@@ -164,7 +171,7 @@ fn look(only: Option<u32>) -> Result<Vec<Found>, String> {
             tried += 1;
             let agreed = Agreed::new(&x25519(&ours_secret, &key), number, &ours, session, &key);
             if let Some(offer) = agreed.open_offer(&sealed) {
-                found.push(Found { from, session, agreed, offer });
+                found.push(Found { from, key, session, agreed, offer });
                 end = end.min(cpu::time_ms() + MORE);
             }
         }
