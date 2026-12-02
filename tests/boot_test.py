@@ -161,7 +161,7 @@ def main():
             "Done. Run it with /run greet", PROMPT))
 
         step("the generated app is listed", lambda: vm.command(
-            "/apps", "apps/greet/main.lua", PROMPT))
+            "/apps", "greet", "made here", PROMPT))
 
         def run_app():
             vm.command("/run greet", "Your name? ")

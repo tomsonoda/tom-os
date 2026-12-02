@@ -147,10 +147,13 @@ def main():
         vm.expect("no longer offered")
         vm.expect(PROMPT)
 
-    def answer(vm, what, *then):
-        vm.expect("add it? (y/n)", 60)
+    def answer_q(vm, question, what, *then):
+        vm.expect(question, 60)
         time.sleep(0.3)
         vm.command(what, *then)
+
+    def answer(vm, what, *then):
+        answer_q(vm, "add it? (y/n)", what, *then)
 
     def apps(vm):
         before = len(vm.raw)
@@ -191,7 +194,7 @@ def main():
             a.expect("10.7.0.2 has fetched it")
             b.command("/run gift", "a gift 42", PROMPT)
             b.command('/lua print("data:" .. tostring(tomos.read_file("data/gift/mine")))', "data:nil", PROMPT)
-            assert "(received)" in apps(b)
+            assert "received version 1, key " in apps(b)
             assert not any(b"private" in f for f in hub.seen), "what the app has kept was sent"
             assert not any(w in (payload(f) or b"") for f in hub.seen for w in (b"gift", b"Ada")), "something was sent unencrypted"
         step("an app is offered, found, compared, agreed to and runs, without its data", passing)
@@ -402,6 +405,39 @@ def main():
             answer(a, "y", "added; start it with /run gift-2", PROMPT)
             stop(b)
         step("passed on unchanged, it keeps its author", on)
+
+        def tidy():
+            def files(vm):
+                before = len(vm.raw)
+                vm.command("/files", PROMPT)
+                return vm.raw[before:].decode("utf-8", "replace")
+            listed = apps(b)
+            assert "gift-3" in listed and "keeps 1 bytes" in listed, listed
+            b.send("/delete gift\n")
+            b.expect("what it has kept: 1 files, 1 bytes")
+            b.expect("the program: 1 files")
+            answer_q(b, "delete it? (y/n)", "n", "nothing was deleted", PROMPT)
+            assert "data/gift/score" in files(b)
+            b.send("/delete gift\n")
+            answer_q(b, "delete it? (y/n)", "y", "deleted", PROMPT)
+            left = files(b)
+            assert "apps/gift/" not in left and "data/gift/" not in left and "old/" not in left, left
+            # a program removed file by file: what it kept is put aside, and can go too
+            b.command('/lua tomos.write_file("data/gift-2/x", "1")', PROMPT)
+            b.command("/rm apps/gift-2/main.lua", "deleted", PROMPT)
+            listed = apps(b)
+            assert "old/gift-2-1: what a removed app had kept" in listed, listed
+            b.send("/delete old/gift-2-1\n")
+            answer_q(b, "delete it? (y/n)", "y", "deleted", PROMPT)
+            assert "old/" not in files(b)
+            b.command("/delete nothere", "there is no app of that name", PROMPT)
+            b.command("/delete ../apps", "usage: /delete", PROMPT)
+            a.command("/files", "share/gift.tomapp", PROMPT)
+            a.send("/delete share\n")
+            answer_q(a, "delete it? (y/n)", "y", "deleted", PROMPT)
+            assert "share/" not in files(a)
+            assert "gift " in apps(a), "the app went with its file"
+        step("/apps lists apps; /delete removes one with what it kept, or what was put aside", tidy)
 
         def no_randomness():
             c = boot_test.VM(1, rng=False)

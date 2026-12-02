@@ -14,7 +14,10 @@ use crate::{agent, cpu, fs, home, kprint, mem, net, package, run, share, sound, 
 
 const HELP: &str = "Type what you want in plain language; the agent answers or builds an app for it.
 Commands:
-  /apps          list files (an app is apps/<name>/main.lua)
+  /apps          list apps: where each came from, and what it takes
+  /delete <name> remove an app with what it has kept (asks first); also
+                 /delete old/<name>, /delete share
+  /files         list every file (an app is apps/<name>/main.lua)
   /run <name>    start an app (Ctrl-C, or the stop key on a phone, stops it)
   /ps, /kill <id>  list and stop running apps (graphical mode)
   /display <w>x<h> [scale]  change the screen size (graphical mode)
@@ -258,7 +261,26 @@ fn command(line: &[u8]) {
     };
     match name {
         "/help" | "/?" => console(HELP.as_bytes()),
-        "/apps" | "/ls" => {
+        "/apps" => console(apps::overview().as_bytes()),
+        "/delete" => {
+            let what = arg.trim().trim_end_matches('/').as_bytes();
+            match apps::to_delete(what) {
+                Err(e) => error(&e),
+                Ok((files, lines)) => {
+                    kprint!("This removes, and it cannot be undone:\n");
+                    for l in &lines {
+                        kprint!("  {l}\n");
+                    }
+                    if console_yes("delete it? (y/n) ") {
+                        apps::delete(what, &files);
+                        kprint!("deleted\n");
+                    } else {
+                        console(b"nothing was deleted\n");
+                    }
+                }
+            }
+        }
+        "/files" | "/ls" => {
             let files = fs::list();
             for (name, len) in &files {
                 let of = match vault::split(name) {
