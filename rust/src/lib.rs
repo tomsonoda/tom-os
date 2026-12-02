@@ -29,6 +29,10 @@ mod pass;
 mod run;
 mod sched;
 mod sha256;
+mod sha512;
+mod curve25519;
+mod cipher;
+mod random;
 mod share;
 mod shell;
 mod snapshot;
@@ -38,6 +42,7 @@ mod tcp;
 mod vault;
 mod virtio;
 mod virtio_net;
+mod virtio_rng;
 mod wm;
 #[cfg(target_arch = "aarch64")]
 mod wpa;

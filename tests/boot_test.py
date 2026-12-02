@@ -16,7 +16,7 @@ PROMPT = "tom-os>"
 
 
 class VM:
-    def __init__(self, port, gui=False, monitor=None, qmp=None, args="", qemu_args=(), netdev="user,id=n0", mac=None):
+    def __init__(self, port, gui=False, monitor=None, qmp=None, args="", qemu_args=(), netdev="user,id=n0", mac=None, rng=True):
         # TOMOS_ISO=<path> boots the CD image through GRUB instead of loading
         # the kernel directly; the LLM address is then set with /set.
         self.iso = os.environ.get("TOMOS_ISO")
@@ -29,12 +29,14 @@ class VM:
             # virtio-gpu for the picture.
             machine = ["-M", "virt,gic-version=3", "-cpu", "cortex-a72",
                        "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]
+            machine += ["-device", "virtio-rng-pci"] if rng else []
             if gui:
                 machine += ["-device", "virtio-gpu-pci", "-device", "virtio-keyboard-pci",
                             "-device", "virtio-tablet-pci"]
         elif arch == "aarch64":
             machine = ["-M", "virt", "-cpu", "cortex-a72", "-global", "virtio-mmio.force-legacy=false",
                        "-netdev", "user,id=n0", "-device", "virtio-net-device,netdev=n0"]
+            machine += ["-device", "virtio-rng-device"] if rng else []
             if gui:
                 machine += ["-device", "ramfb", "-device", "virtio-keyboard-device",
                             "-device", "virtio-tablet-device"]
@@ -43,6 +45,7 @@ class VM:
         else:
             machine = ["-vga", "none", "-device", "VGA,vgamem_mb=64",
                        "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]
+            machine += ["-device", "virtio-rng-pci"] if rng else []
             if self.iso:
                 boot = ["-cdrom", os.path.join(ROOT, self.iso), "-boot", "d"]
             else:

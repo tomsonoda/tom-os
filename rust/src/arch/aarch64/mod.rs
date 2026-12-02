@@ -50,6 +50,32 @@ pub fn debug_request(port: u16, data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 }
 
 /// Waits until what was written is kept (it is, when `flush` returns).
+/// Random bytes from the CPU (RNDR) or the phone's random number generator;
+/// how many, and from what.
+pub fn random(out: &mut [u8]) -> (usize, &'static str) {
+    use core::arch::asm;
+    let features: u64;
+    // SAFETY: reading an ID register has no side effects
+    unsafe { asm!("mrs {}, id_aa64isar0_el1", out(reg) features, options(nomem, nostack, preserves_flags)) };
+    if features >> 60 != 0 {
+        let mut n = 0;
+        for chunk in out.chunks_mut(8) {
+            let (v, ok): (u64, u64);
+            // SAFETY: the CPU says it has RNDR (s3_3_c2_c4_0); it only gives a number
+            unsafe { asm!("mrs {v}, s3_3_c2_c4_0", "cset {ok}, ne", v = out(reg) v, ok = out(reg) ok, options(nomem, nostack)) };
+            if ok == 0 {
+                break;
+            }
+            chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+            n += chunk.len();
+        }
+        if n > 0 {
+            return (n, "the CPU (RNDR)");
+        }
+    }
+    qcom::random(out)
+}
+
 pub fn storage_wait() -> Result<(), alloc::string::String> {
     Ok(())
 }

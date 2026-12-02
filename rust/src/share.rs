@@ -6,10 +6,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::pass::{self, Incoming, Message, Offer, PIECE, PORT};
+use crate::curve25519::{x25519, x25519_public};
+use crate::pass::{Agreed, Incoming, Message, Offer, PIECE, PORT};
 use crate::rt::plain_line;
 use crate::sha256::sha256;
-use crate::{console, cpu, fs, kprint, net, sched};
+use crate::{console, cpu, fs, kprint, net, random, sched};
 
 const SEND_FOR: u64 = 5 * 60_000;
 const LOOK_FOR: u64 = 20_000;
@@ -45,45 +46,81 @@ fn address(ip: u32) -> String {
     format!("{a}.{b}.{c}.{d}")
 }
 
-fn random() -> u64 {
-    let mut n = cpu::entropy() ^ cpu::unix_time() as u64;
-    n = (n ^ n >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    (n ^ n >> 27).wrapping_mul(0x94D0_49BB_1331_11EB)
+/// Somebody who asked, and what was agreed with them.
+struct Asker {
+    from: u32,
+    n: u64,
+    key: [u8; 32],
+    session: u64,
+    agreed: Agreed,
+    answer: Vec<u8>,
+    fetched: bool,
+}
+
+const ASKERS: usize = 32;
+/// new askers a second, at most (each costs a key agreement)
+const NEW_PER_SECOND: usize = 10;
+
+fn secret() -> Result<[u8; 32], String> {
+    random::secret().ok_or_else(|| String::from("this machine has no source of random numbers for keys (see /info); pass the app on as a file instead"))
 }
 
 /// Offers a packed app until Ctrl-C, or for five minutes.
 pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
     let file = fs::read(path.as_bytes()).ok_or("not enough memory")?;
+    let ours_secret = secret()?;
+    let ours = x25519_public(&ours_secret);
     let _open = Open::new()?;
-    let offer = Offer { session: random(), size: file.len(), digest: sha256(&file), name: name.to_vec(), author: author.to_vec() };
-    let ours: Vec<String> = net::cards().into_iter().filter(|c| c.2 != 0).map(|c| address(c.2)).collect();
+    let offer = Offer { size: file.len(), digest: sha256(&file), name: name.to_vec(), author: author.to_vec() };
+    let addresses: Vec<String> = net::cards().into_iter().filter(|c| c.2 != 0).map(|c| address(c.2)).collect();
     kprint!(
-        "{} is offered to everybody on this network, for five minutes (Ctrl-C ends it).\n\
-         It is not encrypted. Only the program is sent, not what the app has kept.\n\
+        "{} is offered to everybody on this network, for five minutes (Ctrl-C, or the stop key of the on-screen keyboard, ends it).\n\
+         It is encrypted for each one who asks. Only the program is sent, not what the app has kept.\n\
          Your friend types /receive there (or /receive {}).\n\
-         code: {}\n\
-         Your friend must see the same code before adding it.\n",
+         For each one who asks, a code is shown here: your friend must see the same one before adding it.\n",
         plain_line(name),
-        ours.join(" or "),
-        pass::code(&offer.digest)
+        addresses.join(" or "),
     );
     let end = cpu::time_ms() + SEND_FOR;
     let last = (file.len() - 1) / PIECE * PIECE;
-    let mut given: Vec<u32> = Vec::new();
+    let mut askers: Vec<Asker> = Vec::new();
+    let (mut second, mut new_in_second) = (0, 0);
     while cpu::time_ms() < end {
         while let Some((from, port, data)) = net::udp_take() {
             let answer = match Message::decode(&data) {
-                Some(Message::Ask(n)) => Message::Offer(n, offer.clone()),
-                Some(Message::Get(session, at)) if session == offer.session && at < file.len() => {
-                    if at == last && !given.contains(&from) && given.len() < 100 {
-                        given.push(from);
+                Some(Message::Ask(n, key)) => {
+                    if let Some(a) = askers.iter().find(|a| (a.from, a.n, a.key) == (from, n, key)) {
+                        a.answer.clone()
+                    } else {
+                        if cpu::time_ms() / 1000 != second {
+                            (second, new_in_second) = (cpu::time_ms() / 1000, 0);
+                        }
+                        new_in_second += 1;
+                        if new_in_second > NEW_PER_SECOND {
+                            continue;
+                        }
+                        let session = random::u64();
+                        let agreed = Agreed::new(&x25519(&ours_secret, &key), n, &key, session, &ours);
+                        let answer = Message::Offer(n, session, ours, agreed.seal_offer(&offer)).encode();
+                        kprint!("{} asks for it; code: {}\n", address(from), agreed.code(&offer.digest));
+                        if askers.len() == ASKERS {
+                            askers.remove(0);
+                        }
+                        askers.push(Asker { from, n, key, session, agreed, answer: answer.clone(), fetched: false });
+                        answer
+                    }
+                }
+                Some(Message::Get(session, at)) if at < file.len() => {
+                    let Some(a) = askers.iter_mut().find(|a| a.session == session && a.from == from) else { continue };
+                    if at == last && !a.fetched {
+                        a.fetched = true;
                         kprint!("{} has fetched it\n", address(from));
                     }
-                    Message::Piece(session, at, file[at..(at + PIECE).min(file.len())].to_vec())
+                    Message::Piece(session, at, a.agreed.seal_piece(at, &file[at..(at + PIECE).min(file.len())])).encode()
                 }
                 _ => continue,
             };
-            net::udp_send(from, port, &answer.encode());
+            net::udp_send(from, port, &answer);
         }
         if console::break_pending() {
             break;
@@ -94,23 +131,40 @@ pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// An offer that was found, opened with what was agreed with its sender.
+struct Found {
+    from: u32,
+    session: u64,
+    agreed: Agreed,
+    offer: Offer,
+}
+
 /// Looks for offers (from `only`, if given).
-fn look(only: Option<u32>) -> Result<Vec<(u32, Offer)>, String> {
-    let number = random();
-    let ask = Message::Ask(number).encode();
+fn look(only: Option<u32>) -> Result<Vec<Found>, String> {
+    let ours_secret = secret()?;
+    let ours = x25519_public(&ours_secret);
+    let number = random::u64();
+    let ask = Message::Ask(number, ours).encode();
     let start = cpu::time_ms();
     let (mut end, mut next) = (start + LOOK_FOR, start);
-    let mut found: Vec<(u32, Offer)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    let mut tried = 0;
     while cpu::time_ms() < end {
         if cpu::time_ms() >= next {
             next = cpu::time_ms() + 400;
             net::udp_send(only.unwrap_or(u32::MAX), PORT, &ask);
         }
         while let Some((from, port, data)) = net::udp_take() {
-            let Some(Message::Offer(n, offer)) = Message::decode(&data) else { continue };
-            let new = n == number && port == PORT && only.is_none_or(|ip| ip == from) && !found.iter().any(|f| f.0 == from && f.1.session == offer.session);
-            if new && found.len() < OFFERS {
-                found.push((from, offer));
+            let Some(Message::Offer(n, session, key, sealed)) = Message::decode(&data) else { continue };
+            let new = n == number && port == PORT && only.is_none_or(|ip| ip == from) && !found.iter().any(|f| f.from == from && f.session == session);
+            // (each costs a key agreement)
+            if !new || found.len() >= OFFERS || tried >= 4 * OFFERS {
+                continue;
+            }
+            tried += 1;
+            let agreed = Agreed::new(&x25519(&ours_secret, &key), number, &ours, session, &key);
+            if let Some(offer) = agreed.open_offer(&sealed) {
+                found.push(Found { from, session, agreed, offer });
                 end = end.min(cpu::time_ms() + MORE);
             }
         }
@@ -122,10 +176,11 @@ fn look(only: Option<u32>) -> Result<Vec<(u32, Offer)>, String> {
     Ok(found)
 }
 
-fn choose(found: Vec<(u32, Offer)>) -> Result<(u32, Offer), String> {
+fn choose(found: Vec<Found>) -> Result<Found, String> {
     let only = found.len() == 1;
-    for (i, (ip, o)) in found.iter().enumerate() {
-        kprint!("  {}  {} from {} ({} bytes)  code: {}\n", i + 1, plain_line(&o.name), address(*ip), o.size, pass::code(&o.digest));
+    for (i, f) in found.iter().enumerate() {
+        let o = &f.offer;
+        kprint!("  {}  {} from {} ({} bytes)  code: {}\n", i + 1, plain_line(&o.name), address(f.from), o.size, f.agreed.code(&o.digest));
     }
     let i = if only {
         0
@@ -139,7 +194,8 @@ fn choose(found: Vec<(u32, Offer)>) -> Result<(u32, Offer), String> {
     found.into_iter().nth(i).ok_or(String::from("none was chosen"))
 }
 
-fn fetch(from: u32, offer: &Offer) -> Result<Vec<u8>, String> {
+fn fetch(f: &Found) -> Result<Vec<u8>, String> {
+    let offer = &f.offer;
     if !fs::room(2 * offer.size) {
         return Err(String::from("not enough memory"));
     }
@@ -152,15 +208,16 @@ fn fetch(from: u32, offer: &Offer) -> Result<Vec<u8>, String> {
             break;
         }
         for &at in &wanted {
-            net::udp_send(from, PORT, &Message::Get(offer.session, at).encode());
+            net::udp_send(f.from, PORT, &Message::Get(f.session, at).encode());
         }
         let mut left = wanted.len();
         let round = cpu::time_ms();
         while left > 0 && cpu::time_ms() - round < 250 {
             while let Some((ip, port, data)) = net::udp_take() {
-                if let Some(Message::Piece(session, at, piece)) = Message::decode(&data)
-                    && (ip, port, session) == (from, PORT, offer.session)
+                if let Some(Message::Piece(session, at, sealed)) = Message::decode(&data)
+                    && (ip, port, session) == (f.from, PORT, f.session)
                     && wanted.contains(&at)
+                    && let Some(piece) = f.agreed.open_piece(at, &sealed)
                     && file.add(at, &piece)
                 {
                     left = left.saturating_sub(1);
@@ -197,7 +254,7 @@ pub fn receive(address_given: &str) -> Result<(Vec<u8>, String), String> {
     if found.is_empty() {
         return Err(String::from("nothing was found (some networks keep devices apart; pass the app on as a file then, with /pack)"));
     }
-    let (from, offer) = choose(found)?;
-    let file = fetch(from, &offer)?;
-    Ok((file, pass::code(&offer.digest)))
+    let chosen = choose(found)?;
+    let file = fetch(&chosen)?;
+    Ok((file, chosen.agreed.code(&chosen.offer.digest)))
 }

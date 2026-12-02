@@ -179,6 +179,22 @@ async function open(browser, url, options) {
     await shell(desk, "/cat data/note/d.txt");
     await desk.expect("just-now");
   });
+  const keyCode = async (session) => {
+    await shell(session, "/key");
+    await session.expect("this device's key: ");
+    return session.log.slice(0, 24);
+  };
+  await step("the browser gives random numbers; this device's key stays from visit to visit", async () => {
+    await shell(desk, "/info");
+    await desk.expect("random : from the browser (crypto.getRandomValues)");
+    const key = await keyCode(desk);
+    if (!/^([a-z0-9]{4}-){4}[a-z0-9]{4}$/.test(key)) throw new Error("not a key code: " + key);
+    await kept(desk, "signing");
+    await desk.page.reload();
+    await desk.expect("tom-os 0.1");
+    const again = await keyCode(desk);
+    if (again !== key) throw new Error(`another key after a reload: ${key} ${again}`);
+  });
   await step("a save that fails is reported, keeps nothing by halves and is tried again", async () => {
     await desk.page.evaluate(() => {
       const put = IDBObjectStore.prototype.put;
@@ -264,7 +280,10 @@ async function open(browser, url, options) {
   await step("/pack offers an app as a file", async () => {
     for (const s of [maker, friend]) { await s.page.click("#save"); await s.expect("tom-os 0.1"); }
     await shell(maker, `/lua tomos.write_file("apps/gift/main.lua", "print('a gift ' .. 6 * 7)") tomos.write_file("data/gift/mine.txt", "pri" .. "vate")`);
+    const key = await keyCode(maker);
     await shell(maker, "/pack gift Ada");
+    await maker.expect("signed with this device's key: " + key);
+    maker.key = key;
     await maker.page.waitForSelector("#file[open]");
     const [download] = await Promise.all([maker.page.waitForEvent("download"), maker.page.click("#file-save")]);
     if (download.suggestedFilename() !== "gift.tomapp") throw new Error(download.suggestedFilename());
@@ -276,6 +295,7 @@ async function open(browser, url, options) {
     await shell(friend, "/install");
     await choose(friend, file);
     await friend.expect("author, as the sender wrote it (not checked): Ada");
+    await friend.expect(`signed with key ${maker.key} (no app here has this key yet)`);
     await friend.expect("1 files, "); // (the question after it ends no line)
     await friend.page.waitForTimeout(300);
     await shell(friend, "y");
@@ -285,7 +305,7 @@ async function open(browser, url, options) {
     await shell(friend, `/lua print("data:" .. tostring(tomos.read_file("data/gift/mine.txt")))`);
     await friend.expect("data:nil");
   });
-  await step("nothing is added by: no, a damaged file, a file that is too big, closing the dialog, Ctrl-C", async () => {
+  await step("nothing is added by: no, a damaged file, a changed signed file, a file that is too big, closing the dialog, Ctrl-C", async () => {
     await shell(friend, "/install");
     await choose(friend, file);
     await friend.expect("1 files, "); // (the question after it ends no line)
@@ -304,6 +324,17 @@ async function open(browser, url, options) {
       await choose(friend, part);
       await friend.expect("[error]");
     }
+    // changed after it was signed, with the check values made again: only
+    // the signature finds it
+    const sha = (b) => require("crypto").createHash("sha256").update(b).digest();
+    const seals = 4 + 4 + 7 + 4 + 96;
+    const content = Buffer.from(file.subarray(0, file.length - 32 - seals - 32));
+    if (!sha(content).equals(file.subarray(content.length, content.length + 32))) throw new Error("not one signature as expected");
+    content[content.indexOf("6 * 7")] = "7".charCodeAt(0);
+    const resigned = Buffer.concat([content, sha(content), file.subarray(file.length - 32 - seals, file.length - 32)]);
+    await shell(friend, "/install");
+    await choose(friend, Buffer.concat([resigned, sha(resigned)]));
+    await friend.expect("its signature is not right");
     await shell(friend, "/install");
     await choose(friend, Buffer.alloc(700 << 10));
     await friend.until("the refusal", async () => (await friend.page.textContent("#file-text")).includes("too big"));

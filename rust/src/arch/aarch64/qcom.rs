@@ -22,6 +22,39 @@ const POWER_LIST: usize = 0x81C6_0000;
 pub const GATE: usize = 0x1500_0000;
 
 /// Waits for earlier writes to memory.
+/// Random bytes from the random number generator (the device tree calls it
+/// "qcom,msm-rng"; Linux "qcom,trng"): a status register whose bit 0 says
+/// that a word is ready, and the word. The phone's device tree says it
+/// needs no clock and no set-up. How many bytes, and from what.
+pub fn random(out: &mut [u8]) -> (usize, &'static str) {
+    let Some(tree) = fdt::tree() else { return (0, "") };
+    let Some(reg) = tree.compatible("qcom,msm-rng").or_else(|| tree.compatible("qcom,trng")).and_then(|n| n.property("reg")) else {
+        return (0, "");
+    };
+    // one cell each for address and size in the phone's tree (its "soc" bus
+    // says so), two in Linux's; assembled byte by byte, as the tree may be
+    // in device memory
+    let base = match reg.len() {
+        8 => reg[..4].iter().fold(0usize, |v, &b| v << 8 | b as usize),
+        16 => reg[..8].iter().fold(0usize, |v, &b| v << 8 | b as usize),
+        _ => return (0, ""),
+    };
+    if base == 0 || base >= 1 << 32 {
+        return (0, "");
+    }
+    // SAFETY: the generator's registers, as the device tree says
+    let rng = unsafe { Registers::new(base) };
+    let mut n = 0;
+    for chunk in out.chunks_mut(4) {
+        if !wait_for(10, || rng.read32(4) & 1 == 1) {
+            break;
+        }
+        chunk.copy_from_slice(&rng.read32(0).to_le_bytes()[..chunk.len()]);
+        n += chunk.len();
+    }
+    (n, "the phone's random number generator")
+}
+
 pub fn barrier() {
     // SAFETY: changes nothing
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };

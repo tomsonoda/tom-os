@@ -3,7 +3,9 @@
 //! else goes to the agent.
 
 
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::apps::{self, Started};
 use crate::rt::{self, console, lossy, plain, plain_line, ui};
@@ -13,7 +15,7 @@ use crate::{agent, cpu, fs, home, kprint, mem, net, package, run, share, sound, 
 const HELP: &str = "Type what you want in plain language; the agent answers or builds an app for it.
 Commands:
   /apps          list files (an app is apps/<name>/main.lua)
-  /run <name>    start an app (Ctrl-C stops it)
+  /run <name>    start an app (Ctrl-C, or the stop key on a phone, stops it)
   /ps, /kill <id>  list and stop running apps (graphical mode)
   /display <w>x<h> [scale]  change the screen size (graphical mode)
   /layout full|windows      one app at a time, or overlapping windows
@@ -31,6 +33,8 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
                  /install alone lets you choose a file
   /send <name> [author]  offer an app to people on the same Wi-Fi
   /receive       fetch an app somebody there offers (asks before adding it)
+  /key           the code of this device's key, with which apps made here are
+                 signed when they are passed on
   /clear         forget the conversation
   /info          memory, network and LLM settings
   /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a);
@@ -71,6 +75,7 @@ fn cmd_info() {
         kprint!("network: {what} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, ip {i}.{j}.{k}.{l}\n");
     }
     kprint!("storage: {}\n", store::describe());
+    kprint!("random : {}\n", crate::random::describe());
     if graphical() {
         let (w, h, scale) = wm::display();
         let layout = if full_screen() { "full screen" } else { "windows" };
@@ -167,6 +172,19 @@ fn receive(address: &str) {
     }
 }
 
+/// Says with which key a package that was just made is signed.
+fn signed_how(path: &str) {
+    match apps::open_package(path.as_bytes()).map(|p| p.signer()) {
+        Ok(package::Signer::Key(k)) if apps::own_public() == Some(k) => kprint!("signed with this device's key: {}\n", package::key_code(&k)),
+        Ok(package::Signer::Key(k)) => kprint!("signed, by its author, with key {}\n", package::key_code(&k)),
+        Ok(_) => match apps::own_key() {
+            Err(e) => kprint!("not signed: {e}\n"),
+            Ok(_) => kprint!("not signed\n"),
+        },
+        Err(e) => error(&e),
+    }
+}
+
 /// Shows what a package says about itself, and adds it if the user agrees.
 fn add(p: &package::Package) {
     let size = p.files.iter().map(|f| f.1.len()).sum::<usize>();
@@ -174,13 +192,46 @@ fn add(p: &package::Package) {
         b"" => String::from("not given"),
         a => plain_line(a),
     };
+    let signer = p.signer();
+    let signed = match signer {
+        package::Signer::Wrong => return error("its signature is not right: it was changed after it was signed; not added"),
+        package::Signer::None => String::from("not signed"),
+        package::Signer::Key(k) if apps::own_public() == Some(k) => format!("signed with this device's key ({})", package::key_code(&k)),
+        package::Signer::Key(k) => {
+            let known = apps::signed_by(&k);
+            let names: Vec<String> = known.iter().map(|n| plain_line(n)).collect();
+            format!(
+                "signed with key {}{}",
+                package::key_code(&k),
+                if names.is_empty() { String::from(" (no app here has this key yet)") } else { format!(" (the key of: {})", names.join(", ")) }
+            )
+        }
+    };
     kprint!(
-        "app: {} ({})\nauthor, as the sender wrote it (not checked): {author}\n{} files, {size} bytes{}\n",
+        "app: {} ({}), version {}\nauthor, as the sender wrote it (not checked): {author}\n{signed}\n{} files, {size} bytes{}\n",
         plain_line(p.facts.get(b"name")),
         plain_line(p.facts.get(b"title")),
+        plain_line(p.facts.get(b"version")),
         p.files.len(),
         if p.facts.share() { "" } else { "; not to be passed on" }
     );
+    if let Some((name, had)) = apps::updates(p) {
+        let (new, old) = (p.version(), had.version());
+        if p.digest() == had.digest && !had.changed {
+            kprint!("You have it already: {}. It can be added as another app.\n", plain_line(&name));
+        } else if new > old {
+            kprint!("It is a newer version of {} (you have version {old}), from the same key. It replaces the program; what the app has kept stays.\n", plain_line(&name));
+            if !console_yes("update it? (y/n) ") {
+                return console(b"not updated\n");
+            }
+            return match apps::update(&name, p) {
+                Ok(()) => kprint!("updated; start it with /run {}\n", plain_line(&name)),
+                Err(e) => error(&e),
+            };
+        } else {
+            kprint!("You have version {old} of it from the same key; this one is not newer. It can be added as another app.\n");
+        }
+    }
     if !console_yes("add it? (y/n) ") {
         return console(b"not added\n");
     }
@@ -264,6 +315,7 @@ fn command(line: &[u8]) {
             match apps::pack(app.as_bytes(), author.trim().as_bytes()) {
                 Ok(path) => {
                     kprint!("made {path} (the program only, not what the app has kept)\n");
+                    signed_how(&path);
                     let name = path.rsplit('/').next().unwrap_or("app.tomapp");
                     if let Some(data) = fs::read(path.as_bytes()) {
                         crate::arch::offer_file(name, &data);
@@ -273,10 +325,22 @@ fn command(line: &[u8]) {
             }
         }
         "/install" => install(arg.as_bytes()),
+        "/key" => match apps::own_key() {
+            Ok(key) => kprint!(
+                "this device's key: {}\nApps made here are signed with it. A friend who has an app of yours can see \
+                 whether a new one comes from the same key.{}\n",
+                package::key_code(&key.public),
+                if store::kept() { "" } else { "\nNothing is kept on this machine: after a restart it has another key." }
+            ),
+            Err(e) => error(&e),
+        },
         "/send" => {
             let (app, author) = arg.split_once(' ').unwrap_or((arg, ""));
             let author = author.trim().as_bytes();
-            let sent = apps::pack(app.as_bytes(), author).and_then(|path| share::send(&path, app.as_bytes(), author));
+            let sent = apps::pack(app.as_bytes(), author).and_then(|path| {
+                signed_how(&path);
+                share::send(&path, app.as_bytes(), author)
+            });
             if let Err(e) = sent {
                 error(&e);
             }

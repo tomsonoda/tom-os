@@ -76,6 +76,7 @@ pub fn main(boot_arg: usize) -> ! {
     if let Some(trouble) = store::init() {
         kprint!("{}{trouble}\n{}", ui::NOTE, ui::END);
     }
+    crate::random::init();
     crate::arch::wifi_start();
     shell::run()
 }

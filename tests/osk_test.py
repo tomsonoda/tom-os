@@ -37,8 +37,8 @@ def key(name):
             return at(row.index(name) * 2 + 1, r)
     if name in "zxcvbnm":
         return at(3 + "zxcvbnm".index(name) * 2 + 1, 3)
-    halves, row = {"shift": (1.5, 3), "back": (18.5, 3), "signs": (1.5, 4), "/": (4, 4),
-                   "space": (9, 4), ".": (14, 4), "enter": (17.5, 4)}[name]
+    halves, row = {"shift": (1.5, 3), "back": (18.5, 3), "signs": (1.5, 4), "stop": (4.5, 4), "/": (7, 4),
+                   "space": (10.5, 4), ".": (14, 4), "enter": (17.5, 4)}[name]
     return at(halves, row)
 
 
@@ -76,6 +76,15 @@ def main():
             vm.expect("graphical (full screen)")
             vm.expect(PROMPT)
         step("taps type a command and Enter runs it", command)
+
+        def stop():
+            vm.send("/receive\n")
+            vm.expect("looking for an app")
+            time.sleep(1)
+            tap("stop")
+            vm.expect("interrupted")
+            vm.expect(PROMPT)
+        step("the stop key does what Ctrl-C does", stop)
 
         def capital_and_sign():
             tap("shift", "h", "i")

@@ -61,7 +61,7 @@ fi
 
 MACHINE="-M virt -cpu cortex-a72 -m $MEM -no-reboot -kernel Image
   -global virtio-mmio.force-legacy=false
-  -netdev user,id=n0 -device virtio-net-device,netdev=n0"
+  -netdev user,id=n0 -device virtio-net-device,netdev=n0 -device virtio-rng-device"
 
 if [ "$MODE" = gui ]; then
     PASSWORD=${TOMOS_VNC_PASSWORD:-tomos}

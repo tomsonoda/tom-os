@@ -29,12 +29,15 @@ downloads, online play) is decided by a server.
 
 ## Needed before anything is sold
 
-1. **Checking signatures** (Ed25519, from a reviewed library, not written
-   here): a key per publisher, the shop's key in the kernel, a way to replace
-   and to revoke keys. Only then updates: same `id`, same publisher, higher
-   version, the data stays.
+1. **Checking signatures.** There are signatures now (Ed25519, a key per
+   device, updates from the same key keep the data), but written here
+   (`rust/src/curve25519.rs`), checked only against OpenSSL's results and not
+   reviewed by anybody else; for money, a reviewed implementation (or a review
+   of this one) comes first. Still missing: the shop's key in the kernel, and a
+   way to replace and to revoke keys.
 2. **Connections nobody can read or change** (TLS) to the shop, and for that
-   good random numbers (the present ones are not) and the right time.
+   the right time. Random numbers come from hardware sources now
+   (`rust/src/random.rs`).
    Plain HTTP must never carry an account or a purchase.
 3. **A place for the account's secret.** The storage is not encrypted, so
    nothing that can spend money may be kept in it. Prefer paying on another

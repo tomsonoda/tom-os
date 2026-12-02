@@ -12,9 +12,14 @@
 //!
 //! Keys and paths are in ascending order, so the same app always has the
 //! same content. A seal is something said about the content by its SHA-256,
-//! such as a publisher's signature; it can be added without changing the
-//! content. There are no kinds that this version can check yet, so a seal
-//! proves nothing here, and the author is whatever the sender wrote.
+//! such as a signature; it can be added without changing the content.
+//!
+//! The one kind of seal that is checked: "ed25519", an Ed25519 public key
+//! (32 bytes) and its signature (64) of "tom-os app\0" and the SHA-256 of
+//! the content. It shows that the app was packed with that key, which each
+//! device makes for itself; not who that is (people compare the key's code
+//! for that), and not that the app does no harm. The "author" fact is still
+//! whatever the sender wrote.
 //!
 //! Facts: "name" (the folder), "title", "author", "version" (a number),
 //! "id" (what a shop knows the app by), "share" ("no": not to be passed
@@ -25,6 +30,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::curve25519::{SigningKey, verify};
 use crate::sha256::sha256;
 use crate::vault;
 
@@ -229,6 +235,73 @@ impl Package {
     }
 }
 
+pub const SIGNATURE: &[u8] = b"ed25519";
+
+/// Who packed it, as far as the seals show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Signer {
+    None,
+    Key([u8; 32]),
+    /// a signature that is not right: something was changed
+    Wrong,
+}
+
+fn signed(digest: &[u8; 32]) -> Vec<u8> {
+    [&b"tom-os app\0"[..], digest].concat()
+}
+
+/// Who signed the content with this digest, as the seals say.
+pub fn signer(digest: &[u8; 32], seals: &[Pair]) -> Signer {
+    let mut found = Signer::None;
+    for (_, value) in seals.iter().filter(|s| s.0 == SIGNATURE) {
+        let key: Option<[u8; 32]> = value.get(..32).and_then(|k| k.try_into().ok());
+        let sig: Option<[u8; 64]> = value.get(32..).and_then(|s| s.try_into().ok());
+        match (key, sig) {
+            (Some(key), Some(sig)) if verify(&key, &signed(digest), &sig) => {
+                if found == Signer::None {
+                    found = Signer::Key(key);
+                }
+            }
+            _ => return Signer::Wrong,
+        }
+    }
+    found
+}
+
+/// The code of a public key, to compare: 100 bits, as 20 letters.
+pub fn key_code(public: &[u8; 32]) -> String {
+    const LETTERS: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
+    let h = sha256(&[&b"tom-os key\0"[..], public].concat());
+    let mut out = String::new();
+    for i in 0..20 {
+        if i > 0 && i % 4 == 0 {
+            out.push('-');
+        }
+        let bit = 5 * i;
+        let pair = u16::from_be_bytes([h[bit / 8], h[bit / 8 + 1]]);
+        out.push(LETTERS[(pair >> (11 - bit % 8)) as usize & 31] as char);
+    }
+    out
+}
+
+impl Package {
+    /// Signs it with the key, in place of other signatures.
+    pub fn sign(&mut self, key: &SigningKey) {
+        let digest = self.digest();
+        self.seals.retain(|s| s.0 != SIGNATURE);
+        self.seals.push((SIGNATURE.to_vec(), [&key.public[..], &key.sign(&signed(&digest))].concat()));
+    }
+
+    pub fn signer(&self) -> Signer {
+        signer(&self.digest(), &self.seals)
+    }
+
+    /// The version it says it is (0 if none).
+    pub fn version(&self) -> u32 {
+        self.facts.number(b"version").unwrap_or(0)
+    }
+}
+
 /// What is remembered about an app that came from somebody else. It is kept
 /// apart from files: neither apps nor the model can change it.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -262,6 +335,14 @@ impl Origin {
     pub fn author(&self) -> String {
         String::from_utf8_lossy(self.facts.get(b"author")).into_owned()
     }
+
+    pub fn signer(&self) -> Signer {
+        signer(&self.digest, &self.seals)
+    }
+
+    pub fn version(&self) -> u32 {
+        self.facts.number(b"version").unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +372,50 @@ mod tests {
         let sum = sha256(&out);
         out.extend_from_slice(&sum);
         out
+    }
+
+    #[test]
+    fn signatures() {
+        let key = SigningKey::from_seed(&[1; 32]);
+        let mut p = some();
+        assert_eq!(p.signer(), Signer::None);
+        p.sign(&key);
+        p.sign(&key); // once only
+        assert_eq!(p.seals.len(), 1);
+        let back = Package::unpack(&p.pack().unwrap()).unwrap();
+        assert_eq!(back.signer(), Signer::Key(key.public));
+        assert_eq!(Origin::of(&back).signer(), Signer::Key(key.public));
+        // a changed program, with the old signature
+        let mut changed = back.clone();
+        changed.files[1].1.push(b' ');
+        assert_eq!(changed.signer(), Signer::Wrong);
+        let mut changed = back.clone();
+        changed.facts.set(b"author", b"somebody else");
+        assert_eq!(changed.signer(), Signer::Wrong);
+        // another key in place of the signer's, or a broken seal
+        let mut other = back.clone();
+        other.seals[0].1[..32].copy_from_slice(&SigningKey::from_seed(&[2; 32]).public);
+        assert_eq!(other.signer(), Signer::Wrong);
+        let mut short = back.clone();
+        short.seals[0].1.pop();
+        assert_eq!(short.signer(), Signer::Wrong);
+        // a second signature that is not right spoils it
+        let mut two = back.clone();
+        two.seals.push((SIGNATURE.to_vec(), vec![0; 96]));
+        assert_eq!(two.signer(), Signer::Wrong);
+        // other kinds are not looked at
+        let mut odd = back.clone();
+        odd.seals.push((b"other".to_vec(), vec![0; 5]));
+        assert_eq!(odd.signer(), Signer::Key(key.public));
+    }
+
+    #[test]
+    fn key_codes() {
+        let a = key_code(&[1; 32]);
+        assert_eq!(a.len(), 24);
+        assert_eq!(a.matches('-').count(), 4);
+        assert_ne!(a, key_code(&[2; 32]));
+        assert_eq!(a, key_code(&[1; 32]));
     }
 
     #[test]

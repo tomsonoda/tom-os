@@ -15,6 +15,7 @@ use core::sync::atomic::{Ordering, fence};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Net = 1,
+    Rng = 4,
     Gpu = 16,
     Input = 18,
 }

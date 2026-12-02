@@ -4,29 +4,40 @@
 //!
 //! The one who gives it only answers, and the one who wants it asks; so
 //! nothing can be pushed onto anybody. All are UDP datagrams to or from
-//! PORT, in the clear: whoever is on the network can read what is passed
-//! on. What protects from getting something else than was meant is that the
-//! two people compare the `code`, which follows from the contents.
+//! PORT.
+//!
+//! Each question carries a new X25519 public key, and each answer to it
+//! another; from the two, both sides make the same keys, with which the
+//! offer (name, author, size, SHA-256) and every piece are encrypted and
+//! checked. Somebody who only listens learns that something was passed on,
+//! between which devices, and about how big it was.
+//!
+//! Somebody in between could make keys with each side. What shows that is
+//! the `code` that both screens show: it follows from the contents and from
+//! both public keys, so with somebody in between the two codes differ. (To
+//! make them agree, that one would have to try about 2^60 keys while the
+//! receiver waits.)
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::cipher::{Keys, TAG};
 use crate::package;
+use crate::sha256::sha256;
 
 pub const PORT: u16 = 7843;
 /// How much of the file one answer carries.
 pub const PIECE: usize = 1024;
-const MAGIC: &[u8; 8] = b"TOMPASS1";
+const MAGIC: &[u8; 8] = b"TOMPASS2";
 /// The first question is at least as long as its answer, so that nothing
 /// is gained by asking from a false address. (Pieces are longer than what
-/// asks for them, but that takes the number in an offer.)
+/// asks for them, but that takes the session number in an offer.)
 const ASK_LEN: usize = 320;
 const TEXT: usize = 100;
 
+/// What an offer says, encrypted.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Offer {
-    /// tells one offer from another, also of the same sender
-    pub session: u64,
     pub size: usize,
     /// the SHA-256 of the file
     pub digest: [u8; 32],
@@ -37,11 +48,15 @@ pub struct Offer {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Message {
-    /// Who offers something? The number comes back in the answers.
-    Ask(u64),
-    Offer(u64, Offer),
+    /// Who offers something? The number comes back in the answers; the key
+    /// is the asker's public key for this question.
+    Ask(u64, [u8; 32]),
+    /// An answer: the number asked with, a session number, the sender's
+    /// public key, and the encrypted offer.
+    Offer(u64, u64, [u8; 32], Vec<u8>),
     /// The piece at this place, please.
     Get(u64, usize),
+    /// The piece at this place, encrypted.
     Piece(u64, usize, Vec<u8>),
 }
 
@@ -65,9 +80,32 @@ impl<'a> Reader<'a> {
     fn number(&mut self) -> Option<usize> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
     }
+    fn key(&mut self) -> Option<[u8; 32]> {
+        self.take(32)?.try_into().ok()
+    }
     fn text(&mut self) -> Option<Vec<u8>> {
         let n = self.take(1)?[0] as usize;
         (n <= TEXT).then(|| self.take(n).map(<[u8]>::to_vec))?
+    }
+}
+
+const OFFER_MOST: usize = 4 + 32 + 2 + 2 * TEXT + TAG;
+
+impl Offer {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = (self.size as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&self.digest);
+        put_text(&mut out, &self.name);
+        put_text(&mut out, &self.author);
+        out
+    }
+
+    fn decode(data: &[u8]) -> Option<Offer> {
+        let mut r = Reader(data);
+        let size = r.number().filter(|&s| (1..=package::MAX).contains(&s))?;
+        let digest = r.take(32)?.try_into().ok()?;
+        let (name, author) = (r.text()?, r.text()?);
+        r.0.is_empty().then_some(Offer { size, digest, name, author })
     }
 }
 
@@ -75,36 +113,36 @@ impl Message {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
         match self {
-            Message::Ask(n) => {
+            Message::Ask(n, key) => {
                 out.push(b'A');
                 out.extend_from_slice(&n.to_le_bytes());
+                out.extend_from_slice(key);
                 out.resize(ASK_LEN, 0);
             }
-            Message::Offer(n, o) => {
+            Message::Offer(n, session, key, sealed) => {
                 out.push(b'O');
                 out.extend_from_slice(&n.to_le_bytes());
-                out.extend_from_slice(&o.session.to_le_bytes());
-                out.extend_from_slice(&(o.size as u32).to_le_bytes());
-                out.extend_from_slice(&o.digest);
-                put_text(&mut out, &o.name);
-                put_text(&mut out, &o.author);
+                out.extend_from_slice(&session.to_le_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(sealed);
             }
             Message::Get(session, at) => {
                 out.push(b'G');
                 out.extend_from_slice(&session.to_le_bytes());
                 out.extend_from_slice(&(*at as u32).to_le_bytes());
             }
-            Message::Piece(session, at, data) => {
+            Message::Piece(session, at, sealed) => {
                 out.push(b'P');
                 out.extend_from_slice(&session.to_le_bytes());
                 out.extend_from_slice(&(*at as u32).to_le_bytes());
-                out.extend_from_slice(data);
+                out.extend_from_slice(sealed);
             }
         }
         out
     }
 
-    /// None for anything that is not exactly one of the messages.
+    /// None for anything that is not exactly one of the messages. (Whether
+    /// what is encrypted in it is right is found when it is opened.)
     pub fn decode(data: &[u8]) -> Option<Message> {
         let mut r = Reader(data);
         if r.take(8)? != MAGIC {
@@ -113,21 +151,17 @@ impl Message {
         let kind = r.take(1)?[0];
         let n = r.long()?;
         let message = match kind {
-            b'A' if data.len() == ASK_LEN => return Some(Message::Ask(n)),
+            b'A' if data.len() == ASK_LEN => return Some(Message::Ask(n, r.key()?)),
             b'O' => {
-                let (session, size) = (r.long()?, r.number()?);
-                let digest = r.take(32)?.try_into().ok()?;
-                let (name, author) = (r.text()?, r.text()?);
-                if size == 0 || size > package::MAX {
-                    return None;
-                }
-                Message::Offer(n, Offer { session, size, digest, name, author })
+                let (session, key) = (r.long()?, r.key()?);
+                let sealed = r.take(r.0.len()).filter(|s| (TAG..=OFFER_MOST).contains(&s.len()))?;
+                Message::Offer(n, session, key, sealed.to_vec())
             }
             b'G' => Message::Get(n, r.number().filter(|at| at % PIECE == 0 && *at < package::MAX)?),
             b'P' => {
                 let at = r.number().filter(|at| at % PIECE == 0 && *at < package::MAX)?;
-                let data = r.take(r.0.len()).filter(|d| (1..=PIECE).contains(&d.len()))?;
-                Message::Piece(n, at, data.to_vec())
+                let sealed = r.take(r.0.len()).filter(|d| (1 + TAG..=PIECE + TAG).contains(&d.len()))?;
+                Message::Piece(n, at, sealed.to_vec())
             }
             _ => return None,
         };
@@ -135,8 +169,52 @@ impl Message {
     }
 }
 
-/// What both people see and compare: 60 bits of the digest. Finding other
-/// contents with the same code takes about 2^60 attempts.
+/// What the two sides share once they have each other's public keys.
+pub struct Agreed {
+    offer: Keys,
+    pieces: Keys,
+    /// what both public keys and numbers are, for the code
+    transcript: [u8; 32],
+}
+
+impl Agreed {
+    /// `shared`: X25519 of one's own secret and the other's public key.
+    pub fn new(shared: &[u8; 32], n: u64, ask_key: &[u8; 32], session: u64, offer_key: &[u8; 32]) -> Agreed {
+        let transcript = sha256(&[&b"tom-os pass\0"[..], &n.to_le_bytes(), ask_key, &session.to_le_bytes(), offer_key].concat());
+        Agreed { offer: Keys::new(shared, &transcript, b"offer"), pieces: Keys::new(shared, &transcript, b"pieces"), transcript }
+    }
+
+    pub fn seal_offer(&self, o: &Offer) -> Vec<u8> {
+        self.offer.seal(&[0; 12], b"", &o.encode())
+    }
+
+    pub fn open_offer(&self, sealed: &[u8]) -> Option<Offer> {
+        Offer::decode(&self.offer.open(&[0; 12], b"", sealed)?)
+    }
+
+    fn nonce(at: usize) -> [u8; 12] {
+        let mut n = [0u8; 12];
+        n[..4].copy_from_slice(&(at as u32).to_le_bytes());
+        n[11] = b'P';
+        n
+    }
+
+    pub fn seal_piece(&self, at: usize, piece: &[u8]) -> Vec<u8> {
+        self.pieces.seal(&Agreed::nonce(at), b"", piece)
+    }
+
+    pub fn open_piece(&self, at: usize, sealed: &[u8]) -> Option<Vec<u8>> {
+        self.pieces.open(&Agreed::nonce(at), b"", sealed)
+    }
+
+    /// What both people see and compare: 60 bits of a hash of the
+    /// contents' SHA-256 and of the keys of both sides.
+    pub fn code(&self, digest: &[u8; 32]) -> String {
+        code(&sha256(&[&b"tom-os code\0"[..], digest, &self.transcript].concat()))
+    }
+}
+
+/// 60 bits as 12 letters, in threes of four.
 pub fn code(digest: &[u8; 32]) -> String {
     const LETTERS: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
     let bits = u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
@@ -194,10 +272,20 @@ impl Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve25519::{x25519, x25519_public};
+
+    fn offer() -> Offer {
+        Offer { size: 5000, digest: [9; 32], name: b"gift".to_vec(), author: b"Ada".to_vec() }
+    }
 
     fn all() -> Vec<Message> {
-        let offer = Offer { session: 7, size: 5000, digest: [9; 32], name: b"gift".to_vec(), author: b"Ada".to_vec() };
-        [Message::Ask(1 << 60), Message::Offer(3, offer), Message::Get(7, 2048), Message::Piece(7, 1024, vec![5; 1000])].into()
+        [
+            Message::Ask(1 << 60, [4; 32]),
+            Message::Offer(3, 7, [5; 32], vec![6; 70]),
+            Message::Get(7, 2048),
+            Message::Piece(7, 1024, vec![5; 1000 + TAG]),
+        ]
+        .into()
     }
 
     #[test]
@@ -209,8 +297,11 @@ mod tests {
 
     #[test]
     fn an_answer_to_an_unknown_address_is_not_longer_than_the_question() {
-        let offer = Offer { session: 1, size: 1, digest: [0; 32], name: vec![b'n'; 300], author: vec![b'a'; 300] };
-        assert!(Message::Offer(0, offer).encode().len() <= Message::Ask(0).encode().len());
+        let o = Offer { size: 1, digest: [0; 32], name: vec![b'n'; 300], author: vec![b'a'; 300] };
+        let sealed = Agreed::new(&[1; 32], 0, &[2; 32], 0, &[3; 32]).seal_offer(&o);
+        let answer = Message::Offer(0, 0, [0; 32], sealed).encode();
+        assert!(Message::decode(&answer).is_some());
+        assert!(answer.len() <= Message::Ask(0, [0; 32]).encode().len());
     }
 
     #[test]
@@ -219,10 +310,10 @@ mod tests {
         for m in all() {
             let whole = m.encode();
             for n in 0..whole.len() {
-                // (a shorter piece is a piece, that does not fit in its place)
-                assert!(Message::decode(&whole[..n]).is_none() || matches!(m, Message::Piece(..)) && n > 21);
+                // (a shorter piece or offer is one, that does not open)
+                assert!(Message::decode(&whole[..n]).is_none() || matches!(m, Message::Piece(..) | Message::Offer(..)));
             }
-            if !matches!(m, Message::Piece(..)) {
+            if matches!(m, Message::Ask(..) | Message::Get(..)) {
                 assert_eq!(Message::decode(&[&whole[..], b"x"].concat()), None);
             }
             for _ in 0..20_000 {
@@ -233,12 +324,45 @@ mod tests {
                     bad[at] = seed as u8;
                 }
                 match Message::decode(&bad) {
-                    Some(Message::Offer(_, o)) => assert!((1..=package::MAX).contains(&o.size) && o.name.len() <= TEXT),
+                    Some(Message::Offer(_, _, _, s)) => assert!(s.len() <= OFFER_MOST),
                     Some(Message::Get(_, at)) => assert!(at < package::MAX && at % PIECE == 0),
-                    Some(Message::Piece(_, at, d)) => assert!(at < package::MAX && d.len() <= PIECE),
+                    Some(Message::Piece(_, at, d)) => assert!(at < package::MAX && d.len() <= PIECE + TAG),
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Both sides, with their own secrets, agree; somebody in between does
+    /// not get the same code; nothing changed opens.
+    #[test]
+    fn agreeing() {
+        let (asker, giver, other) = ([11u8; 32], [22u8; 32], [33u8; 32]);
+        let (ask_key, offer_key, other_key) = (x25519_public(&asker), x25519_public(&giver), x25519_public(&other));
+        let a = Agreed::new(&x25519(&asker, &offer_key), 5, &ask_key, 9, &offer_key);
+        let g = Agreed::new(&x25519(&giver, &ask_key), 5, &ask_key, 9, &offer_key);
+        let sealed = g.seal_offer(&offer());
+        assert_eq!(a.open_offer(&sealed), Some(offer()));
+        assert_eq!(a.code(&[9; 32]), g.code(&[9; 32]));
+        assert_ne!(a.code(&[9; 32]), a.code(&[8; 32]));
+        let piece = g.seal_piece(2048, b"part of an app");
+        assert_eq!(a.open_piece(2048, &piece).unwrap(), b"part of an app");
+        assert!(a.open_piece(1024, &piece).is_none(), "a piece in another place");
+        assert!(a.open_offer(&piece).is_none(), "a piece for an offer");
+        // somebody in between, with a key of its own towards the asker
+        let m = Agreed::new(&x25519(&other, &ask_key), 5, &ask_key, 9, &other_key);
+        let a2 = Agreed::new(&x25519(&asker, &other_key), 5, &ask_key, 9, &other_key);
+        assert_eq!(a2.code(&[9; 32]), m.code(&[9; 32]));
+        assert_ne!(a2.code(&[9; 32]), g.code(&[9; 32]));
+        // or one that only listens
+        assert!(Agreed::new(&x25519(&other, &offer_key), 5, &ask_key, 9, &offer_key).open_offer(&sealed).is_none());
+        // the numbers are part of it
+        assert_ne!(Agreed::new(&x25519(&asker, &offer_key), 6, &ask_key, 9, &offer_key).code(&[9; 32]), g.code(&[9; 32]));
+        assert_ne!(Agreed::new(&x25519(&asker, &offer_key), 5, &ask_key, 10, &offer_key).code(&[9; 32]), g.code(&[9; 32]));
+        for i in 0..sealed.len() {
+            let mut bad = sealed.clone();
+            bad[i] ^= 1;
+            assert!(a.open_offer(&bad).is_none());
         }
     }
 

@@ -73,7 +73,7 @@ SCALE ?=
 # 64 MiB of video memory allows screens up to about 4K.
 ifeq ($(ARCH),x86_64)
 QEMU_FLAGS := -m $(MEM) -no-reboot -kernel $(KERNEL) -vga none -device VGA,vgamem_mb=64 \
-              -netdev user,id=n0 -device virtio-net-pci,netdev=n0
+              -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -device virtio-rng-pci
 else
 # The "virt" machine with a network card; in graphical mode also a
 # display, a keyboard and a tablet (a pointer that follows the host's).
@@ -83,12 +83,12 @@ else
 DEVICES ?= mmio
 ifeq ($(DEVICES),pci)
 QEMU_FLAGS := -M virt,gic-version=3 -cpu cortex-a72 -m $(MEM) -no-reboot -kernel $(KERNEL) \
-              -netdev user,id=n0 -device virtio-net-pci,netdev=n0
+              -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -device virtio-rng-pci
 QEMU_GUI   := -device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-tablet-pci
 else
 QEMU_FLAGS := -M virt -cpu cortex-a72 -m $(MEM) -no-reboot -kernel $(KERNEL) \
               -global virtio-mmio.force-legacy=false \
-              -netdev user,id=n0 -device virtio-net-device,netdev=n0
+              -netdev user,id=n0 -device virtio-net-device,netdev=n0 -device virtio-rng-device
 QEMU_GUI   := -device ramfb -device virtio-keyboard-device -device virtio-tablet-device
 endif
 endif
@@ -249,7 +249,7 @@ $(ISO): $(KERNEL) iso/grub.cfg
 run-iso: $(ISO)
 	$(QEMU) -m $(MEM) -no-reboot -cdrom $(ISO) -boot d -vga none -device VGA,vgamem_mb=64 $(QEMU_DISPLAY) \
 	    -audiodev $(AUDIO),id=snd -device AC97,audiodev=snd \
-	    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial mon:stdio
+	    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -device virtio-rng-pci -serial mon:stdio
 
 test-iso: $(ISO)
 	TOMOS_ISO=$(ISO) python3 tests/boot_test.py

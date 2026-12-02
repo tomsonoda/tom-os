@@ -166,9 +166,10 @@ pub fn find_virtio(kind: Kind) -> Vec<Box<dyn Transport>> {
         for dev in 0..32 {
             let cfg = function(h.config, dev);
             // vendor 0x1AF4, device 0x1040 + the virtio device id; a network
-            // card that also has the legacy interface calls itself 0x1000
+            // card that also has the legacy interface calls itself 0x1000,
+            // an entropy device 0x1005
             let id = cfg.read32(0);
-            let transitional = kind == Kind::Net && id == 0x1AF4 | 0x1000 << 16;
+            let transitional = kind == Kind::Net && id == 0x1AF4 | 0x1000 << 16 || kind == Kind::Rng && id == 0x1AF4 | 0x1005 << 16;
             if id != 0x1AF4 | (0x1040 + kind as u32) << 16 && !transitional {
                 continue;
             }
