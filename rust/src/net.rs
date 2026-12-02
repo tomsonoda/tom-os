@@ -405,6 +405,7 @@ impl Net {
         let mut frame = core::mem::take(&mut self.frame);
         for port in 0..self.ports.len() {
             while self.ports[port].card.receive(&mut frame) {
+                crate::random::event(frame.len() as u64);
                 self.frame_input(port, &frame);
             }
             let p = &mut self.ports[port];

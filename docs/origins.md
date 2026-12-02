@@ -24,6 +24,12 @@ of steps, and the layout of messages. No file was copied.
 | `ufs.rs` | `drivers/ufs` | GPL-2.0 |
 | `usb.rs` | `drivers/usb/dwc3` | GPL-2.0 |
 | `touch.rs`, `qcom.rs` | `spi-geni-qcom`, `gpi`, `pinctrl-milos`, `gcc-milos`, `rpmh-rsc`, `cmd-db`, `arm-smmu`; Nothing's published FocalTech driver | GPL-2.0 |
+| `qcom.rs` (`random`) | `drivers/char/hw_random/qcom-rng.c`; the phone's device tree (`qcom,msm-rng`) | GPL-2.0 |
+
+The cryptography in `rust/src/` (`sha256.rs`, `sha512.rs`, `curve25519.rs`,
+`cipher.rs`) was written from the standards (FIPS 180-4, RFC 8032, RFC 7748,
+RFC 8439, RFC 2104, RFC 5869); no code was copied. `tests/host/curve_vectors.py`
+compares it with OpenSSL.
 
 This table was put together from the notes in the source files, not from a
 line-by-line comparison. Whether a file counts as derived from its reference

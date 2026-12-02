@@ -41,6 +41,42 @@ pub fn storage_wait() -> Result<(), alloc::string::String> {
     Ok(())
 }
 
+/// Random bytes from the CPU (RDSEED, or else RDRAND); how many, and from
+/// what.
+pub fn random(out: &mut [u8]) -> (usize, &'static str) {
+    use core::arch::asm;
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let (seed, rand) = (__cpuid_count(7, 0).ebx >> 18 & 1 == 1, __cpuid(1).ecx >> 30 & 1 == 1);
+    if !seed && !rand {
+        return (0, "");
+    }
+    let one = || {
+        for _ in 0..32 {
+            let (v, ok): (u64, u8);
+            // SAFETY: the CPU says it has the instruction; it only gives a number
+            unsafe {
+                if seed {
+                    asm!("rdseed {v}", "setc {ok}", v = out(reg) v, ok = out(reg_byte) ok, options(nomem, nostack));
+                } else {
+                    asm!("rdrand {v}", "setc {ok}", v = out(reg) v, ok = out(reg_byte) ok, options(nomem, nostack));
+                }
+            }
+            if ok == 1 {
+                return Some(v);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    };
+    let mut n = 0;
+    for chunk in out.chunks_mut(8) {
+        let Some(v) = one() else { break };
+        chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+        n += chunk.len();
+    }
+    (n, if seed { "the CPU (RDSEED)" } else { "the CPU (RDRAND)" })
+}
+
 /// Lets the user take a file out of tom-os (there is no way here).
 pub fn offer_file(_name: &str, _data: &[u8]) -> bool {
     false

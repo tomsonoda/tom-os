@@ -345,11 +345,11 @@ impl Station {
         self.rest(50);
         self.peer(&ap, AUTHORIZED, 0);
         note("keys");
-        let nonce = wpa::nonce(&master, cpu::entropy(), cpu::time_ms());
+        let nonce = wpa::nonce(&master, crate::random::u64(), crate::random::u64());
         let mut exchange = Exchange::new(master, MAC, ap, nonce);
         self.exchange_keys(&ap, &mut exchange)?;
         note("address");
-        let mut client = dhcp::Client::new(MAC, cpu::entropy() as u32);
+        let mut client = dhcp::Client::new(MAC, crate::random::u64() as u32);
         let end = cpu::time_ms() + 20_000;
         while client.lease().is_none() {
             if cpu::time_ms() > end {

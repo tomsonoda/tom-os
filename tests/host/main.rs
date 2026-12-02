@@ -15,5 +15,11 @@ mod package;
 mod pass;
 #[path = "../../rust/src/sha256.rs"]
 mod sha256;
+#[path = "../../rust/src/sha512.rs"]
+mod sha512;
+#[path = "../../rust/src/curve25519.rs"]
+mod curve25519;
+#[path = "../../rust/src/cipher.rs"]
+mod cipher;
 #[path = "../../rust/src/vault.rs"]
 mod vault;

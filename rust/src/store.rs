@@ -85,6 +85,11 @@ pub fn changed() {
     CHANGED.with(|c| *c = Some((c.map_or(now, |c| c.0), now)));
 }
 
+/// Whether things are kept on a disk (and not only until the machine stops).
+pub fn kept() -> bool {
+    AREA.with(|a| a.is_some())
+}
+
 pub fn setting(key: &str) -> Option<Vec<u8>> {
     SETTINGS.with(|s| s.get(key.as_bytes()).cloned())
 }

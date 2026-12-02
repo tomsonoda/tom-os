@@ -270,6 +270,7 @@ const env = {
   js_now: () => performance.now(),
   js_unix_time: () => Date.now() / 1000 - new Date().getTimezoneOffset() * 60, // local time
   js_random: () => Math.random(),
+  js_random_fill(out, len) { crypto.getRandomValues(u8().subarray(out, out + len)); },
   js_switch(from, to) { if (!arriving(from)) leave(from, { to }); },
   js_wait(block, ms) { if (!arriving(block)) leave(block, { block, wait: ms }); },
   js_power(kind) {

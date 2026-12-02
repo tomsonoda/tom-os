@@ -586,6 +586,7 @@ fn route(e: KeyEvent) {
 /// A key went down or up (called by the machine's keyboard driver); see
 /// `Modifiers::key` for the arguments.
 pub fn key(code: u8, extended: bool, down: bool) {
+    crate::random::event(code as u64);
     if let Some(e) = MODIFIERS.with(|m| m.key(code & 0x7F, extended, down)) {
         route(e);
     }

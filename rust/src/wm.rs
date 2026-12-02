@@ -156,11 +156,15 @@ struct Window {
 const OSK_ROW: i32 = 40;
 const OSK_H: i32 = 5 * OSK_ROW + 8;
 const SC_SHIFT: u8 = 0x2A;
+const SC_CTRL: u8 = 0x1D;
+const SC_C: u8 = 0x2E;
 
 #[derive(Clone, Copy, PartialEq)]
 enum OskAct {
     /// presses the key with this scancode, with shift held or not
     Key(u8, bool),
+    /// presses it with Ctrl held (Ctrl-C: stop)
+    Ctrl(u8),
     /// capitals and back
     Shift,
     /// signs and back
@@ -209,7 +213,9 @@ fn osk_rows(layer: i32) -> [Vec<OskKey>; 5] {
             rows[3].extend(keys(if up { "ZXCVBNM" } else { "zxcvbnm" }, &bottom, &[up]));
             rows[3].push(back);
             let (slash, dot) = if up { (wide("?", OskAct::Key(0x35, true), 2), wide(",", OskAct::Key(0x33, false), 2)) } else { (wide("/", OskAct::Key(0x35, false), 2), wide(".", OskAct::Key(0x34, false), 2)) };
-            rows[4] = [wide("#+=", OskAct::Signs, 3), slash, space, dot, enter].into();
+            // what Ctrl-C does on a keyboard: stops /send, an app, a question
+            let stop = wide("stop", OskAct::Ctrl(SC_C), 3);
+            rows[4] = [wide("#+=", OskAct::Signs, 3), stop, slash, wide("", OskAct::Key(0x39, false), 5), dot, enter].into();
         }
     }
     rows
@@ -455,7 +461,7 @@ impl Wm {
             let on = match key.act {
                 OskAct::Shift => self.osk_layer == 1,
                 OskAct::Signs => self.osk_layer == 2,
-                OskAct::Key(..) => false,
+                OskAct::Key(..) | OskAct::Ctrl(..) => false,
             };
             let lit = self.osk_lit == Some((r, i));
             let color = if lit { COL_BAR_DIM } else if on { COL_ACCENT } else { 0xFFFFFF };
@@ -485,8 +491,9 @@ impl Wm {
                     self.osk_layer = 0; // capitals are for one letter
                 }
             }
+            OskAct::Ctrl(code) => self.osk_out.extend([(SC_CTRL, true), (code, true), (code, false), (SC_CTRL, false)]),
         }
-        if !matches!(key.act, OskAct::Key(..)) {
+        if !matches!(key.act, OskAct::Key(..) | OskAct::Ctrl(..)) {
             self.osk_lit = None; // the layer has changed under it
         }
         self.damage(0, self.osk_y(), self.sw, OSK_H);

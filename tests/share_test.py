@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Passing apps on: two machines running tom-os on one network, which is this
-program: a hub that can also lose frames, change them and send its own."""
+program: a hub that can also lose frames, change them, send its own, and
+stand in between."""
 import os
 import random
 import re
@@ -14,12 +15,15 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import boot_test  # noqa: E402
+import pass_crypto as pc  # noqa: E402
 
 PROMPT = boot_test.PROMPT
 PORT = 7843
 A, B, EVIL = "10.7.0.1", "10.7.0.2", "10.7.0.66"
 EVIL_MAC = bytes.fromhex("020000000066")
-ASK = b"TOMPASS1A" + bytes(311)
+EVIL_SECRET, EVIL_KEY = pc.keypair()
+ASK = pc.ask(bytes(8), EVIL_KEY)
+CODE = r"code: ([a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})"
 
 
 def checksum(data):
@@ -122,7 +126,7 @@ def main():
         vm.expect(what, 40)
         deadline = time.time() + 40
         while time.time() < deadline:
-            m = re.compile(r"code: ([a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})").search(text(vm), vm.pos)
+            m = re.compile(CODE).search(text(vm), vm.pos)
             if m:
                 vm.pos = m.end()
                 return m.group(1)
@@ -131,7 +135,12 @@ def main():
 
     def offer():
         a.send("/send gift Ada\n")
-        offered["code"] = code(a, "gift is offered")
+        a.expect("gift is offered", 40)
+        a.expect("before adding it.")
+
+    def asked_code(vm, who):
+        """The code the sender shows for the next question from `who`."""
+        return code(vm, who + " asks for it")
 
     def stop(vm):
         vm.send("\x03")
@@ -166,17 +175,25 @@ def main():
         step("nothing answers while neither /send nor /receive runs", closed)
 
         def passing():
+            a.command("/key", "this device's key: ", PROMPT)
+            key = re.search(r"this device's key: ([a-z0-9-]{24})", text(a)).group(1)
+            mark = len(a.raw)
             offer()
+            assert ("signed with this device's key: " + key) in a.raw[mark:].decode(), "not signed with the device's key"
             b.send("/receive\n")
+            theirs = asked_code(a, B)
             listed, shown = code(b, "looking for"), code(b, "\n")
-            assert listed == shown == offered["code"], (offered, listed, shown)
+            assert listed == shown == theirs, (theirs, listed, shown)
+            offered["code"] = theirs
             b.expect("author, as the sender wrote it (not checked): Ada")
+            b.expect("signed with key %s (no app here has this key yet)" % key)
             answer(b, "y", "added; start it with /run gift", PROMPT)
             a.expect("10.7.0.2 has fetched it")
             b.command("/run gift", "a gift 42", PROMPT)
             b.command('/lua print("data:" .. tostring(tomos.read_file("data/gift/mine")))', "data:nil", PROMPT)
             assert "(received)" in apps(b)
             assert not any(b"private" in f for f in hub.seen), "what the app has kept was sent"
+            assert not any(w in (payload(f) or b"") for f in hub.seen for w in (b"gift", b"Ada")), "something was sent unencrypted"
         step("an app is offered, found, compared, agreed to and runs, without its data", passing)
 
         def no():
@@ -202,30 +219,84 @@ def main():
             b.command("/run gift-3", "a gift 42", PROMPT)
         step("a third of the datagrams lost and others doubled does not matter", lossy)
 
+        def update():
+            b.command('/lua tomos.write_file("data/gift/score", "7")', PROMPT)
+            stop(a)
+            a.command('/lua tomos.write_file("apps/gift/main.lua", "print(\'a gift \' .. 6 * 7 + 1) --" .. ("y"):rep(60000))', PROMPT)
+            offer()
+            b.send("/receive\n")
+            b.expect("version 2")
+            b.expect("the key of: gift, gift-2, gift-3")
+            b.expect("It is a newer version of gift (you have version 1), from the same key")
+            b.expect("update it? (y/n)", 60)
+            time.sleep(0.3)
+            b.command("y", "updated; start it with /run gift", PROMPT)
+            b.command("/run gift", "a gift 43", PROMPT)
+            b.command('/lua print("score:" .. tostring(tomos.read_file("data/gift/score")))', "score:7", PROMPT)
+            b.send("/receive\n")
+            b.expect("You have it already: gift.")
+            answer(b, "n", "not added", PROMPT)
+        step("a newer version from the same key updates the app and keeps what it has kept", update)
+
         def changed():
             def change(frame):
                 p = from_a(frame, b"P")
                 return [udp(A, B, p[:21] + bytes([p[21] ^ 1]) + p[22:], frame[:6])] if p else [frame]
             hub.filter = change
             b.send("/receive\n")
-            b.expect("what came is not what was offered", 60)
+            b.expect("the sender does not answer any more", 60)
             b.expect(PROMPT)
             hub.filter = None
             assert "gift-4" not in apps(b)
-        step("a file that is changed on the way is refused", changed)
+        step("pieces changed on the way are not taken", changed)
 
-        def other_app():
-            # somebody in the middle offers something else in its place
-            def replace(frame):
+        def offer_changed():
+            def change(frame):
                 p = from_a(frame, b"O")
-                return [udp(A, B, p[:29] + bytes(range(32)) + p[61:], frame[:6])] if p else [frame]
-            hub.filter = replace
+                return [udp(A, B, p[:-1] + bytes([p[-1] ^ 1]), frame[:6])] if p else [frame]
+            hub.filter = change
             b.send("/receive\n")
-            assert code(b, "looking for") != offered["code"], "the same code for something else"
-            b.expect("what came is not what was offered", 60)
+            b.expect("nothing was found", 60)
             b.expect(PROMPT)
             hub.filter = None
-        step("something else in its place has another code", other_app)
+        step("an offer changed on the way is not taken", offer_changed)
+
+        def between():
+            # somebody in between makes keys with each side and passes
+            # everything on, re-encrypted
+            near_secret, near_key = pc.keypair()  # towards the sender
+            far_secret, far_key = pc.keypair()  # towards the receiver
+            state = {}
+
+            def stand_between(frame):
+                m = pc.parse(payload(frame))
+                if not m:
+                    return [frame]
+                if m[0] == b"A" and frame[26:30] == socket.inet_aton(B):
+                    state["ask"] = m[2]
+                    return [udp(B, A, pc.ask(m[1], near_key), frame[:6])]
+                if m[0] == b"O" and frame[26:30] == socket.inet_aton(A) and "ask" in state:
+                    _, n, session, key, sealed = m
+                    state["near"] = pc.Agreed(pc.x25519(near_secret, key), n, near_key, session, key)
+                    state["far"] = pc.Agreed(pc.x25519(far_secret, state["ask"]), n, state["ask"], session, far_key)
+                    o = state["near"].open_offer(sealed)
+                    state["digest"] = o[1]
+                    return [udp(A, B, pc.offer(n, session, far_key, state["far"].seal_offer(*o)), frame[:6])]
+                if m[0] == b"P" and frame[26:30] == socket.inet_aton(A) and "far" in state:
+                    _, session, at, sealed = m
+                    plain = state["near"].open_piece(at, sealed)
+                    return [udp(A, B, pc.piece(session, at, state["far"].seal_piece(at, plain)), frame[:6])]
+                return [frame]
+            hub.filter = stand_between
+            b.send("/receive\n")
+            theirs = asked_code(a, B)
+            listed = code(b, "looking for")
+            answer(b, "n", "not added", PROMPT)
+            hub.filter = None
+            assert "far" in state, "nobody stood in between"
+            assert listed == state["far"].code(state["digest"]), "the one in between could not read it"
+            assert listed != theirs, "with somebody in between, the codes are the same: " + listed
+        step("somebody in between can read it, but the two codes differ", between)
 
         def vanish():
             count = [0]
@@ -247,7 +318,7 @@ def main():
         def garbage():
             rng = random.Random(7)
             for i in range(3000):
-                body = b"TOMPASS1" + bytes([rng.choice(b"AOGPX")]) + rng.randbytes(rng.choice((0, 3, 12, 311, 1036, 1400)))
+                body = b"TOMPASS2" + bytes([rng.choice(b"AOGPX")]) + rng.randbytes(rng.choice((0, 3, 12, 311, 1036, 1400)))
                 f = udp(EVIL, rng.choice((A, B, "255.255.255.255", "10.7.0.255")), body, good=i % 10 > 0)
                 if i % 7 == 0:
                     f = f[:rng.randrange(14, len(f))]
@@ -268,11 +339,12 @@ def main():
             def offer_falsely():
                 while not done.is_set():
                     for f in list(hub.seen[-20:]):
-                        p = payload(f)
-                        if p and p[8:9] == b"A":
+                        m = pc.parse(payload(f))
+                        if m and m[0] == b"A":
                             name = b"\x1b[31mevil\x1b]0;x\x07\xe2\x80\xae"
-                            hub.inject(udp(EVIL, B, b"TOMPASS1O" + p[9:17] + b"SESSION1" + struct.pack("<I", 100) + bytes(32)
-                                           + bytes([len(name)]) + name + b"\1x"))
+                            agreed = pc.Agreed(pc.x25519(EVIL_SECRET, m[2]), m[1], m[2], b"SESSION1", EVIL_KEY)
+                            sealed = agreed.seal_offer(100, bytes(32), name, b"x")
+                            hub.inject(udp(EVIL, B, pc.offer(m[1], b"SESSION1", EVIL_KEY, sealed)))
                     time.sleep(0.1)
             thread = threading.Thread(target=offer_falsely)
             thread.start()
@@ -322,12 +394,25 @@ def main():
 
         def on():
             b.send("/send gift Eve\n")
-            assert code(b, "gift is offered") == offered["code"], "passed on unchanged, it has another code"
+            b.expect("gift is offered", 40)
             a.send("/receive\n")
+            theirs = asked_code(b, A)
+            assert code(a, "looking for") == theirs
             a.expect("author, as the sender wrote it (not checked): Ada", 60)
             answer(a, "y", "added; start it with /run gift-2", PROMPT)
             stop(b)
-        step("passed on unchanged, it keeps its author and its code", on)
+        step("passed on unchanged, it keeps its author", on)
+
+        def no_randomness():
+            c = boot_test.VM(1, rng=False)
+            try:
+                c.expect(PROMPT, 90)
+                c.command("/info", "random : none", PROMPT)
+                c.command("/receive", "no source of random numbers for keys", PROMPT)
+            finally:
+                c.proc.kill()
+            a.command("/info", "random : from the virtual machine's entropy device", PROMPT)
+        step("without a source of random numbers, nothing is passed on this way", no_randomness)
 
         print("all %d steps passed" % steps)
     except AssertionError as e:

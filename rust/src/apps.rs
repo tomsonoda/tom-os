@@ -10,11 +10,12 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use crate::console::{self, TtyId};
-use crate::package::{Facts, Origin, Package};
+use crate::curve25519::SigningKey;
+use crate::package::{Facts, Origin, Package, Signer};
 use crate::rt::{KCell, plain, plain_line};
 use crate::sched::{self, ThreadId};
 use crate::vault::{self, Access};
-use crate::{cpu, fs, kprint, run, wm};
+use crate::{cpu, fs, kprint, random, run, store, wm};
 
 const MAX_APPS: usize = 10;
 
@@ -198,7 +199,45 @@ pub fn named(app: &[u8]) -> Option<Vec<u8>> {
 
 // ------------------------------------------------------------- passing on
 
-/// Makes a package of an app; returns the package's path.
+/// The setting that holds this device's signing key (its seed). Neither
+/// apps nor the model can read settings.
+const SIGNING: &str = "signing";
+
+/// This device's public signing key, if it has one yet.
+pub fn own_public() -> Option<[u8; 32]> {
+    let seed: [u8; 32] = store::setting(SIGNING)?.try_into().ok()?;
+    Some(SigningKey::from_seed(&seed).public)
+}
+
+/// This device's signing key, made the first time it is needed.
+pub fn own_key() -> Result<SigningKey, String> {
+    if let Some(seed) = store::setting(SIGNING).and_then(|s| <[u8; 32]>::try_from(s).ok()) {
+        return Ok(SigningKey::from_seed(&seed));
+    }
+    let seed = random::secret::<32>().ok_or("this machine has no source of random numbers for a key (see /info)")?;
+    store::set(SIGNING, Some(&seed));
+    Ok(SigningKey::from_seed(&seed))
+}
+
+/// The version number to pack an app of ours with: the one it was packed
+/// with last, or one more if the app has changed since.
+fn our_version(p: &mut Package) {
+    let key = format!("packed/{}", plain_line(p.facts.get(b"name")));
+    let (last_digest, last) = match store::setting(&key) {
+        Some(v) if v.len() == 36 => (v[..32].to_vec(), u32::from_le_bytes([v[32], v[33], v[34], v[35]])),
+        _ => (Vec::new(), 0),
+    };
+    let mut version = last.max(1);
+    p.facts.set(b"version", format!("{version}").as_bytes());
+    if p.digest()[..] != last_digest[..] && last > 0 {
+        version = last + 1;
+        p.facts.set(b"version", format!("{version}").as_bytes());
+    }
+    store::set(&key, Some(&[&p.digest()[..], &version.to_le_bytes()].concat()));
+}
+
+/// Makes a package of an app; returns the package's path. An app made here
+/// (or changed here) is signed with this device's key, if it can have one.
 pub fn pack(app: &[u8], author: &[u8]) -> Result<String, String> {
     let name = named(app).ok_or("no such app")?;
     let prefix = [b"apps/", &name[..], b"/"].concat();
@@ -229,6 +268,14 @@ pub fn pack(app: &[u8], author: &[u8]) -> Result<String, String> {
         }
         None => Package { facts: Facts::new(&name, &name, author), files, seals: Vec::new() },
     };
+    let mut p = p;
+    // (passed on as it came: as its author signed it, or did not)
+    if fs::origin(&name).is_none_or(|o| o.changed) {
+        our_version(&mut p);
+        if let Ok(key) = own_key() {
+            p.sign(&key);
+        }
+    }
     if !fs::write(path.as_bytes(), &p.pack()?) {
         return Err(String::from("there is no room for it"));
     }
@@ -242,6 +289,43 @@ pub fn open_package(path: &[u8]) -> Result<Package, String> {
 
 pub fn read_package(file: &[u8]) -> Result<Package, String> {
     Package::unpack(file).map_err(String::from)
+}
+
+/// The app here that a package would update: one that came signed with the
+/// same key, under the name the package gives.
+pub fn updates(p: &Package) -> Option<(Vec<u8>, Origin)> {
+    let Signer::Key(key) = p.signer() else { return None };
+    fs::origins().into_iter().find(|(_, o)| o.signer() == Signer::Key(key) && o.facts.get(b"name") == p.facts.get(b"name"))
+}
+
+/// The names of the apps here that came signed with this key.
+pub fn signed_by(key: &[u8; 32]) -> Vec<Vec<u8>> {
+    fs::origins().into_iter().filter(|(_, o)| o.signer() == Signer::Key(*key)).map(|(n, _)| n).collect()
+}
+
+/// Puts a newer version in place of the program of app `name`; what the
+/// app has kept stays.
+pub fn update(name: &[u8], p: &Package) -> Result<(), String> {
+    let prefix = [b"apps/", name, b"/"].concat();
+    let old: Vec<Vec<u8>> = fs::list().into_iter().map(|(f, _)| f).filter(|f| f.starts_with(&prefix)).collect();
+    let size: usize = p.files.iter().map(|f| f.1.len()).sum();
+    if !fs::room(size) {
+        return Err(String::from("there is no room for it"));
+    }
+    // new files first: an app without files is gone, and what it kept
+    // would be put aside
+    let new: Vec<Vec<u8>> = p.files.iter().map(|(path, _)| [&prefix[..], path].concat()).collect();
+    for (path, (_, data)) in new.iter().zip(&p.files) {
+        if !fs::write(path, data) {
+            fs::set_origin(name, Origin { changed: true, ..Origin::of(p) });
+            return Err(String::from("there was no room for all of it; the app is not complete now"));
+        }
+    }
+    for f in old.iter().filter(|f| !new.contains(f)) {
+        fs::delete(f);
+    }
+    fs::set_origin(name, Origin::of(p));
+    Ok(())
 }
 
 /// Adds an app somebody made, under its name or, if that is taken (also

@@ -32,6 +32,8 @@ mod js {
         pub safe fn js_now() -> f64;
         pub safe fn js_unix_time() -> f64;
         pub safe fn js_random() -> f64;
+        /// Fills memory with random bytes (crypto.getRandomValues).
+        pub fn js_random_fill(out: *mut u8, len: usize);
         /// Leaves thread `from` and continues thread `to` (addresses of
         /// their control blocks, see thread.rs).
         pub safe fn js_switch(from: u32, to: u32);
@@ -179,3 +181,10 @@ pub fn storage_wait() -> Result<(), String> {
 
 /// Joins the Wi-Fi network that was used last (there is none).
 pub fn wifi_start() {}
+
+/// Random bytes from the browser; how many, and from what.
+pub fn random(out: &mut [u8]) -> (usize, &'static str) {
+    // SAFETY: the page writes exactly `len` bytes there
+    unsafe { js::js_random_fill(out.as_mut_ptr(), out.len()) };
+    (out.len(), "the browser (crypto.getRandomValues)")
+}
