@@ -152,7 +152,8 @@ async function open(browser, url, options) {
     await desk.page.reload();
     await desk.expect("tom-os 0.1");
     await shell(desk, "/apps");
-    await desk.expect("apps/balls/main.lua");
+    await desk.expect("balls");
+    await desk.expect("made here");
     await shell(desk, "/cat data/note/a.txt");
     await desk.expect("kept-42");
     await shell(desk, "/info");
@@ -301,7 +302,7 @@ async function open(browser, url, options) {
     await shell(friend, "y");
     await friend.expect("added; start it with /run gift");
     await shell(friend, "/apps");
-    await friend.expect("(received)");
+    await friend.expect("gift             received version 1, key " + maker.key);
     await shell(friend, `/lua print("data:" .. tostring(tomos.read_file("data/gift/mine.txt")))`);
     await friend.expect("data:nil");
   });

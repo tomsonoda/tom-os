@@ -153,7 +153,7 @@ def main():
 
         step("apps as they used to be kept are found", lambda: (
             vm.command("/lua tomos.write_file('apps/old.lua', 'print(6*7)')", PROMPT),
-            vm.command("/apps", "apps/old/main.lua", PROMPT),
+            vm.command("/files", "apps/old/main.lua", PROMPT),
             vm.command("/run old", "42", PROMPT), vm.command("/run apps/old.lua", "42", PROMPT)))
 
         def limits():
@@ -180,7 +180,7 @@ def main():
             vm.send("/install share/keeper.tomapp\n")
             vm.expect("(y/n)")
             vm.command("y", "/run keeper-2", PROMPT)
-            vm.command("/apps", "apps/keeper-2/main.lua", "(received)", PROMPT)
+            vm.command("/apps", "keeper-2", "received version", PROMPT)
             vm.command("/run keeper-2", "keeper: 1 part level 4", PROMPT)   # with none of keeper's data
             vm.command("/lua local s = tomos.read_file('share/keeper.tomapp') "
                        "tomos.write_file('share/bad.tomapp', s:sub(1, 40) .. 'X' .. s:sub(42)) print(s:find('11', 1, true))", PROMPT)

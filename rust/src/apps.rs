@@ -39,6 +39,7 @@ struct App {
 
 struct Running {
     id: i32,
+    name: Vec<u8>,
     label: String,
     thread: ThreadId,
     outcome: Rc<Outcome>,
@@ -132,14 +133,14 @@ fn launch_windowed(name: Vec<u8>, code: Vec<u8>) -> Result<Started, String> {
     });
     let outcome = Rc::new(Outcome::default());
     let shown = label(&name);
-    let app = App { id, name, code, tty, window, outcome: outcome.clone() };
+    let app = App { id, name: name.clone(), code, tty, window, outcome: outcome.clone() };
     let Some(thread) = sched::spawn(Box::new(move || app_main(app)), tty) else {
         wm::destroy(window);
         console::tty_destroy(tty);
         return failed();
     };
     wm::set_owner(window, thread); // closing the window stops the app
-    RUNNING.with(|r| r.push(Running { id, label: shown, thread, outcome: outcome.clone() }));
+    RUNNING.with(|r| r.push(Running { id, name, label: shown, thread, outcome: outcome.clone() }));
 
     // Give it a moment so start-up errors can be reported to the caller.
     let until = cpu::time_ms() + 2500;
@@ -190,6 +191,144 @@ pub fn kill(id: i32) -> bool {
         sched::kill(t);
     }
     thread.is_some()
+}
+
+// ------------------------------------------------------------ keeping order
+
+/// Files under a folder: how many, and how many bytes.
+fn folder(prefix: &[u8]) -> (Vec<Vec<u8>>, usize) {
+    let files: Vec<(Vec<u8>, usize)> = fs::list().into_iter().filter(|(f, _)| f.starts_with(prefix)).collect();
+    let bytes = files.iter().map(|f| f.1).sum();
+    (files.into_iter().map(|f| f.0).collect(), bytes)
+}
+
+fn size(bytes: usize) -> String {
+    if bytes < 10 * 1024 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{} KiB", bytes.div_ceil(1024))
+    }
+}
+
+/// The names under a top folder (apps/, data/, old/), each once.
+fn names_in(top: &[u8]) -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for (f, _) in fs::list() {
+        if let Some(rest) = f.strip_prefix(top)
+            && let Some(slash) = rest.iter().position(|&b| b == b'/')
+            && !names.iter().any(|n| n[..] == rest[..slash])
+        {
+            names.push(rest[..slash].to_vec());
+        }
+    }
+    names
+}
+
+/// What /apps shows: each app, with where it came from and what it takes.
+pub fn overview() -> String {
+    let mut out = String::new();
+    let apps = names_in(b"apps/");
+    for name in &apps {
+        let (_, program) = folder(&[b"apps/", &name[..], b"/"].concat());
+        let (_, data) = folder(&[b"data/", &name[..], b"/"].concat());
+        let from = match fs::origin(name) {
+            None => String::from("made here"),
+            Some(o) => {
+                let key = match o.signer() {
+                    Signer::Key(k) if own_public() == Some(k) => String::from(", this device's key"),
+                    Signer::Key(k) => format!(", key {}", crate::package::key_code(&k)),
+                    _ => String::from(", not signed"),
+                };
+                format!("{} version {}{key}", if o.changed { "received, changed" } else { "received" }, o.version())
+            }
+        };
+        let kept = if data > 0 { format!(", keeps {}", size(data)) } else { String::new() };
+        out += &format!("  {:<16} {from}; {}{kept}\n", plain_line(name), size(program));
+    }
+    if apps.is_empty() {
+        out += "  (no apps yet - ask the agent to make one)\n";
+    }
+    // what is not an app (any more)
+    let alone: Vec<Vec<u8>> = names_in(b"data/").into_iter().filter(|n| !apps.contains(n)).collect();
+    let old = names_in(b"old/");
+    let (shared, shared_bytes) = folder(b"share/");
+    let loose: Vec<Vec<u8>> = fs::list().into_iter().map(|f| f.0).filter(|f| f.starts_with(b"apps/") && vault::split(f).is_none()).collect();
+    for n in &alone {
+        out += &format!("  data of {} (no app of that name): {}\n", plain_line(n), size(folder(&[b"data/", &n[..], b"/"].concat()).1));
+    }
+    for n in &old {
+        out += &format!("  old/{}: what a removed app had kept, {}\n", plain_line(n), size(folder(&[b"old/", &n[..], b"/"].concat()).1));
+    }
+    for f in &loose {
+        out += &format!("  {} (old kind: cannot be run; copy it to apps/<name>/main.lua)\n", plain_line(f));
+    }
+    if !shared.is_empty() {
+        out += &format!("  share/: {} files made to pass on, {}\n", shared.len(), size(shared_bytes));
+    }
+    if !alone.is_empty() || !old.is_empty() || !shared.is_empty() {
+        out += "/delete <name> removes an app or one of these; /files lists every file.\n";
+    }
+    out
+}
+
+/// What `/delete what` would remove: the files, and a line for each part.
+pub fn to_delete(what: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<String>), String> {
+    let mut files = Vec::new();
+    let mut lines = Vec::new();
+    if let Some(n) = what.strip_prefix(b"old/") {
+        let n = n.strip_suffix(b"/").unwrap_or(n);
+        let (f, bytes) = folder(&[b"old/", n, b"/"].concat());
+        if n.is_empty() || n.contains(&b'/') || f.is_empty() {
+            return Err(String::from("there is no such folder in old/"));
+        }
+        lines.push(format!("old/{}/: {} files, {}", plain_line(n), f.len(), size(bytes)));
+        return Ok((f, lines));
+    }
+    if what == b"share" || what == b"share/" {
+        let (f, bytes) = folder(b"share/");
+        if f.is_empty() {
+            return Err(String::from("share/ is empty"));
+        }
+        lines.push(format!("share/: {} files, {}", f.len(), size(bytes)));
+        return Ok((f, lines));
+    }
+    if !vault::valid_name(what) {
+        return Err(String::from("usage: /delete <name> | old/<name> | share"));
+    }
+    if RUNNING.with(|r| r.iter().any(|a| a.name == what && !a.outcome.done.get())) {
+        return Err(String::from("it is running; stop it first (/ps, /kill)"));
+    }
+    for (top, said) in [(&b"data/"[..], "what it has kept"), (b"apps/", "the program")] {
+        let (f, bytes) = folder(&[top, what, b"/"].concat());
+        if !f.is_empty() {
+            lines.push(format!("{said}: {} files, {}", f.len(), size(bytes)));
+            files.extend(f);
+        }
+    }
+    let shared = [b"share/", what, b".tomapp"].concat();
+    if fs::exists(&shared) {
+        lines.push(format!("the file made to pass it on: {}", plain_line(&shared)));
+        files.push(shared);
+    }
+    if files.is_empty() {
+        return Err(String::from("there is no app of that name (/apps lists them)"));
+    }
+    Ok((files, lines))
+}
+
+/// Removes what `to_delete` found. What the app has kept goes first, so
+/// that it is not put aside into old/ when the program goes.
+pub fn delete(what: &[u8], files: &[Vec<u8>]) {
+    for f in files.iter().filter(|f| !f.starts_with(b"apps/")) {
+        fs::delete(f);
+    }
+    for f in files.iter().filter(|f| f.starts_with(b"apps/")) {
+        fs::delete(f);
+    }
+    // (removing the last file of a received app forgets where it came from)
+    if !fs::has_app(what) {
+        fs::forget_origin(what);
+    }
 }
 
 /// Which app a name or path means.
