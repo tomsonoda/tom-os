@@ -152,16 +152,27 @@ struct Window {
 
 // ------------------------------------------------------------ mirroring
 // The screen, at half size on a large one, in datagrams for a viewer on
-// another computer (tools/mirror_view.py): the rows that changed, and all
-// rows in turn, slowly, so that a lost datagram is made good. Colors are
-// RGB565 in runs. Datagrams (little-endian):
+// another computer (tools/mirror_view.py). A copy of what the viewer was
+// sent is kept, so that of a row that was drawn again only the pixels
+// that differ go out (a game redraws all of its window every frame, but
+// little of it changes). Rows waiting to be sent are taken in turn, so
+// that none waits behind others; and all rows are sent again, slowly, so
+// that a lost datagram is made good. Colors are RGB565 in runs.
+// Datagrams (little-endian):
 //   "TM" 1 0, width, height, row, first column, pixels (u16 each), then
 //       runs of (count: u8, color: u16)
 //   "TM" 2 0, width, height, x, y, finger down (u8): where the finger is
 
 struct Mirror {
-    /// changed since sent, in screen pixels (x0, y0, x1, y1)
-    dirty: (i32, i32, i32, i32),
+    /// size of the mirror image, and screen pixels per mirror pixel
+    size: (i32, i32),
+    d: i32,
+    /// what the viewer was sent (RGB565, row by row)
+    sent: Vec<u16>,
+    /// columns of each row drawn since it was looked at (a..b; empty: none)
+    drawn: Vec<(i32, i32)>,
+    /// the row to look at first next time
+    next: i32,
     /// the next row of the slow round
     sweep: i32,
     /// the finger as last told, and when
@@ -169,47 +180,77 @@ struct Mirror {
     finger_at: u64,
 }
 
-fn union(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
-    if a.2 <= a.0 || a.3 <= a.1 {
-        return b;
+impl Mirror {
+    fn new(sw: i32, sh: i32) -> Mirror {
+        let d = if sw >= 720 { 2 } else { 1 };
+        let (mw, mh) = (sw / d, sh / d);
+        Mirror {
+            size: (mw, mh),
+            d,
+            // the viewer starts black
+            sent: alloc::vec![0; (mw * mh).max(0) as usize],
+            drawn: alloc::vec![(0, mw); mh.max(0) as usize],
+            next: 0,
+            sweep: 0,
+            finger: (-1, -1, false),
+            finger_at: 0,
+        }
     }
-    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+
+    /// Screen pixels (x0, y0, x1, y1) were drawn.
+    fn mark(&mut self, (x0, y0, x1, y1): (i32, i32, i32, i32)) {
+        let d = self.d;
+        let (a, b) = ((x0 / d).max(0), ((x1 + d - 1) / d).min(self.size.0));
+        if a >= b {
+            return;
+        }
+        for my in (y0 / d).max(0)..((y1 + d - 1) / d).min(self.size.1) {
+            let r = &mut self.drawn[my as usize];
+            *r = if r.0 >= r.1 { (a, b) } else { (r.0.min(a), r.1.max(b)) };
+        }
+    }
 }
 
-/// Datagrams of row `my` of the mirror image, columns `a..b`, averaged
-/// from `d` x `d` screen pixels; gives their size.
-fn mirror_row(shadow: &[u32], sw: i32, d: i32, (mw, mh): (i32, i32), my: i32, a: i32, b: i32, out: &mut Vec<Vec<u8>>) -> usize {
-    let pixel = |mx: i32| -> u16 {
+/// Columns `a..b` of mirror row `my`, averaged from `d` x `d` screen pixels.
+fn mirror_pixels(shadow: &[u32], sw: i32, d: i32, my: i32, a: i32, b: i32, out: &mut Vec<u16>) {
+    out.clear();
+    for mx in a..b {
         let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
         for dy in 0..d {
-            for dx in 0..d {
-                let c = shadow.get(((my * d + dy) * sw + mx * d + dx) as usize).copied().unwrap_or(0);
+            let at = ((my * d + dy) * sw + mx * d) as usize;
+            for dx in 0..d as usize {
+                let c = shadow.get(at + dx).copied().unwrap_or(0);
                 (r, g, bl) = (r + (c >> 16 & 0xFF), g + (c >> 8 & 0xFF), bl + (c & 0xFF));
             }
         }
         let n = (d * d) as u32;
-        ((r / n >> 3) << 11 | (g / n >> 2) << 5 | bl / n >> 3) as u16
-    };
+        out.push(((r / n >> 3) << 11 | (g / n >> 2) << 5 | bl / n >> 3) as u16);
+    }
+}
+
+/// Datagrams of mirror row `my`, whose columns from `first` on are
+/// `pixels`; gives their size.
+fn mirror_row((mw, mh): (i32, i32), my: i32, first: i32, pixels: &[u16], out: &mut Vec<Vec<u8>>) -> usize {
     let mut total = 0;
-    let mut x = a;
-    while x < b {
+    let mut i = 0;
+    while i < pixels.len() {
         let mut p = Vec::with_capacity(1200);
         p.extend_from_slice(b"TM\x01\x00");
-        for v in [mw, mh, my, x, 0] {
+        for v in [mw, mh, my, first + i as i32, 0] {
             p.extend_from_slice(&(v as u16).to_le_bytes());
         }
-        let first = x;
-        while x < b && p.len() < 1190 {
-            let c = pixel(x);
+        let start = i;
+        while i < pixels.len() && p.len() < 1190 {
+            let c = pixels[i];
             let mut n = 1;
-            while x + n < b && n < 255 && pixel(x + n) == c {
+            while i + n < pixels.len() && n < 255 && pixels[i + n] == c {
                 n += 1;
             }
             p.push(n as u8);
             p.extend_from_slice(&c.to_le_bytes());
-            x += n;
+            i += n;
         }
-        p[12..14].copy_from_slice(&((x - first) as u16).to_le_bytes());
+        p[12..14].copy_from_slice(&((i - start) as u16).to_le_bytes());
         total += p.len();
         out.push(p);
     }
@@ -223,8 +264,11 @@ impl Wm {
         let mut out = Vec::new();
         let Some(mut m) = self.mirror.take() else { return out };
         if !self.shadow.is_empty() {
-            let d = if self.sw >= 720 { 2 } else { 1 };
-            let size = (self.sw / d, self.sh / d);
+            if Mirror::new(self.sw, self.sh).size != m.size {
+                // the screen changed size
+                m = Mirror::new(self.sw, self.sh);
+            }
+            let (d, size) = (m.d, m.size);
             let finger = (self.mouse_x / d, self.mouse_y / d, self.mouse_b & 1 != 0);
             let t = now();
             if finger != m.finger || t - m.finger_at >= 250 {
@@ -236,26 +280,35 @@ impl Wm {
                 out.push(p);
                 (m.finger, m.finger_at) = (finger, t);
             }
-            let (mut used, mut swept) = (0, 0);
-            while used < budget {
-                let (x0, y0, x1, y1) = m.dirty;
-                let (my, a, b) = if x1 > x0 && y1 > y0 {
-                    let my = y0 / d;
-                    m.dirty.1 = (my + 1) * d;
-                    if m.dirty.1 >= y1 {
-                        m.dirty = (0, 0, 0, 0);
-                    }
-                    (my, x0 / d, ((x1 + d - 1) / d).min(size.0))
-                } else if swept < sweep_rows {
-                    swept += 1;
-                    m.sweep = if m.sweep + 1 >= size.1 { 0 } else { m.sweep + 1 };
-                    (m.sweep, 0, size.0)
-                } else {
-                    break;
-                };
-                if my < size.1 {
-                    used += mirror_row(&self.shadow, self.sw, d, size, my, a, b, &mut out);
+            let mut used = 0;
+            let mut row = Vec::with_capacity(size.0 as usize);
+            // rows drawn, from where the last look stopped
+            for k in 0..size.1 {
+                let my = (m.next + k) % size.1;
+                let (a, b) = m.drawn[my as usize];
+                if a >= b {
+                    continue;
                 }
+                if used >= budget {
+                    m.next = my;
+                    break;
+                }
+                m.drawn[my as usize] = (0, 0);
+                mirror_pixels(&self.shadow, self.sw, d, my, a, b, &mut row);
+                let at = (my * size.0) as usize;
+                let sent = &mut m.sent[at + a as usize..at + b as usize];
+                let Some(first) = (0..row.len()).find(|&i| row[i] != sent[i]) else { continue };
+                let last = (0..row.len()).rfind(|&i| row[i] != sent[i]).unwrap_or(first);
+                sent[first..=last].copy_from_slice(&row[first..=last]);
+                used += mirror_row(size, my, a + first as i32, &row[first..=last], &mut out);
+            }
+            for _ in 0..sweep_rows {
+                if used >= budget {
+                    break;
+                }
+                m.sweep = if m.sweep + 1 >= size.1 { 0 } else { m.sweep + 1 };
+                let at = (m.sweep * size.0) as usize;
+                used += mirror_row(size, m.sweep, 0, &m.sent[at..at + size.0 as usize], &mut out);
             }
         }
         self.mirror = Some(m);
@@ -265,9 +318,7 @@ impl Wm {
 
 /// Starts (true) or stops keeping track of what to show on another computer.
 pub fn mirror(on: bool) {
-    WM.with(|wm| {
-        wm.mirror = on.then(|| Mirror { dirty: (0, 0, wm.sw, wm.sh), sweep: 0, finger: (-1, -1, false), finger_at: 0 });
-    })
+    WM.with(|wm| wm.mirror = on.then(|| Mirror::new(wm.sw, wm.sh)))
 }
 
 /// The next datagrams for the viewer (see Wm::mirror_packets).
@@ -1298,7 +1349,7 @@ impl Wm {
             }
         });
         if let Some(m) = &mut self.mirror {
-            m.dirty = union(m.dirty, (x0, y0, x1, y1));
+            m.mark((x0, y0, x1, y1));
         }
         let rect = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         gfx::show(&shadow, self.sw as usize, rect, self.scale as usize, &mut self.line);
