@@ -127,6 +127,11 @@ fn pseudo_udp(src: u32, dst: u32, len: usize) -> u32 {
     sum(0, &ph)
 }
 
+/// "a.b.c.d"
+pub fn fmt_ip(ip: u32) -> alloc::string::String {
+    alloc::format!("{}.{}.{}.{}", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255)
+}
+
 pub fn parse_ip(s: &str) -> Option<u32> {
     let mut parts = s.split('.');
     let mut ip = 0u32;
@@ -359,7 +364,12 @@ impl Net {
     /// Sends a datagram from the open port; to everybody near, if `dst` is
     /// the address for that.
     fn udp_send(&mut self, dst: u32, port: u16, data: &[u8]) {
-        let from = self.udp.port;
+        self.udp_send_from(self.udp.port, dst, port, data)
+    }
+
+    /// The same from port `from`, which need not be open (nothing comes
+    /// back to it).
+    fn udp_send_from(&mut self, from: u16, dst: u32, port: u16, data: &[u8]) {
         if from == 0 || data.len() > 1400 {
             return;
         }
@@ -452,6 +462,11 @@ pub fn udp_take() -> Option<(u32, u16, Vec<u8>)> {
 
 pub fn udp_send(dst: u32, port: u16, data: &[u8]) {
     NET.with(|n| n.udp_send(dst, port, data))
+}
+
+/// Sends a datagram from port `from` without taking datagrams there.
+pub fn udp_send_from(from: u16, dst: u32, port: u16, data: &[u8]) {
+    NET.with(|n| n.udp_send_from(from, dst, port, data))
 }
 
 pub fn up() -> bool {

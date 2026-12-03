@@ -80,21 +80,29 @@ pub fn set(key: &str, value: &[u8]) -> bool {
     if value.is_empty() || value.len() >= 128 {
         return false;
     }
+    if key == "llm" && parse_endpoint(&lossy(value)).is_err() {
+        return false;
+    }
     with_settings(|values| values[i] = value.to_vec());
     true
 }
 
 /// The LLM server as (address, port, "ip:port" text), or an error message.
 fn endpoint() -> Result<(u32, u16, String), String> {
-    let text = lossy(&setting("llm"));
+    parse_endpoint(&lossy(&setting("llm")))
+}
+
+/// "ip:port" (or "ip", port 80) as (address, port, text).
+fn parse_endpoint(text: &str) -> Result<(u32, u16, String), String> {
+    let text = text.trim();
     let (host, port) = match text.split_once(':') {
-        Some((h, p)) => (h, p.parse().unwrap_or(0)),
-        None => (text.as_str(), 80),
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|&p| p != 0)),
+        None => (text, Some(80)),
     };
-    let Some(ip) = net::parse_ip(host) else {
-        return Err(format!("bad llm= address '{host}' (expected IP:port)"));
-    };
-    Ok((ip, port, format!("{host}:{port}")))
+    match (net::parse_ip(host), port) {
+        (Some(ip), Some(port)) => Ok((ip, port, format!("{host}:{port}"))),
+        _ => Err(format!("bad llm address '{text}' (expected IP:port, such as 192.168.1.10:8080)")),
+    }
 }
 
 // ------------------------------------------------------------------- LLM

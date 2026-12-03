@@ -23,6 +23,7 @@ mod http;
 mod json;
 mod lua;
 mod mem;
+mod mirror;
 mod net;
 mod package;
 mod pass;

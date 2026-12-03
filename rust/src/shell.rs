@@ -42,6 +42,8 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
   /info          memory, network and LLM settings
   /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a);
                  /wifi forget  leaves it and forgets its key
+  /mirror <ip>   show this screen, and taps, on a computer in the same
+                 network (python3 tools/mirror_view.py there); /mirror off
   /set llm <ip:port> | model <name> | path <url path>
                  change which LLM server and model are used
   /reboot, /halt
@@ -372,15 +374,17 @@ fn command(line: &[u8]) {
             agent::reset();
             console(b"conversation cleared\n");
         }
-        "/set" => match arg.split_once(' ').map(|(key, value)| (key, value.trim_start_matches(' '))) {
+        "/set" => match arg.split_once(' ').map(|(key, value)| (key, value.trim())) {
             Some((key, value)) if agent::set(key, value.as_bytes()) => {
                 store::set(key, Some(value.as_bytes()));
                 kprint!("{key} = {}\n", lossy(&agent::setting(key)));
             }
+            Some(("llm", value)) => kprint!("not an address: '{value}' (expected IP:port, such as 192.168.1.10:8080)\n"),
             _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
         },
         "/info" => cmd_info(),
         "/wifi" => crate::arch::wifi(arg),
+        "/mirror" => crate::mirror::command(arg),
         "/halt" => {
             console(b"powering off\n");
             store::flush();
