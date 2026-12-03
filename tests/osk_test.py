@@ -39,7 +39,7 @@ def key(name):
         return at(3 + "zxcvbnm".index(name) * 2 + 1, 3)
     halves, row = {"shift": (1.5, 3), "back": (18.5, 3), "signs": (1.5, 4), "stop": (4.5, 4), "/": (7, 4),
                    "space": (10.5, 4), ".": (14, 4), "enter": (17.5, 4),
-                   "left": (2.5, 5), "up": (7.5, 5), "down": (12.5, 5), "right": (17.5, 5)}[name]
+                   "esc": (2, 5), "left": (6, 5), "up": (10, 5), "down": (14, 5), "right": (18, 5)}[name]
     return at(halves, row)
 
 
@@ -107,6 +107,25 @@ def main():
             vm.expect("echo: hi")
             vm.expect(PROMPT)
         step("the arrows move in the line and go through the lines typed before", arrows)
+
+        def game_keys():
+            for name, quit in (("keyq", "q"), ("keyesc", "escape")):
+                vm.command('/lua tomos.write_file("apps/%s/main.lua", "gfx.mode(\'%s\') '
+                           'while not gfx.key(\'%s\') do '
+                           'gfx.clear(gfx.key(\'left\') and 0x802020 or 0x202080) gfx.flip() end")'
+                           % (name, name, quit), PROMPT)
+                vm.command("/run " + name, "running", PROMPT)
+                scr.wait_pixel(W // 2, 100, 0x202080, "the app")
+                ptr.move(*key("left"))
+                ptr.button(True)       # held: the app sees the key down
+                scr.wait_pixel(W // 2, 100, 0x802020, "the app with the arrow held")
+                time.sleep(0.3)
+                scr.wait_pixel(W // 2, 100, 0x802020, "the arrow still held")
+                ptr.button(False)
+                scr.wait_pixel(W // 2, 100, 0x202080, "the arrow let go")
+                tap("esc" if quit == "escape" else quit)   # a short tap is not missed
+                scr.wait_pixel(2, 100, 0xF2F6F5, "home, after %s ended the app" % quit)
+        step("apps see keys held for as long as they are, and short taps (q, esc)", game_keys)
 
         def home_bar():
             vm.command('/lua tomos.write_file("apps/green/main.lua", "gfx.mode(\'green\') '

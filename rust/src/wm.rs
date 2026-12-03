@@ -138,6 +138,9 @@ struct Window {
     owner: ThreadId,
     /// keys currently held (scancode, +0x80 for extended)
     keys: [bool; 256],
+    /// keys pressed since the app last asked about them, so that a short
+    /// press between two frames is not missed
+    key_latch: [bool; 256],
     /// mouse position inside the content, buttons
     mx: i32,
     my: i32,
@@ -145,6 +148,131 @@ struct Window {
     /// buttons pressed since the app last looked (short clicks)
     mb_latch: i32,
     last_flip: u64,
+}
+
+// ------------------------------------------------------------ mirroring
+// The screen, at half size on a large one, in datagrams for a viewer on
+// another computer (tools/mirror_view.py): the rows that changed, and all
+// rows in turn, slowly, so that a lost datagram is made good. Colors are
+// RGB565 in runs. Datagrams (little-endian):
+//   "TM" 1 0, width, height, row, first column, pixels (u16 each), then
+//       runs of (count: u8, color: u16)
+//   "TM" 2 0, width, height, x, y, finger down (u8): where the finger is
+
+struct Mirror {
+    /// changed since sent, in screen pixels (x0, y0, x1, y1)
+    dirty: (i32, i32, i32, i32),
+    /// the next row of the slow round
+    sweep: i32,
+    /// the finger as last told, and when
+    finger: (i32, i32, bool),
+    finger_at: u64,
+}
+
+fn union(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    if a.2 <= a.0 || a.3 <= a.1 {
+        return b;
+    }
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+/// Datagrams of row `my` of the mirror image, columns `a..b`, averaged
+/// from `d` x `d` screen pixels; gives their size.
+fn mirror_row(shadow: &[u32], sw: i32, d: i32, (mw, mh): (i32, i32), my: i32, a: i32, b: i32, out: &mut Vec<Vec<u8>>) -> usize {
+    let pixel = |mx: i32| -> u16 {
+        let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
+        for dy in 0..d {
+            for dx in 0..d {
+                let c = shadow.get(((my * d + dy) * sw + mx * d + dx) as usize).copied().unwrap_or(0);
+                (r, g, bl) = (r + (c >> 16 & 0xFF), g + (c >> 8 & 0xFF), bl + (c & 0xFF));
+            }
+        }
+        let n = (d * d) as u32;
+        ((r / n >> 3) << 11 | (g / n >> 2) << 5 | bl / n >> 3) as u16
+    };
+    let mut total = 0;
+    let mut x = a;
+    while x < b {
+        let mut p = Vec::with_capacity(1200);
+        p.extend_from_slice(b"TM\x01\x00");
+        for v in [mw, mh, my, x, 0] {
+            p.extend_from_slice(&(v as u16).to_le_bytes());
+        }
+        let first = x;
+        while x < b && p.len() < 1190 {
+            let c = pixel(x);
+            let mut n = 1;
+            while x + n < b && n < 255 && pixel(x + n) == c {
+                n += 1;
+            }
+            p.push(n as u8);
+            p.extend_from_slice(&c.to_le_bytes());
+            x += n;
+        }
+        p[12..14].copy_from_slice(&((x - first) as u16).to_le_bytes());
+        total += p.len();
+        out.push(p);
+    }
+    total
+}
+
+impl Wm {
+    /// Up to about `budget` bytes of datagrams for the viewer; `sweep_rows`
+    /// rows of the slow round at most.
+    fn mirror_packets(&mut self, budget: usize, sweep_rows: i32) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let Some(mut m) = self.mirror.take() else { return out };
+        if !self.shadow.is_empty() {
+            let d = if self.sw >= 720 { 2 } else { 1 };
+            let size = (self.sw / d, self.sh / d);
+            let finger = (self.mouse_x / d, self.mouse_y / d, self.mouse_b & 1 != 0);
+            let t = now();
+            if finger != m.finger || t - m.finger_at >= 250 {
+                let mut p = Vec::from(&b"TM\x02\x00"[..]);
+                for v in [size.0, size.1, finger.0, finger.1] {
+                    p.extend_from_slice(&(v as u16).to_le_bytes());
+                }
+                p.push(finger.2 as u8);
+                out.push(p);
+                (m.finger, m.finger_at) = (finger, t);
+            }
+            let (mut used, mut swept) = (0, 0);
+            while used < budget {
+                let (x0, y0, x1, y1) = m.dirty;
+                let (my, a, b) = if x1 > x0 && y1 > y0 {
+                    let my = y0 / d;
+                    m.dirty.1 = (my + 1) * d;
+                    if m.dirty.1 >= y1 {
+                        m.dirty = (0, 0, 0, 0);
+                    }
+                    (my, x0 / d, ((x1 + d - 1) / d).min(size.0))
+                } else if swept < sweep_rows {
+                    swept += 1;
+                    m.sweep = if m.sweep + 1 >= size.1 { 0 } else { m.sweep + 1 };
+                    (m.sweep, 0, size.0)
+                } else {
+                    break;
+                };
+                if my < size.1 {
+                    used += mirror_row(&self.shadow, self.sw, d, size, my, a, b, &mut out);
+                }
+            }
+        }
+        self.mirror = Some(m);
+        out
+    }
+}
+
+/// Starts (true) or stops keeping track of what to show on another computer.
+pub fn mirror(on: bool) {
+    WM.with(|wm| {
+        wm.mirror = on.then(|| Mirror { dirty: (0, 0, wm.sw, wm.sh), sweep: 0, finger: (-1, -1, false), finger_at: 0 });
+    })
+}
+
+/// The next datagrams for the viewer (see Wm::mirror_packets).
+pub fn mirror_packets(budget: usize, sweep_rows: i32) -> Vec<Vec<u8>> {
+    WM.with(|wm| wm.mirror_packets(budget, sweep_rows))
 }
 
 // ------------------------------------------------- on-screen keyboard
@@ -183,7 +311,7 @@ struct OskKey {
 }
 
 /// The rows of a layer: 0 letters, 1 capitals, 2 signs. The last row,
-/// the arrows, is the same in all: they move the cursor in a line and go
+/// esc and the arrows, is the same in all: the arrows move the cursor in a line and go
 /// through the lines typed before.
 fn osk_rows(layer: i32) -> [Vec<OskKey>; OSK_ROWS] {
     // one key per character of `labels`, with the scancodes `codes`
@@ -199,8 +327,10 @@ fn osk_rows(layer: i32) -> [Vec<OskKey>; OSK_ROWS] {
     let enter = wide("enter", OskAct::Key(0x1C, false), 5);
     let back = wide("del", OskAct::Key(0x0E, false), 3);
     let shift = wide("shift", OskAct::Shift, 3);
-    let arrows = [("←", 0x4B), ("↑", 0x48), ("↓", 0x50), ("→", 0x4D)].map(|(label, code)| wide(label, OskAct::Ext(code), 5));
-    let mut rows = [keys("1234567890", &digits, &[false]), Vec::new(), Vec::new(), Vec::new(), Vec::new(), arrows.into()];
+    // esc ends most games; the arrows steer them
+    let mut arrows = Vec::from([wide("esc", OskAct::Key(0x01, false), 4)]);
+    arrows.extend([("←", 0x4B), ("↑", 0x48), ("↓", 0x50), ("→", 0x4D)].map(|(label, code)| wide(label, OskAct::Ext(code), 4)));
+    let mut rows = [keys("1234567890", &digits, &[false]), Vec::new(), Vec::new(), Vec::new(), Vec::new(), arrows];
     match layer {
         2 => {
             rows[1] = keys("!@#$%^&*()", &digits, &[true]);
@@ -236,6 +366,8 @@ struct Wm {
     osk: bool,
     osk_layer: i32,
     osk_out: Vec<(u8, bool, bool)>,
+    /// the releases of the key the finger is on, passed on when it is lifted
+    osk_up: Vec<(u8, bool, bool)>,
     osk_held: bool,
     osk_lit: Option<(i32, i32)>,
     /// composed image at 1/scale size, copied to the framebuffer
@@ -255,6 +387,8 @@ struct Wm {
     mouse_x: i32,
     mouse_y: i32,
     mouse_b: i32,
+    /// the screen shown on another computer (mirror.rs), if it is
+    mirror: Option<Mirror>,
     /// pending damage: x0, y0, x1, y1 (empty if x1 <= x0)
     damage: (i32, i32, i32, i32),
     last_compose: u64,
@@ -315,6 +449,7 @@ static WM: KCell<Wm> = KCell::new(Wm {
     osk: false,
     osk_layer: 0,
     osk_out: Vec::new(),
+    osk_up: Vec::new(),
     osk_held: false,
     osk_lit: None,
     shadow: Vec::new(),
@@ -330,6 +465,7 @@ static WM: KCell<Wm> = KCell::new(Wm {
     mouse_x: 0,
     mouse_y: 0,
     mouse_b: 0,
+    mirror: None,
     damage: (0, 0, 0, 0),
     last_compose: 0,
     last_minute: -1,
@@ -487,20 +623,26 @@ impl Wm {
         match key.act {
             OskAct::Shift => self.osk_layer = if self.osk_layer == 1 { 0 } else { 1 },
             OskAct::Signs => self.osk_layer = if self.osk_layer == 2 { 0 } else { 2 },
+            // A key stays down while the finger is on it, as on a real
+            // keyboard: games see it held (gfx.key) for as long as it is.
             OskAct::Key(code, shift) => {
                 if shift {
                     self.osk_out.push((SC_SHIFT, false, true));
                 }
-                self.osk_out.extend([(code, false, true), (code, false, false)]);
+                self.osk_out.push((code, false, true));
+                self.osk_up.push((code, false, false));
                 if shift {
-                    self.osk_out.push((SC_SHIFT, false, false));
+                    self.osk_up.push((SC_SHIFT, false, false));
                 }
                 if self.osk_layer == 1 {
                     self.osk_layer = 0; // capitals are for one letter
                 }
             }
             OskAct::Ctrl(code) => self.osk_out.extend([(SC_CTRL, false, true), (code, false, true), (code, false, false), (SC_CTRL, false, false)]),
-            OskAct::Ext(code) => self.osk_out.extend([(code, true, true), (code, true, false)]),
+            OskAct::Ext(code) => {
+                self.osk_out.push((code, true, true));
+                self.osk_up.push((code, true, false));
+            }
         }
         if !matches!(key.act, OskAct::Key(..) | OskAct::Ctrl(..) | OskAct::Ext(..)) {
             self.osk_lit = None; // the layer has changed under it
@@ -608,6 +750,7 @@ impl Wm {
     fn lose_focus(&mut self, id: Id) {
         if let Some(w) = self.win_mut(id) {
             w.keys = [false; 256]; // keys do not stay held across a focus change
+            w.key_latch = [false; 256];
             w.mb = 0;
         }
         self.damage_window(id);
@@ -718,6 +861,7 @@ impl Wm {
             tty,
             owner,
             keys: [false; 256],
+            key_latch: [false; 256],
             mx: 0,
             my: 0,
             mb: 0,
@@ -1153,6 +1297,9 @@ impl Wm {
                 }
             }
         });
+        if let Some(m) = &mut self.mirror {
+            m.dirty = union(m.dirty, (x0, y0, x1, y1));
+        }
         let rect = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         gfx::show(&shadow, self.sw as usize, rect, self.scale as usize, &mut self.line);
         self.shadow = shadow;
@@ -1386,6 +1533,9 @@ impl Wm {
     fn key_to_app(&mut self, id: Id, code: i32, down: bool, alt: bool, chars: Option<&[u8]>) {
         let Some(w) = self.win_mut(id) else { return };
         w.keys[(code & 0xFF) as usize] = down;
+        if down {
+            w.key_latch[(code & 0xFF) as usize] = true;
+        }
         if let Some(chars) = chars.filter(|_| down && !alt) {
             console::tty_input(w.tty, chars);
         }
@@ -1484,7 +1634,20 @@ impl Wm {
         self.damage_all();
     }
 
+    /// The finger has left the on-screen keyboard: its key goes up.
+    fn osk_release(&mut self) {
+        self.osk_held = false;
+        self.osk_lit = None;
+        let up = core::mem::take(&mut self.osk_up);
+        self.osk_out.extend(up);
+        self.damage(0, self.osk_y(), self.sw, OSK_H);
+    }
+
     fn pointer_full(&mut self, buttons: i32, pressed: i32, released: i32) {
+        if self.osk_held && buttons & 1 == 0 {
+            // also when the keyboard went away meanwhile
+            return self.osk_release();
+        }
         if self.osk_shown() {
             let (mx, my) = (self.mouse_x, self.mouse_y);
             if pressed & 1 != 0 && my >= self.osk_y() && my < self.osk_y() + OSK_H {
@@ -1493,13 +1656,7 @@ impl Wm {
                 return;
             }
             if self.osk_held {
-                // until it is lifted, the pointer belongs to the keyboard
-                if buttons & 1 == 0 {
-                    self.osk_held = false;
-                    self.osk_lit = None;
-                    self.damage(0, self.osk_y(), self.sw, OSK_H);
-                }
-                return;
+                return; // until it is lifted, the pointer belongs to the keyboard
             }
         }
         if self.overview {
@@ -1816,7 +1973,8 @@ pub fn app_key(name: &[u8]) -> Result<Option<bool>, GfxError> {
             0x1C => 0x9C, // keypad enter
             _ => code,
         };
-        Ok(Some(w.keys[code] || w.keys[also]))
+        let pressed = core::mem::take(&mut w.key_latch[code]) | core::mem::take(&mut w.key_latch[also]);
+        Ok(Some(w.keys[code] || w.keys[also] || pressed))
     })
 }
 
