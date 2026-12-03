@@ -21,7 +21,7 @@ from gui_test import Monitor, Pointer, Screen  # noqa: E402
 PROMPT = boot_test.PROMPT
 # phone-sized where the machine's display can be that narrow
 W, H = (360, 800) if os.environ.get("TOMOS_ARCH") == "aarch64" else (800, 600)
-BAR_H, ROW, ROWS = 28, 40, 5
+BAR_H, ROW, ROWS = 28, 40, 6
 TOP = H - BAR_H - (ROWS * ROW + 8) + 4   # of the first row of keys
 WHITE, PANEL, MARK = 0xFFFFFF, 0xDDE8E6, 0x1E2B2E
 LETTERS = ["1234567890", "qwertyuiop", "asdfghjkl-"]
@@ -38,7 +38,8 @@ def key(name):
     if name in "zxcvbnm":
         return at(3 + "zxcvbnm".index(name) * 2 + 1, 3)
     halves, row = {"shift": (1.5, 3), "back": (18.5, 3), "signs": (1.5, 4), "stop": (4.5, 4), "/": (7, 4),
-                   "space": (10.5, 4), ".": (14, 4), "enter": (17.5, 4)}[name]
+                   "space": (10.5, 4), ".": (14, 4), "enter": (17.5, 4),
+                   "left": (2.5, 5), "up": (7.5, 5), "down": (12.5, 5), "right": (17.5, 5)}[name]
     return at(halves, row)
 
 
@@ -93,7 +94,19 @@ def main():
             tap("signs", "space", "x", "back", "enter")
             vm.expect("echo: Hi! ")
             vm.expect(PROMPT)
-        step("shift gives one capital, the signs layer a sign, <- deletes", capital_and_sign)
+        step("shift gives one capital, the signs layer a sign, del deletes", capital_and_sign)
+
+        def arrows():
+            tap("h", "i", "left", "x", "enter")
+            vm.expect("echo: hxi")
+            vm.expect(PROMPT)
+            tap("up", "up", "down", "enter")
+            vm.expect("echo: hxi")
+            vm.expect(PROMPT)
+            tap("up", "right", "left", "back", "enter")
+            vm.expect("echo: hi")
+            vm.expect(PROMPT)
+        step("the arrows move in the line and go through the lines typed before", arrows)
 
         def home_bar():
             vm.command('/lua tomos.write_file("apps/green/main.lua", "gfx.mode(\'green\') '

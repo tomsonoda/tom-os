@@ -154,7 +154,8 @@ struct Window {
 // does (shift, the input method) works the same.
 
 const OSK_ROW: i32 = 40;
-const OSK_H: i32 = 5 * OSK_ROW + 8;
+const OSK_ROWS: usize = 6;
+const OSK_H: i32 = OSK_ROWS as i32 * OSK_ROW + 8;
 const SC_SHIFT: u8 = 0x2A;
 const SC_CTRL: u8 = 0x1D;
 const SC_C: u8 = 0x2E;
@@ -165,6 +166,8 @@ enum OskAct {
     Key(u8, bool),
     /// presses it with Ctrl held (Ctrl-C: stop)
     Ctrl(u8),
+    /// presses a key that has an E0 prefix on a PC keyboard (the arrows)
+    Ext(u8),
     /// capitals and back
     Shift,
     /// signs and back
@@ -179,8 +182,10 @@ struct OskKey {
     halves: i32,
 }
 
-/// The five rows of a layer: 0 letters, 1 capitals, 2 signs.
-fn osk_rows(layer: i32) -> [Vec<OskKey>; 5] {
+/// The rows of a layer: 0 letters, 1 capitals, 2 signs. The last row,
+/// the arrows, is the same in all: they move the cursor in a line and go
+/// through the lines typed before.
+fn osk_rows(layer: i32) -> [Vec<OskKey>; OSK_ROWS] {
     // one key per character of `labels`, with the scancodes `codes`
     let keys = |labels: &'static str, codes: &[u8], shift: &[bool]| -> Vec<OskKey> {
         (0..labels.len())
@@ -192,9 +197,10 @@ fn osk_rows(layer: i32) -> [Vec<OskKey>; 5] {
     let (digits, top, middle, bottom) = (run(0x02, 10), run(0x10, 10), run(0x1E, 9), run(0x2C, 7));
     let space = wide("", OskAct::Key(0x39, false), 8);
     let enter = wide("enter", OskAct::Key(0x1C, false), 5);
-    let back = wide("<-", OskAct::Key(0x0E, false), 3);
+    let back = wide("del", OskAct::Key(0x0E, false), 3);
     let shift = wide("shift", OskAct::Shift, 3);
-    let mut rows = [keys("1234567890", &digits, &[false]), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let arrows = [("←", 0x4B), ("↑", 0x48), ("↓", 0x50), ("→", 0x4D)].map(|(label, code)| wide(label, OskAct::Ext(code), 5));
+    let mut rows = [keys("1234567890", &digits, &[false]), Vec::new(), Vec::new(), Vec::new(), Vec::new(), arrows.into()];
     match layer {
         2 => {
             rows[1] = keys("!@#$%^&*()", &digits, &[true]);
@@ -229,7 +235,7 @@ struct Wm {
     /// the pointer went down on it, and the key shown as pressed
     osk: bool,
     osk_layer: i32,
-    osk_out: Vec<(u8, bool)>,
+    osk_out: Vec<(u8, bool, bool)>,
     osk_held: bool,
     osk_lit: Option<(i32, i32)>,
     /// composed image at 1/scale size, copied to the framebuffer
@@ -461,13 +467,15 @@ impl Wm {
             let on = match key.act {
                 OskAct::Shift => self.osk_layer == 1,
                 OskAct::Signs => self.osk_layer == 2,
-                OskAct::Key(..) | OskAct::Ctrl(..) => false,
+                OskAct::Key(..) | OskAct::Ctrl(..) | OskAct::Ext(..) => false,
             };
             let lit = self.osk_lit == Some((r, i));
             let color = if lit { COL_BAR_DIM } else if on { COL_ACCENT } else { 0xFFFFFF };
             s.round(x + 2, y + 3, w - 4, OSK_ROW - 6, 6, color);
             let text = if on || lit { 0xFFFFFF } else { COL_BAR_TEXT };
-            text_at(s, x + (w - key.label.len() as i32 * CELL_W) / 2, y + (OSK_ROW - CELL_H) / 2, key.label, text);
+            // (a sign outside ASCII, like an arrow, is two cells wide)
+            let cells: i32 = key.label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            text_at(s, x + (w - cells * CELL_W) / 2, y + (OSK_ROW - CELL_H) / 2, key.label, text);
         }
     }
 
@@ -481,19 +489,20 @@ impl Wm {
             OskAct::Signs => self.osk_layer = if self.osk_layer == 2 { 0 } else { 2 },
             OskAct::Key(code, shift) => {
                 if shift {
-                    self.osk_out.push((SC_SHIFT, true));
+                    self.osk_out.push((SC_SHIFT, false, true));
                 }
-                self.osk_out.extend([(code, true), (code, false)]);
+                self.osk_out.extend([(code, false, true), (code, false, false)]);
                 if shift {
-                    self.osk_out.push((SC_SHIFT, false));
+                    self.osk_out.push((SC_SHIFT, false, false));
                 }
                 if self.osk_layer == 1 {
                     self.osk_layer = 0; // capitals are for one letter
                 }
             }
-            OskAct::Ctrl(code) => self.osk_out.extend([(SC_CTRL, true), (code, true), (code, false), (SC_CTRL, false)]),
+            OskAct::Ctrl(code) => self.osk_out.extend([(SC_CTRL, false, true), (code, false, true), (code, false, false), (SC_CTRL, false, false)]),
+            OskAct::Ext(code) => self.osk_out.extend([(code, true, true), (code, true, false)]),
         }
-        if !matches!(key.act, OskAct::Key(..) | OskAct::Ctrl(..)) {
+        if !matches!(key.act, OskAct::Key(..) | OskAct::Ctrl(..) | OskAct::Ext(..)) {
             self.osk_lit = None; // the layer has changed under it
         }
         self.damage(0, self.osk_y(), self.sw, OSK_H);
@@ -1871,8 +1880,8 @@ pub fn mouse(dx: i32, dy: i32, buttons: i32) {
 /// Passes on the key presses the on-screen keyboard has made (not while
 /// the state is held: they come back here as keys).
 fn osk_type() {
-    for (code, down) in WM.with(|wm| core::mem::take(&mut wm.osk_out)) {
-        console::key(code, false, down);
+    for (code, extended, down) in WM.with(|wm| core::mem::take(&mut wm.osk_out)) {
+        console::key(code, extended, down);
     }
 }
 
