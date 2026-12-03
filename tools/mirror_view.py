@@ -171,7 +171,8 @@ def main():
     ap.add_argument("--phone", help="take datagrams from this address only")
     ap.add_argument("--bind", default="127.0.0.1", help="address of the page (default: this computer only)")
     ap.add_argument("--http", type=int, default=8090, help="port of the page")
-    ap.add_argument("--udp", type=int, default=PORT, help=argparse.SUPPRESS)
+    ap.add_argument("--udp", type=int, default=PORT, help="UDP port for the phone's datagrams (default %d; "
+                    "another one is given on the phone as /mirror <ip>:<port>)" % PORT)
     ap.add_argument("--no-browser", action="store_true", help="do not open the page")
     args = ap.parse_args()
 

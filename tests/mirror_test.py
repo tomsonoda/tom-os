@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Mirroring test: /mirror sends the screen and the finger to a viewer
 (tools/mirror_view.py's Screen, fed here directly) on the host, which QEMU's
-user networking reaches as 10.0.2.2. A screen 720 wide is sent at half size.
+user networking reaches as 10.0.2.2. A screen 720 or more wide is sent at half size.
 
     make ARCH=aarch64 && TOMOS_ARCH=aarch64 python3 tests/mirror_test.py
 """
@@ -22,7 +22,8 @@ import mirror_view  # noqa: E402
 from gui_test import Monitor, Pointer, Screen  # noqa: E402
 
 PROMPT = boot_test.PROMPT
-W, H = 720, 1280
+# wide enough to be sent at half size, where the machine's display can be that size
+W, H = (720, 1280) if os.environ.get("TOMOS_ARCH") == "aarch64" else (800, 600)
 GREEN = 0x205020
 
 
@@ -36,8 +37,9 @@ def main():
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
     # QEMU's user networking delivers datagrams for 10.0.2.2 to this
-    # computer's 127.0.0.1
-    udp.bind(("127.0.0.1", mirror_view.PORT))
+    # computer's 127.0.0.1 (a port of our own: a viewer may be running)
+    udp.bind(("127.0.0.1", 0))
+    udp_port = udp.getsockname()[1]
 
     def receive():
         while True:
@@ -78,7 +80,7 @@ def main():
         step("boots", boot)
 
         def start():
-            vm.command("/mirror 10.0.2.2", "showing this screen on 10.0.2.2", PROMPT)
+            vm.command("/mirror 10.0.2.2:%d" % udp_port, "showing this screen on 10.0.2.2", PROMPT)
         step("/mirror starts sending", start)
 
         def whole():

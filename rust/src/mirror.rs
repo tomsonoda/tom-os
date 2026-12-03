@@ -20,16 +20,16 @@ const EVERY_MS: u64 = 10;
 /// all rows are sent again within about this time, changed or not
 const ROUND_MS: u64 = 3000;
 
-/// Where to, and how many kilobytes a second; None: off.
-static TARGET: KCell<Option<(u32, u32)>> = KCell::new(None);
+/// Where to (address, port), and how many kilobytes a second; None: off.
+static TARGET: KCell<Option<(u32, u16, u32)>> = KCell::new(None);
 static RUNNING: KCell<bool> = KCell::new(false);
 
 pub fn command(arg: &str) {
     let arg = arg.trim();
     if arg.is_empty() {
         match TARGET.with(|t| *t) {
-            Some((ip, rate)) => kprint!("showing this screen on {} ({rate} KB/s at most)\n", net::fmt_ip(ip)),
-            None => kprint!("usage: /mirror <ip of the computer> [KB/s]  |  /mirror off\n"),
+            Some((ip, port, rate)) => kprint!("showing this screen on {}:{port} ({rate} KB/s at most)\n", net::fmt_ip(ip)),
+            None => kprint!("usage: /mirror <ip of the computer>[:port] [KB/s]  |  /mirror off\n"),
         }
         return;
     }
@@ -43,17 +43,20 @@ pub fn command(arg: &str) {
         return;
     }
     let mut words = arg.split_whitespace();
-    let ip = words.next().and_then(net::parse_ip);
+    let (host, port) = match words.next().unwrap_or("").split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|&p| p != 0)),
+        None => (arg.split_whitespace().next().unwrap_or(""), Some(PORT)),
+    };
     let rate = words.next().map_or(Some(RATE), |w| w.parse::<u32>().ok().filter(|&r| (50..=20000).contains(&r)));
-    let (Some(ip), Some(rate)) = (ip, rate) else {
-        kprint!("usage: /mirror <ip of the computer> [KB/s, 50..20000]  |  /mirror off\n");
+    let (Some(ip), Some(port), Some(rate)) = (net::parse_ip(host), port, rate) else {
+        kprint!("usage: /mirror <ip of the computer>[:port] [KB/s, 50..20000]  |  /mirror off\n");
         return;
     };
     if let Err(e) = net::resolve(ip) {
         kprint!("{} cannot be reached: {}\n", net::fmt_ip(ip), e.text());
         return;
     }
-    TARGET.with(|t| *t = Some((ip, rate)));
+    TARGET.with(|t| *t = Some((ip, port, rate)));
     if !RUNNING.with(|r| core::mem::replace(r, true)) {
         wm::mirror(true);
         if sched::spawn(Box::new(pump), sched::tty()).is_none() {
@@ -70,10 +73,10 @@ pub fn command(arg: &str) {
 fn pump() {
     // rows of the slow round per look, so that a round takes ROUND_MS
     let rows = |height: i32| (height as u64 * EVERY_MS / ROUND_MS).max(1) as i32;
-    while let Some((ip, rate)) = TARGET.with(|t| *t) {
+    while let Some((ip, port, rate)) = TARGET.with(|t| *t) {
         let budget = (rate as u64 * 1024 * EVERY_MS / 1000) as usize;
         for p in wm::mirror_packets(budget, rows(1200)) {
-            net::udp_send_from(PORT, ip, PORT, &p);
+            net::udp_send_from(PORT, ip, port, &p);
         }
         sched::sleep_ms(EVERY_MS);
     }
