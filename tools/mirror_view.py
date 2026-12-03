@@ -7,7 +7,8 @@ Here:
     python3 tools/mirror_view.py [--phone <the phone's IP>]
 
 then open http://localhost:8090 (it opens by itself); F or a double click
-makes it fill the screen.
+makes it fill the screen. Over the USB cable this computer is 10.0.2.2 and
+the phone 10.0.2.15: /mirror 10.0.2.2 there, --phone 10.0.2.15 here.
 
 The phone sends datagrams to UDP port 7850 (see "mirroring" in
 rust/src/wm.rs): rows of its screen in RGB565 runs, and where the finger
@@ -179,7 +180,11 @@ def main():
     screen = Screen()
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-    udp.bind(("0.0.0.0", args.udp))
+    try:
+        udp.bind(("0.0.0.0", args.udp))
+    except OSError as e:
+        sys.exit("UDP port %d is in use (%s): is a viewer running already? Stop it with Ctrl+C there, "
+                 "or use another port with --udp and /mirror <ip>:<port> on the phone" % (args.udp, e.strerror))
 
     def receive():
         while True:

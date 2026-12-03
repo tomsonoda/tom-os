@@ -41,9 +41,13 @@ def main():
     udp.bind(("127.0.0.1", 0))
     udp_port = udp.getsockname()[1]
 
+    received = [0]
+
     def receive():
         while True:
-            view.take(udp.recvfrom(2048)[0])
+            data = udp.recvfrom(2048)[0]
+            received[0] += len(data)
+            view.take(data)
     threading.Thread(target=receive, daemon=True).start()
 
     tmpdir = tempfile.mkdtemp(prefix="tomos-mirror-")
@@ -110,6 +114,16 @@ def main():
             scr.wait_pixel(W // 2, 200, GREEN, "the app")
             wait(lambda: close(mirrored(W // 2, 200), GREEN), "the app on the viewer", 5)
         step("changes reach the viewer", changes)
+
+        def unchanged():
+            # the app draws all of its window every frame, the same
+            time.sleep(4)
+            before = received[0]
+            time.sleep(2)
+            rate = (received[0] - before) / 2
+            # what goes is the slow round of all rows: a few KB a second
+            assert rate < 30000, "%d bytes a second for a screen that does not change" % rate
+        step("a screen drawn again unchanged sends little", unchanged)
 
         def off():
             vm.command("/mirror off", "mirroring stopped")
