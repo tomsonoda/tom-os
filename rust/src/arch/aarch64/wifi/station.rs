@@ -508,6 +508,11 @@ impl Station {
         Some((l.ip, l.mask, l.router))
     }
 
+    /// The name server it was given.
+    pub fn dns(&self) -> Option<u32> {
+        Some(self.link.as_ref()?.dhcp.lease()?.dns).filter(|&d| d != 0)
+    }
+
     pub fn send(&mut self, frame: &[u8]) {
         if self.link.as_ref().is_some_and(|l| l.lost.is_none()) {
             self.radio.send(frame);

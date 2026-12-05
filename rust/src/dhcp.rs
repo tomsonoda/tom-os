@@ -110,6 +110,8 @@ pub struct Lease {
     pub ip: u32,
     pub mask: u32,
     pub router: u32,
+    /// the first name server it gave, if any
+    pub dns: u32,
     server: u32,
     seconds: u32,
 }
@@ -189,7 +191,7 @@ impl Client {
         out.extend_from_slice(options);
         out.extend_from_slice(&[12, 6]);
         out.extend_from_slice(b"tom-os");
-        out.extend_from_slice(&[55, 3, 1, 3, 51, 255]);
+        out.extend_from_slice(&[55, 4, 1, 3, 6, 51, 255]);
         out.resize(out.len().max(HEAD + 300), 0);
         finish(&mut out);
         out
@@ -212,6 +214,7 @@ impl Client {
             ip: word(&m[16..]).unwrap_or(0),
             mask: value(1).unwrap_or(0xFFFF_FF00),
             router: value(3).unwrap_or(0),
+            dns: value(6).unwrap_or(0),
             server: value(54).unwrap_or(0),
             seconds: value(51).unwrap_or(3600).max(60),
         };

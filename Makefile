@@ -48,6 +48,9 @@ endif
 endif
 
 BUILD := build
+# The day of the build (seconds since 1970): the earliest the time can be,
+# for checking TLS certificates on a machine without a clock (http.rs).
+export TOMOS_BUILT := $(shell python3 -c 'import time; print(int(time.time()) // 86400 * 86400)')
 # The kernel: rust/ and third_party/remedy-lua (the Lua interpreter), built
 # by cargo into one static library, plus the boot code.
 RUST_SRCS := $(shell find rust/src third_party/remedy-lua/src rust/assets -type f) rust/Cargo.toml \
@@ -218,6 +221,13 @@ test-host:
 	cd rust && rustc --edition 2024 --test -O ../tests/host/main.rs -o ../$(BUILD)/host_test
 	$(BUILD)/host_test
 
+# The same, and the tests that need the internet and OpenSSL 3.5 or later
+# (TLS against api.anthropic.com and against openssl s_server).
+test-host-online:
+	@mkdir -p $(BUILD)
+	cd rust && rustc --edition 2024 --test -O ../tests/host/main.rs -o ../$(BUILD)/host_test
+	$(BUILD)/host_test --include-ignored
+
 # The ARM version has no sound driver yet, so there is no sound test for it.
 test: $(KERNEL)
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/boot_test.py
@@ -264,4 +274,4 @@ clean:
 # (for what depends on settings as well as on files)
 FORCE:
 
-.PHONY: FORCE phone phone-debug web run-web test-web all run run-gui run-vga test test-host iso run-iso test-iso clean
+.PHONY: FORCE phone phone-debug web run-web test-web all run run-gui run-vga test test-host test-host-online iso run-iso test-iso clean

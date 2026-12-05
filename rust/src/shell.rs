@@ -46,6 +46,9 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
                  network (python3 tools/mirror_view.py there); /mirror off
   /set llm <ip:port> | model <name> | path <url path>
                  change which LLM server and model are used
+  /set llm anthropic, /set key <sk-ant-...>
+                 call Claude directly over TLS, with this API key
+                 (kept on this device, unencrypted); /set key off
   /reboot, /halt
 ";
 
@@ -96,7 +99,16 @@ fn cmd_info() {
     };
     kprint!("sound  : {sound}\n");
     let get = |key| lossy(&agent::setting(key));
-    kprint!("llm    : http://{}{}  model={}\n", get("llm"), get("path"), get("model"));
+    if agent::direct() {
+        kprint!(
+            "llm    : https://{}/v1/messages  model={}  key={}\n         TLS 1.3, X25519MLKEM768, ChaCha20-Poly1305, RSA certificates\n",
+            crate::claude::HOST,
+            get("model"),
+            agent::key_shown()
+        );
+    } else {
+        kprint!("llm    : http://{}{}  model={}\n", get("llm"), get("path"), get("model"));
+    }
 }
 
 fn cmd_display(arg: &str) {
@@ -375,12 +387,32 @@ fn command(line: &[u8]) {
             console(b"conversation cleared\n");
         }
         "/set" => match arg.split_once(' ').map(|(key, value)| (key, value.trim())) {
+            Some(("key", "off")) => {
+                agent::set("key", b"");
+                match store::erase("key") {
+                    Ok(()) => console(b"API key removed\n"),
+                    Err(e) => kprint!("API key removed; the stored copy could not be overwritten: {e}\n"),
+                }
+            }
             Some((key, value)) if agent::set(key, value.as_bytes()) => {
                 store::set(key, Some(value.as_bytes()));
-                kprint!("{key} = {}\n", lossy(&agent::setting(key)));
+                if key == "key" {
+                    let saved = if store::kept() { " (saved on this device, unencrypted)" } else { "" };
+                    kprint!("key = {}{saved}\n", agent::key_shown());
+                } else {
+                    kprint!("{key} = {}\n", lossy(&agent::setting(key)));
+                }
+                if key == "llm" && agent::direct() {
+                    kprint!(
+                        "calling Claude directly (https://{}, ML-KEM + X25519, RSA certificates); key: {}\n",
+                        crate::claude::HOST,
+                        agent::key_shown()
+                    );
+                }
             }
-            Some(("llm", value)) => kprint!("not an address: '{value}' (expected IP:port, such as 192.168.1.10:8080)\n"),
-            _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
+            Some(("llm", value)) => kprint!("not an address: '{value}' (expected IP:port, such as 192.168.1.10:8080, or anthropic)\n"),
+            Some(("key", _)) => console(b"not an API key (it starts with sk-ant-)\n"),
+            _ => console(b"usage: /set llm <ip:port> | /set llm anthropic | /set key <sk-ant-...> | /set model <name> | /set path <url path>\n"),
         },
         "/info" => cmd_info(),
         "/wifi" => crate::arch::wifi(arg),

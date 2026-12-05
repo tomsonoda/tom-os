@@ -30,6 +30,8 @@ pub enum NetError {
     NoDevice,
     Protocol,
     Busy,
+    /// what TLS found wrong
+    Tls(&'static str),
 }
 
 impl NetError {
@@ -41,6 +43,7 @@ impl NetError {
             NetError::NoDevice => "no network device",
             NetError::Protocol => "protocol error",
             NetError::Busy => "the network is busy with another request",
+            NetError::Tls(why) => why,
         }
     }
 }
@@ -58,6 +61,10 @@ pub trait Card {
     fn receive_done(&mut self) {}
     /// Our address, mask and router on it, if it finds them out itself.
     fn lease(&self) -> Option<(u32, u32, u32)> {
+        None
+    }
+    /// The name server its network gave, if it finds that out itself.
+    fn dns(&self) -> Option<u32> {
         None
     }
     /// May a debugger be at its other end? (A cable; see `arch`.)
@@ -148,6 +155,9 @@ pub fn parse_ip(s: &str) -> Option<u32> {
 /// The one port datagrams are taken at (share.rs); none if 0.
 struct Udp {
     port: u16,
+    /// one address outside our networks that may be talked to (a name
+    /// server), or 0
+    peer: u32,
     /// from where (address and port), and what
     arrived: VecDeque<(u32, u16, Vec<u8>)>,
 }
@@ -174,7 +184,7 @@ pub(crate) static NET: KCell<Net> = KCell::new(Net {
     ident: 0,
     frame: Vec::new(),
     tcp: Tcp::new(),
-    udp: Udp { port: 0, arrived: VecDeque::new() },
+    udp: Udp { port: 0, peer: 0, arrived: VecDeque::new() },
 });
 
 impl Net {
@@ -336,7 +346,8 @@ impl Net {
     fn udp_input(&mut self, at: usize, from: u32, to: u32, p: &[u8]) {
         if self.udp.port != 0 && p.len() >= 8 && get16(&p[2..]) == self.udp.port {
             let len = get16(&p[4..]) as usize;
-            let near = self.ports.get(at).is_some_and(|q| q.ip != 0 && from != q.ip && (from ^ q.ip) & q.mask == 0);
+            let near = self.ports.get(at).is_some_and(|q| q.ip != 0 && from != q.ip && (from ^ q.ip) & q.mask == 0)
+                || (from == self.udp.peer && from != 0);
             let whole = (8..=p.len()).contains(&len);
             // (no checksum is allowed, but ours always have one)
             if near && whole && get16(&p[6..]) != 0 && fold(sum(pseudo_udp(from, to, len), &p[..len])) == 0 && self.udp.arrived.len() < UDP_QUEUE {
@@ -383,8 +394,8 @@ impl Net {
             h
         };
         if dst != u32::MAX {
-            // (only to our own networks)
-            if self.ports.iter().any(|p| p.ip != 0 && (dst ^ p.ip) & p.mask == 0) {
+            // (only to our own networks, and the one peer)
+            if self.ports.iter().any(|p| p.ip != 0 && (dst ^ p.ip) & p.mask == 0) || (dst == self.udp.peer && dst != 0) {
                 let h = head(self.source(dst), dst);
                 let _ = self.ip_send(dst, PROTO_UDP, &h, data);
             }
@@ -444,14 +455,14 @@ pub fn udp_open(port: u16) -> bool {
     NET.with(|n| {
         let free = n.udp.port == 0;
         if free {
-            n.udp = Udp { port, arrived: VecDeque::new() };
+            n.udp = Udp { port, peer: 0, arrived: VecDeque::new() };
         }
         free
     })
 }
 
 pub fn udp_close() {
-    NET.with(|n| n.udp = Udp { port: 0, arrived: VecDeque::new() });
+    NET.with(|n| n.udp = Udp { port: 0, peer: 0, arrived: VecDeque::new() });
 }
 
 /// The next datagram: from where (address and port), and what.
@@ -469,8 +480,33 @@ pub fn udp_send_from(from: u16, dst: u32, port: u16, data: &[u8]) {
     NET.with(|n| n.udp_send_from(from, dst, port, data))
 }
 
+/// Lets datagrams go to and come from `peer`, outside our networks, at the
+/// open port (until it is closed).
+pub fn udp_peer(peer: u32) {
+    NET.with(|n| n.udp.peer = peer)
+}
+
 pub fn up() -> bool {
     NET.with(|n| n.up())
+}
+
+/// Name servers to ask, the likeliest first: the one the network gave,
+/// the router (which often is one), and QEMU's.
+pub fn name_servers() -> Vec<u32> {
+    NET.with(|n| {
+        let mut out = Vec::new();
+        if let Some(p) = n.ports.last() {
+            out.extend(p.card.dns());
+            if p.router != 0 {
+                out.push(p.router);
+            }
+            if p.ip & 0xFFFF_FF00 == 0x0A00_0200 {
+                out.push(0x0A00_0203); // 10.0.2.3
+            }
+        }
+        out.dedup();
+        out
+    })
 }
 
 /// Every card: what it is and how it is doing, its hardware address and our
