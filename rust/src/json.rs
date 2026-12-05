@@ -237,3 +237,39 @@ pub fn field(out: &mut Vec<u8>, key: &str, value: &[u8]) {
     out.push(b':');
     quote(out, value);
 }
+
+/// Appends `v` as JSON.
+pub fn write(out: &mut Vec<u8>, v: &Json) {
+    match v {
+        Json::Null => out.extend_from_slice(b"null"),
+        Json::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Json::Num(n) if (*n as i64) as f64 == *n && *n > -1e15 && *n < 1e15 => {
+            out.extend_from_slice(alloc::format!("{}", *n as i64).as_bytes())
+        }
+        Json::Num(n) if n.is_finite() => out.extend_from_slice(alloc::format!("{n}").as_bytes()),
+        Json::Num(_) => out.extend_from_slice(b"null"),
+        Json::Str(s) => quote(out, s),
+        Json::Arr(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write(out, item);
+            }
+            out.push(b']');
+        }
+        Json::Obj(members) => {
+            out.push(b'{');
+            for (i, (k, item)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                quote(out, k);
+                out.push(b':');
+                write(out, item);
+            }
+            out.push(b'}');
+        }
+    }
+}

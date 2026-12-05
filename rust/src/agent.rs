@@ -12,7 +12,7 @@ use crate::rt::{KCell, console, lossy, plain_line, ui};
 use crate::vault::{self, Access};
 use crate::apps::{self, Started};
 use crate::arch::llm;
-use crate::{cpu, fs, http, kprint, mem, net, run, tcp, wm};
+use crate::{claude, cpu, fs, http, kprint, mem, net, run, tcp, wm};
 
 const MAX_STEPS: usize = 24;
 const TOOL_RESULT_MAX: usize = 12000;
@@ -23,18 +23,21 @@ const CONVERT_PROMPT: &str = include_str!("prompts/convert.txt");
 
 // ----------------------------------------------------------- conversation
 
-struct ToolCall {
-    id: Vec<u8>,
-    name: Vec<u8>,
-    args: Vec<u8>,
+pub(crate) struct ToolCall {
+    pub id: Vec<u8>,
+    pub name: Vec<u8>,
+    pub args: Vec<u8>,
 }
 
-struct Message {
-    role: &'static str,
+pub(crate) struct Message {
+    pub role: &'static str,
     /// `None` for assistant messages that only call tools.
-    content: Option<Vec<u8>>,
-    calls: Vec<ToolCall>,
-    tool_call_id: Option<Vec<u8>>,
+    pub content: Option<Vec<u8>>,
+    pub calls: Vec<ToolCall>,
+    pub tool_call_id: Option<Vec<u8>>,
+    /// Claude's reply as it came (its content blocks, in JSON), to be sent
+    /// back unchanged; only when Claude is called directly (claude.rs)
+    pub raw: Option<Vec<u8>>,
 }
 
 /// Only the shell's thread uses the conversation; a turn takes it out of
@@ -55,12 +58,13 @@ pub fn reset() {
 // -------------------------------------------------------------- settings
 
 /// LLM connection settings: defaults, overridden by kernel arguments at
-/// boot and by the /set command at run time.
-const DEFAULTS: [(&str, &str); 3] = [("llm", "10.0.2.2:8080"), ("model", "default"), ("path", "/v1/chat/completions")];
+/// boot and by the /set command at run time. "key" is the Anthropic API key,
+/// for `llm` = "anthropic".
+const DEFAULTS: [(&str, &str); 4] = [("llm", "10.0.2.2:8080"), ("model", "default"), ("path", "/v1/chat/completions"), ("key", "")];
 
-static SETTINGS: KCell<Option<[Vec<u8>; 3]>> = KCell::new(None);
+static SETTINGS: KCell<Option<[Vec<u8>; 4]>> = KCell::new(None);
 
-fn with_settings<R>(f: impl FnOnce(&mut [Vec<u8>; 3]) -> R) -> R {
+fn with_settings<R>(f: impl FnOnce(&mut [Vec<u8>; 4]) -> R) -> R {
     SETTINGS.with(|s| {
         f(s.get_or_insert_with(|| {
             DEFAULTS.map(|(key, default)| mem::arg(key).filter(|v| !v.is_empty()).map_or(default.as_bytes().to_vec(), String::into_bytes))
@@ -75,16 +79,43 @@ pub fn setting(key: &str) -> Vec<u8> {
 }
 
 /// Changes a setting; false if the key or the value is not acceptable.
+/// An empty key removes the API key.
 pub fn set(key: &str, value: &[u8]) -> bool {
     let Some(i) = DEFAULTS.iter().position(|d| d.0 == key) else { return false };
-    if value.is_empty() || value.len() >= 128 {
-        return false;
+    let ok = match key {
+        "key" => value.is_empty() || (value.starts_with(b"sk-ant-") && value.len() < 256 && value.iter().all(u8::is_ascii_graphic)),
+        "llm" => !value.is_empty() && value.len() < 128 && (direct_name(value) || parse_endpoint(&lossy(value)).is_ok()),
+        _ => !value.is_empty() && value.len() < 128,
+    };
+    if ok {
+        with_settings(|values| values[i] = value.to_vec());
     }
-    if key == "llm" && parse_endpoint(&lossy(value)).is_err() {
-        return false;
+    ok
+}
+
+fn direct_name(v: &[u8]) -> bool {
+    v.eq_ignore_ascii_case(b"anthropic") || v.eq_ignore_ascii_case(claude::HOST.as_bytes())
+}
+
+/// Is Claude called directly (over TLS), not through a gateway?
+pub fn direct() -> bool {
+    direct_name(&setting("llm"))
+}
+
+/// The model asked for: "default" means Claude Opus 5.5 when calling
+/// Claude directly (a gateway picks its own).
+fn model() -> Vec<u8> {
+    let m = setting("model");
+    if direct() && m == b"default" { claude::DEFAULT_MODEL.as_bytes().to_vec() } else { m }
+}
+
+/// The API key as it may be shown: its start and its end.
+pub fn key_shown() -> String {
+    let k = setting("key");
+    if k.len() < 20 {
+        return String::from("(none: /set key sk-ant-...)");
     }
-    with_settings(|values| values[i] = value.to_vec());
-    true
+    format!("{}...{}", lossy(&k[..10]), lossy(&k[k.len() - 4..]))
 }
 
 /// The LLM server as (address, port, "ip:port" text), or an error message.
@@ -107,6 +138,15 @@ fn parse_endpoint(text: &str) -> Result<(u32, u16, String), String> {
 
 // ------------------------------------------------------------------- LLM
 
+fn system_prompt() -> String {
+    let mode = if wm::active() {
+        "\n\nGraphical mode is ON: gfx is available and apps run in windows."
+    } else {
+        "\n\nGraphical mode is OFF (text mode): gfx is not available."
+    };
+    format!("{SYSTEM_PROMPT}{mode}")
+}
+
 fn build_request(conv: &[Message], model: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(16 * 1024);
     b.push(b'{');
@@ -114,12 +154,7 @@ fn build_request(conv: &[Message], model: &[u8]) -> Vec<u8> {
     b.extend_from_slice(b",\"stream\":false,\"messages\":[{");
     json::field(&mut b, "role", b"system");
     b.push(b',');
-    let mode = if wm::active() {
-        "\n\nGraphical mode is ON: gfx is available and apps run in windows."
-    } else {
-        "\n\nGraphical mode is OFF (text mode): gfx is not available."
-    };
-    json::field(&mut b, "content", format!("{SYSTEM_PROMPT}{mode}").as_bytes());
+    json::field(&mut b, "content", system_prompt().as_bytes());
     b.push(b'}');
     for m in conv {
         b.extend_from_slice(b",{");
@@ -184,6 +219,12 @@ fn connected() -> bool {
 
 /// Calls the model with the conversation and appends its reply.
 fn llm_call(conv: &mut Vec<Message>) -> Result<(), String> {
+    if direct() {
+        let body = claude::request(&model(), "medium", system_prompt().as_bytes(), conv, Some(TOOLS_JSON));
+        let reply = claude::call(&setting("key"), &body, 600_000)?;
+        conv.push(reply);
+        return Ok(());
+    }
     let req = build_request(conv, &setting("model"));
     let (status, body) = chat(&req, 600_000)?;
     drop(req);
@@ -218,6 +259,7 @@ fn llm_call(conv: &mut Vec<Message>) -> Result<(), String> {
             })
             .collect(),
         tool_call_id: None,
+        raw: None,
     });
     Ok(())
 }
@@ -362,6 +404,12 @@ pub fn convert_kana(kana: &[u8], avoid: Option<&[u8]>) -> Result<Vec<u8>, String
         system.extend_from_slice(a);
         system.extend_from_slice(b" - reply with the next most likely different one.");
     }
+    if direct() {
+        let ask = [Message { role: "user", content: Some(kana.to_vec()), calls: Vec::new(), tool_call_id: None, raw: None }];
+        let body = claude::request(&model(), "low", &system, &ask, None);
+        let reply = claude::call(&setting("key"), &body, 60_000).map_err(|_| String::from("the LLM did not answer"))?;
+        return Ok(tidy_conversion(kana, &reply.content.unwrap_or_default()));
+    }
     let mut req = Vec::new();
     req.push(b'{');
     json::field(&mut req, "model", &setting("model"));
@@ -386,7 +434,11 @@ pub fn convert_kana(kana: &[u8], avoid: Option<&[u8]>) -> Result<Vec<u8>, String
         .and_then(Json::as_str)
         .filter(|_| status == 200)
         .ok_or_else(|| String::from("conversion failed"))?;
+    Ok(tidy_conversion(kana, text))
+}
 
+/// The conversion on one line, without surrounding blanks or quotes.
+fn tidy_conversion(kana: &[u8], text: &[u8]) -> Vec<u8> {
     // one line, without surrounding blanks or quotes
     let open = "「".as_bytes();
     let close = "」".as_bytes();
@@ -407,7 +459,7 @@ pub fn convert_kana(kana: &[u8], avoid: Option<&[u8]>) -> Result<Vec<u8>, String
     if t.ends_with(close) && !kana.windows(open.len()).any(|w| w == open) {
         t = &t[..t.len() - close.len()];
     }
-    Ok(t.to_vec())
+    t.to_vec()
 }
 
 // ------------------------------------------------------------------ turn
@@ -428,7 +480,7 @@ fn show_waiting() {
 
 fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
     let mark = conv.len();
-    conv.push(Message { role: "user", content: Some(user_text.to_vec()), calls: Vec::new(), tool_call_id: None });
+    conv.push(Message { role: "user", content: Some(user_text.to_vec()), calls: Vec::new(), tool_call_id: None, raw: None });
     crate::console::clear_break();
 
     for _ in 0..MAX_STEPS {
@@ -458,7 +510,7 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
         for k in 0..conv[at].calls.len() {
             let result = exec_tool(&conv[at].calls[k]);
             let id = conv[at].calls[k].id.clone();
-            conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id) });
+            conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id), raw: None });
         }
     }
     kprint!("{}[stopped after {MAX_STEPS} steps]\n{}", ui::ERROR, ui::END);

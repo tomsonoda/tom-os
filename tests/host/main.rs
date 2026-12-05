@@ -21,5 +21,19 @@ mod sha512;
 mod curve25519;
 #[path = "../../rust/src/cipher.rs"]
 mod cipher;
+#[path = "../../rust/src/keccak.rs"]
+mod keccak;
+#[path = "../../rust/src/mlkem.rs"]
+mod mlkem;
+#[path = "../../rust/src/rsa.rs"]
+mod rsa;
+#[path = "../../rust/src/x509.rs"]
+mod x509;
+#[path = "../../rust/src/roots.rs"]
+mod roots;
+#[path = "../../rust/src/tls.rs"]
+mod tls;
+#[path = "../../rust/src/dns.rs"]
+mod dns;
 #[path = "../../rust/src/vault.rs"]
 mod vault;

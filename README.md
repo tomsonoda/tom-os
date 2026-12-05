@@ -31,7 +31,7 @@ Runs under QEMU as a PC (x86-64) and as a 64-bit ARM machine (aarch64, QEMU's `v
 | Several apps running at once, kept apart from each other by the Lua runtime ([Apps from others](#apps-from-others)) | Isolation by the CPU (user mode); sending apps between devices |
 | Booting from an ISO (BIOS) | UEFI boot, installing to disk |
 | In-memory filesystem; kept across restarts on the Nothing Phone (3a) if chosen when building | Storage on other machines |
-| LLM access over plain HTTP | TLS, DNS |
+| LLM access over plain HTTP, and Claude directly over TLS 1.3 with post-quantum key exchange ([below](#claude-directly-without-a-computer)) | TLS to other servers, IPv6 |
 
 ## Requirements
 
@@ -187,7 +187,7 @@ tom-os calls the LLM over plain HTTP. The server is chosen with the kernel argum
 
 ### With Claude
 
-tom-os has no TLS, so a small gateway runs on the host. The API key stays on the host and never enters the VM.
+Through a small gateway on the host, the API key stays on the host and never enters the VM. (tom-os can also call Claude itself, with the key on the device: see the next section.)
 
 ```sh
 pip install anthropic
@@ -207,6 +207,25 @@ The default model is `claude-opus-5-5`. Change it with `--model` and `--effort`.
 The gateway prints a line when a request arrives, a progress line every 15 seconds while Claude is writing, and a line when the reply is sent. Writing a whole app can take a minute or two per reply; tom-os shows the seconds that have passed (`thinking... 42 s`). Pressing `Ctrl-C` cancels the request.
 
 The gateway streams Claude's reply and sends tom-os a space every few seconds while it waits, so a long reply never looks like a dead connection. If something fails, tom-os says at which step (connecting, sending the request, waiting for the reply) and the gateway prints the error from the Claude API.
+
+### Claude directly, without a computer
+
+tom-os can call the Messages API at `api.anthropic.com` itself, over TLS, so a phone on Wi-Fi (an iPhone's hotspot, for example) needs no computer:
+
+```
+/set llm anthropic
+/set key sk-ant-...        # an API key from console.anthropic.com
+```
+
+`/info` shows the settings (the key shortened); `/set llm 10.0.2.2:8080` goes back to a gateway and `/set key off` removes the key. Under QEMU the same works with user networking, which reaches the internet.
+
+What the connection uses, and nothing else (`rust/src/tls.rs`): TLS 1.3; the key exchange X25519MLKEM768, in which ML-KEM-768 (FIPS 203) is combined with X25519, so that what is recorded now cannot be decrypted by a quantum computer later, nor if one of the two turns out to be broken; ChaCha20-Poly1305; and the server's key and certificates in RSA, checked up to Google Trust Services' RSA roots (`rust/src/roots.rs`, written by `tools/make_roots.py`). Certificates on elliptic curves of 256 bits (P-256) are refused on purpose: in December 2026 the NSA, CISA and the ONCD advised moving off elliptic curves other than P-384 and P-521 after AI labs reported new results, and did not name RSA; api.anthropic.com offers both kinds, and tom-os asks for RSA. A server that cannot do this is refused rather than met halfway. All of it is written in this repository (`keccak.rs`, `mlkem.rs`, `rsa.rs`, `x509.rs`, `dns.rs`), and checked against OpenSSL by `make test-host`; `make test-host-online` also connects to api.anthropic.com and to `openssl s_server` (OpenSSL 3.5 or later).
+
+Things to know:
+
+- The key is kept in tom-os's settings. With storage (`make phone STORAGE=1`) it is saved on the phone, unencrypted, so anyone who can start their own software on the phone can read it. Use a key of its own with a low spending limit (Console -> Limits), and remove it with `/set key off`.
+- The phone has no clock. Certificates are then checked against the day the image was built: an expired one is still refused, but not one that is not valid yet.
+- Replies are streamed (server-sent events) and put together when complete; the model is `claude-opus-5-5` unless `/set model` names another, with adaptive thinking at medium effort.
 
 ### With a local LLM on the host
 
