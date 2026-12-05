@@ -25,6 +25,8 @@ mod cipher;
 mod keccak;
 #[path = "../../rust/src/mlkem.rs"]
 mod mlkem;
+#[path = "../../rust/src/mldsa.rs"]
+mod mldsa;
 #[path = "../../rust/src/rsa.rs"]
 mod rsa;
 #[path = "../../rust/src/x509.rs"]

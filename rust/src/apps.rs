@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use crate::console::{self, TtyId};
-use crate::curve25519::SigningKey;
+use crate::package::AppKey;
 use crate::package::{Facts, Origin, Package, Signer};
 use crate::rt::{KCell, plain, plain_line};
 use crate::sched::{self, ThreadId};
@@ -228,6 +228,7 @@ fn names_in(top: &[u8]) -> Vec<Vec<u8>> {
 pub fn overview() -> String {
     let mut out = String::new();
     let apps = names_in(b"apps/");
+    let own = own_public();
     for name in &apps {
         let (_, program) = folder(&[b"apps/", &name[..], b"/"].concat());
         let (_, data) = folder(&[b"data/", &name[..], b"/"].concat());
@@ -235,8 +236,9 @@ pub fn overview() -> String {
             None => String::from("made here"),
             Some(o) => {
                 let key = match o.signer() {
-                    Signer::Key(k) if own_public() == Some(k) => String::from(", this device's key"),
+                    Signer::Key(k) if own == Some(k) => String::from(", this device's key"),
                     Signer::Key(k) => format!(", key {}", crate::package::key_code(&k)),
+                    Signer::Old(k) => format!(", old Ed25519 key {}", crate::package::key_code(&k)),
                     _ => String::from(", not signed"),
                 };
                 format!("{} version {}{key}", if o.changed { "received, changed" } else { "received" }, o.version())
@@ -342,20 +344,22 @@ pub fn named(app: &[u8]) -> Option<Vec<u8>> {
 /// apps nor the model can read settings.
 const SIGNING: &str = "signing";
 
-/// This device's public signing key, if it has one yet.
+/// What this device's signing key is known by, if it has one yet.
 pub fn own_public() -> Option<[u8; 32]> {
     let seed: [u8; 32] = store::setting(SIGNING)?.try_into().ok()?;
-    Some(SigningKey::from_seed(&seed).public)
+    Some(AppKey::from_seed(&seed).id())
 }
 
-/// This device's signing key, made the first time it is needed.
-pub fn own_key() -> Result<SigningKey, String> {
+/// This device's signing key (ML-DSA-87 and Ed25519), made the first time
+/// it is needed. A seed kept by an older version, which made an Ed25519 key
+/// only, now makes both.
+pub fn own_key() -> Result<AppKey, String> {
     if let Some(seed) = store::setting(SIGNING).and_then(|s| <[u8; 32]>::try_from(s).ok()) {
-        return Ok(SigningKey::from_seed(&seed));
+        return Ok(AppKey::from_seed(&seed));
     }
     let seed = random::secret::<32>().ok_or("this machine has no source of random numbers for a key (see /info)")?;
     store::set(SIGNING, Some(&seed));
-    Ok(SigningKey::from_seed(&seed))
+    Ok(AppKey::from_seed(&seed))
 }
 
 /// The version number to pack an app of ours with: the one it was packed
@@ -432,14 +436,19 @@ pub fn read_package(file: &[u8]) -> Result<Package, String> {
 
 /// The app here that a package would update: one that came signed with the
 /// same key, under the name the package gives.
+/// (An app signed with an old Ed25519 key updates only one that came with
+/// the same old key.)
 pub fn updates(p: &Package) -> Option<(Vec<u8>, Origin)> {
-    let Signer::Key(key) = p.signer() else { return None };
-    fs::origins().into_iter().find(|(_, o)| o.signer() == Signer::Key(key) && o.facts.get(b"name") == p.facts.get(b"name"))
+    let signer = p.signer();
+    if !matches!(signer, Signer::Key(_) | Signer::Old(_)) {
+        return None;
+    }
+    fs::origins().into_iter().find(|(_, o)| o.signer() == signer && o.facts.get(b"name") == p.facts.get(b"name"))
 }
 
-/// The names of the apps here that came signed with this key.
-pub fn signed_by(key: &[u8; 32]) -> Vec<Vec<u8>> {
-    fs::origins().into_iter().filter(|(_, o)| o.signer() == Signer::Key(*key)).map(|(n, _)| n).collect()
+/// The names of the apps here that came signed with this key (Key or Old).
+pub fn signed_by(signer: Signer) -> Vec<Vec<u8>> {
+    fs::origins().into_iter().filter(|(_, o)| o.signer() == signer).map(|(n, _)| n).collect()
 }
 
 /// Puts a newer version in place of the program of app `name`; what the

@@ -7,8 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::curve25519::{x25519, x25519_public};
-use crate::pass::{Agreed, Incoming, Message, Offer, PIECE, PORT};
+use crate::pass::{self, Agreed, Asking, Incoming, Message, Offer, PIECE, PORT};
 use crate::rt::plain_line;
 use crate::sha256::sha256;
 use crate::{console, cpu, fs, kprint, net, random, sched};
@@ -52,7 +51,7 @@ struct Asker {
     /// where the ask came from: the same ask may come over more than one network (a cable and Wi-Fi)
     from: Vec<u32>,
     n: u64,
-    key: [u8; 32],
+    key: Vec<u8>,
     session: u64,
     agreed: Agreed,
     answer: Vec<u8>,
@@ -63,15 +62,14 @@ const ASKERS: usize = 32;
 /// new askers a second, at most (each costs a key agreement)
 const NEW_PER_SECOND: usize = 10;
 
-fn secret() -> Result<[u8; 32], String> {
+fn secret<const N: usize>() -> Result<[u8; N], String> {
     random::secret().ok_or_else(|| String::from("this machine has no source of random numbers for keys (see /info); pass the app on as a file instead"))
 }
 
 /// Offers a packed app until Ctrl-C, or for five minutes.
 pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
     let file = fs::read(path.as_bytes()).ok_or("not enough memory")?;
-    let ours_secret = secret()?;
-    let ours = x25519_public(&ours_secret);
+    let ours_secret = secret::<32>()?;
     let _open = Open::new()?;
     let offer = Offer { size: file.len(), digest: sha256(&file), name: name.to_vec(), author: author.to_vec() };
     let addresses: Vec<String> = net::cards().into_iter().filter(|c| c.2 != 0).map(|c| address(c.2)).collect();
@@ -91,7 +89,7 @@ pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
         while let Some((from, port, data)) = net::udp_take() {
             let answer = match Message::decode(&data) {
                 Some(Message::Ask(n, key)) => {
-                    if let Some(a) = askers.iter_mut().find(|a| (a.n, a.key) == (n, key)) {
+                    if let Some(a) = askers.iter_mut().find(|a| a.n == n && a.key == key) {
                         if !a.from.contains(&from) && a.from.len() < 4 {
                             a.from.push(from);
                         }
@@ -105,7 +103,8 @@ pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
                             continue;
                         }
                         let session = random::u64();
-                        let agreed = Agreed::new(&x25519(&ours_secret, &key), n, &key, session, &ours);
+                        let Ok(fresh) = secret::<32>() else { continue };
+                        let Some((ours, agreed)) = pass::answer(&key, n, session, &ours_secret, &fresh) else { continue };
                         let answer = Message::Offer(n, session, ours, agreed.seal_offer(&offer)).encode();
                         kprint!("{} asks for it; code: {}\n", address(from), agreed.code(&offer.digest));
                         if askers.len() == ASKERS {
@@ -139,7 +138,7 @@ pub fn send(path: &str, name: &[u8], author: &[u8]) -> Result<(), String> {
 /// An offer that was found, opened with what was agreed with its sender.
 struct Found {
     from: u32,
-    /// the sender's key: the same for everything one /send offers
+    /// the sender's X25519 key: the same for everything one /send offers
     key: [u8; 32],
     session: u64,
     agreed: Agreed,
@@ -148,10 +147,9 @@ struct Found {
 
 /// Looks for offers (from `only`, if given).
 fn look(only: Option<u32>) -> Result<Vec<Found>, String> {
-    let ours_secret = secret()?;
-    let ours = x25519_public(&ours_secret);
+    let asking = Asking::new(&secret::<96>()?);
     let number = random::u64();
-    let ask = Message::Ask(number, ours).encode();
+    let ask = Message::Ask(number, asking.key.clone()).encode();
     let start = cpu::time_ms();
     let (mut end, mut next) = (start + LOOK_FOR, start);
     let mut found: Vec<Found> = Vec::new();
@@ -162,14 +160,15 @@ fn look(only: Option<u32>) -> Result<Vec<Found>, String> {
             net::udp_send(only.unwrap_or(u32::MAX), PORT, &ask);
         }
         while let Some((from, port, data)) = net::udp_take() {
-            let Some(Message::Offer(n, session, key, sealed)) = Message::decode(&data) else { continue };
+            let Some(Message::Offer(n, session, offer_key, sealed)) = Message::decode(&data) else { continue };
+            let key: [u8; 32] = offer_key[offer_key.len() - 32..].try_into().unwrap();
             let new = n == number && port == PORT && only.is_none_or(|ip| ip == from) && !found.iter().any(|f| (f.from, f.session) == (from, session) || f.key == key);
             // (each costs a key agreement)
             if !new || found.len() >= OFFERS || tried >= 4 * OFFERS {
                 continue;
             }
             tried += 1;
-            let agreed = Agreed::new(&x25519(&ours_secret, &key), number, &ours, session, &key);
+            let Some(agreed) = asking.agree(number, session, &offer_key) else { continue };
             if let Some(offer) = agreed.open_offer(&sealed) {
                 found.push(Found { from, key, session, agreed, offer });
                 end = end.min(cpu::time_ms() + MORE);

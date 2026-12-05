@@ -6,11 +6,15 @@
 //! nothing can be pushed onto anybody. All are UDP datagrams to or from
 //! PORT.
 //!
-//! Each question carries a new X25519 public key, and each answer to it
-//! another; from the two, both sides make the same keys, with which the
-//! offer (name, author, size, SHA-256) and every piece are encrypted and
-//! checked. Somebody who only listens learns that something was passed on,
-//! between which devices, and about how big it was.
+//! Each question carries a new key of ML-KEM-768 (FIPS 203) and of X25519;
+//! each answer to it a ciphertext for the first and the giver's X25519
+//! public key. From both secrets both sides make the same keys, with which
+//! the offer (name, author, size, SHA-256) and every piece are encrypted
+//! and checked: the same combination as TLS's X25519MLKEM768, so that what
+//! is recorded now cannot be decrypted by a quantum computer later, nor if
+//! one of the two turns out to be broken. Somebody who only listens learns
+//! that something was passed on, between which devices, and about how big
+//! it was.
 //!
 //! Somebody in between could make keys with each side. What shows that is
 //! the `code` that both screens show: it follows from the contents and from
@@ -22,17 +26,23 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::cipher::{Keys, TAG};
-use crate::package;
+use crate::curve25519::{x25519, x25519_public};
 use crate::sha256::sha256;
+use crate::{mlkem, package};
 
 pub const PORT: u16 = 7843;
 /// How much of the file one answer carries.
 pub const PIECE: usize = 1024;
-const MAGIC: &[u8; 8] = b"TOMPASS2";
+const MAGIC: &[u8; 8] = b"TOMPASS3";
+/// The asker's keys: ML-KEM-768, then X25519.
+pub const ASK_KEY: usize = mlkem::PUBLIC + 32;
+/// The giver's answer to them: an ML-KEM ciphertext, then X25519.
+pub const OFFER_KEY: usize = mlkem::CIPHERTEXT + 32;
 /// The first question is at least as long as its answer, so that nothing
 /// is gained by asking from a false address. (Pieces are longer than what
-/// asks for them, but that takes the session number in an offer.)
-const ASK_LEN: usize = 320;
+/// asks for them, but that takes the session number in an offer.) It still
+/// fits in one Ethernet frame.
+const ASK_LEN: usize = 1400;
 const TEXT: usize = 100;
 
 /// What an offer says, encrypted.
@@ -48,12 +58,12 @@ pub struct Offer {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Message {
-    /// Who offers something? The number comes back in the answers; the key
-    /// is the asker's public key for this question.
-    Ask(u64, [u8; 32]),
+    /// Who offers something? The number comes back in the answers; the keys
+    /// (ASK_KEY bytes) are the asker's for this question.
+    Ask(u64, Vec<u8>),
     /// An answer: the number asked with, a session number, the sender's
-    /// public key, and the encrypted offer.
-    Offer(u64, u64, [u8; 32], Vec<u8>),
+    /// answer to the keys (OFFER_KEY bytes), and the encrypted offer.
+    Offer(u64, u64, Vec<u8>, Vec<u8>),
     /// The piece at this place, please.
     Get(u64, usize),
     /// The piece at this place, encrypted.
@@ -80,8 +90,8 @@ impl<'a> Reader<'a> {
     fn number(&mut self) -> Option<usize> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
     }
-    fn key(&mut self) -> Option<[u8; 32]> {
-        self.take(32)?.try_into().ok()
+    fn key(&mut self, n: usize) -> Option<Vec<u8>> {
+        self.take(n).map(<[u8]>::to_vec)
     }
     fn text(&mut self) -> Option<Vec<u8>> {
         let n = self.take(1)?[0] as usize;
@@ -151,9 +161,9 @@ impl Message {
         let kind = r.take(1)?[0];
         let n = r.long()?;
         let message = match kind {
-            b'A' if data.len() == ASK_LEN => return Some(Message::Ask(n, r.key()?)),
+            b'A' if data.len() == ASK_LEN => return Some(Message::Ask(n, r.key(ASK_KEY)?)),
             b'O' => {
-                let (session, key) = (r.long()?, r.key()?);
+                let (session, key) = (r.long()?, r.key(OFFER_KEY)?);
                 let sealed = r.take(r.0.len()).filter(|s| (TAG..=OFFER_MOST).contains(&s.len()))?;
                 Message::Offer(n, session, key, sealed.to_vec())
             }
@@ -169,6 +179,49 @@ impl Message {
     }
 }
 
+/// The asker's secrets for one question.
+pub struct Asking {
+    kem: Vec<u8>,
+    x: [u8; 32],
+    /// what goes in the question
+    pub key: Vec<u8>,
+}
+
+impl Asking {
+    /// From 96 random bytes: 64 for ML-KEM, 32 for X25519.
+    pub fn new(random: &[u8; 96]) -> Asking {
+        let (public, kem) = mlkem::key_pair(random[..64].try_into().unwrap());
+        let x: [u8; 32] = random[64..].try_into().unwrap();
+        Asking { kem, x, key: [&public[..], &x25519_public(&x)].concat() }
+    }
+
+    /// What is agreed with the one who answered question `n` so.
+    pub fn agree(&self, n: u64, session: u64, offer_key: &[u8]) -> Option<Agreed> {
+        let (ct, theirs) = offer_key.split_at_checked(mlkem::CIPHERTEXT)?;
+        let shared = mlkem::decapsulate(&self.kem, ct)?;
+        let theirs: [u8; 32] = theirs.try_into().ok()?;
+        Some(Agreed::new(&combine(&shared, &x25519(&self.x, &theirs)), n, &self.key, session, offer_key))
+    }
+}
+
+/// The giver's side: what to answer question `n`, whose keys are `ask_key`,
+/// with: the giver's X25519 secret (the same for all who ask), and 32
+/// fresh random bytes. None if the keys are not acceptable.
+pub fn answer(ask_key: &[u8], n: u64, session: u64, x: &[u8; 32], random: &[u8; 32]) -> Option<(Vec<u8>, Agreed)> {
+    if ask_key.len() != ASK_KEY {
+        return None;
+    }
+    let (public, theirs) = ask_key.split_at(mlkem::PUBLIC);
+    let (ct, shared) = mlkem::encapsulate(public, random)?;
+    let offer_key = [&ct[..], &x25519_public(x)].concat();
+    let agreed = Agreed::new(&combine(&shared, &x25519(x, theirs.try_into().ok()?)), n, ask_key, session, &offer_key);
+    Some((offer_key, agreed))
+}
+
+fn combine(kem: &[u8; 32], x: &[u8; 32]) -> [u8; 32] {
+    sha256(&[&b"tom-os pass 3\0"[..], kem, x].concat())
+}
+
 /// What the two sides share once they have each other's public keys.
 pub struct Agreed {
     offer: Keys,
@@ -178,9 +231,9 @@ pub struct Agreed {
 }
 
 impl Agreed {
-    /// `shared`: X25519 of one's own secret and the other's public key.
-    pub fn new(shared: &[u8; 32], n: u64, ask_key: &[u8; 32], session: u64, offer_key: &[u8; 32]) -> Agreed {
-        let transcript = sha256(&[&b"tom-os pass\0"[..], &n.to_le_bytes(), ask_key, &session.to_le_bytes(), offer_key].concat());
+    /// `shared`: what both secrets are combined into.
+    fn new(shared: &[u8; 32], n: u64, ask_key: &[u8], session: u64, offer_key: &[u8]) -> Agreed {
+        let transcript = sha256(&[&b"tom-os pass 3\0"[..], &n.to_le_bytes(), ask_key, &session.to_le_bytes(), offer_key].concat());
         Agreed { offer: Keys::new(shared, &transcript, b"offer"), pieces: Keys::new(shared, &transcript, b"pieces"), transcript }
     }
 
@@ -272,7 +325,6 @@ impl Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::curve25519::{x25519, x25519_public};
 
     fn offer() -> Offer {
         Offer { size: 5000, digest: [9; 32], name: b"gift".to_vec(), author: b"Ada".to_vec() }
@@ -280,8 +332,8 @@ mod tests {
 
     fn all() -> Vec<Message> {
         [
-            Message::Ask(1 << 60, [4; 32]),
-            Message::Offer(3, 7, [5; 32], vec![6; 70]),
+            Message::Ask(1 << 60, vec![4; ASK_KEY]),
+            Message::Offer(3, 7, vec![5; OFFER_KEY], vec![6; 70]),
             Message::Get(7, 2048),
             Message::Piece(7, 1024, vec![5; 1000 + TAG]),
         ]
@@ -298,10 +350,13 @@ mod tests {
     #[test]
     fn an_answer_to_an_unknown_address_is_not_longer_than_the_question() {
         let o = Offer { size: 1, digest: [0; 32], name: vec![b'n'; 300], author: vec![b'a'; 300] };
-        let sealed = Agreed::new(&[1; 32], 0, &[2; 32], 0, &[3; 32]).seal_offer(&o);
-        let answer = Message::Offer(0, 0, [0; 32], sealed).encode();
+        let sealed = Agreed::new(&[1; 32], 0, &[2; ASK_KEY], 0, &[3; OFFER_KEY]).seal_offer(&o);
+        let answer = Message::Offer(0, 0, vec![0; OFFER_KEY], sealed).encode();
         assert!(Message::decode(&answer).is_some());
-        assert!(answer.len() <= Message::Ask(0, [0; 32]).encode().len());
+        let ask = Message::Ask(0, vec![0; ASK_KEY]).encode();
+        assert!(answer.len() <= ask.len());
+        // one Ethernet frame, with the IP and UDP headers
+        assert!(ask.len() + 28 <= 1500);
     }
 
     #[test]
@@ -337,10 +392,12 @@ mod tests {
     /// not get the same code; nothing changed opens.
     #[test]
     fn agreeing() {
-        let (asker, giver, other) = ([11u8; 32], [22u8; 32], [33u8; 32]);
-        let (ask_key, offer_key, other_key) = (x25519_public(&asker), x25519_public(&giver), x25519_public(&other));
-        let a = Agreed::new(&x25519(&asker, &offer_key), 5, &ask_key, 9, &offer_key);
-        let g = Agreed::new(&x25519(&giver, &ask_key), 5, &ask_key, 9, &offer_key);
+        let asker = Asking::new(&[11; 96]);
+        let (giver, other) = ([22u8; 32], [33u8; 32]);
+        assert_eq!(asker.key.len(), ASK_KEY);
+        let (offer_key, g) = answer(&asker.key, 5, 9, &giver, &[1; 32]).unwrap();
+        assert_eq!(offer_key.len(), OFFER_KEY);
+        let a = asker.agree(5, 9, &offer_key).unwrap();
         let sealed = g.seal_offer(&offer());
         assert_eq!(a.open_offer(&sealed), Some(offer()));
         assert_eq!(a.code(&[9; 32]), g.code(&[9; 32]));
@@ -349,16 +406,25 @@ mod tests {
         assert_eq!(a.open_piece(2048, &piece).unwrap(), b"part of an app");
         assert!(a.open_piece(1024, &piece).is_none(), "a piece in another place");
         assert!(a.open_offer(&piece).is_none(), "a piece for an offer");
-        // somebody in between, with a key of its own towards the asker
-        let m = Agreed::new(&x25519(&other, &ask_key), 5, &ask_key, 9, &other_key);
-        let a2 = Agreed::new(&x25519(&asker, &other_key), 5, &ask_key, 9, &other_key);
+        // somebody in between, with keys of its own towards the asker
+        let (other_key, m) = answer(&asker.key, 5, 9, &other, &[2; 32]).unwrap();
+        let a2 = asker.agree(5, 9, &other_key).unwrap();
         assert_eq!(a2.code(&[9; 32]), m.code(&[9; 32]));
         assert_ne!(a2.code(&[9; 32]), g.code(&[9; 32]));
-        // or one that only listens
-        assert!(Agreed::new(&x25519(&other, &offer_key), 5, &ask_key, 9, &offer_key).open_offer(&sealed).is_none());
+        // or one that only listens, or answers with keys of its own
+        let listener = Asking::new(&[44; 96]);
+        assert!(listener.agree(5, 9, &offer_key).unwrap().open_offer(&sealed).is_none());
+        // either half changed is another agreement
+        for at in [0, OFFER_KEY - 1] {
+            let mut bad = offer_key.clone();
+            bad[at] ^= 1;
+            assert!(asker.agree(5, 9, &bad).is_none_or(|x| x.open_offer(&sealed).is_none()), "{at}");
+        }
+        assert!(asker.agree(5, 9, &offer_key[1..]).is_none());
+        assert!(answer(&asker.key[1..], 5, 9, &giver, &[1; 32]).is_none());
         // the numbers are part of it
-        assert_ne!(Agreed::new(&x25519(&asker, &offer_key), 6, &ask_key, 9, &offer_key).code(&[9; 32]), g.code(&[9; 32]));
-        assert_ne!(Agreed::new(&x25519(&asker, &offer_key), 5, &ask_key, 10, &offer_key).code(&[9; 32]), g.code(&[9; 32]));
+        assert_ne!(asker.agree(6, 9, &offer_key).unwrap().code(&[9; 32]), g.code(&[9; 32]));
+        assert_ne!(asker.agree(5, 10, &offer_key).unwrap().code(&[9; 32]), g.code(&[9; 32]));
         for i in 0..sealed.len() {
             let mut bad = sealed.clone();
             bad[i] ^= 1;
