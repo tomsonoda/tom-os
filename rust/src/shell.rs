@@ -194,6 +194,7 @@ fn signed_how(path: &str) {
     match apps::open_package(path.as_bytes()).map(|p| p.signer()) {
         Ok(package::Signer::Key(k)) if apps::own_public() == Some(k) => kprint!("signed with this device's key: {}\n", package::key_code(&k)),
         Ok(package::Signer::Key(k)) => kprint!("signed, by its author, with key {}\n", package::key_code(&k)),
+        Ok(package::Signer::Old(k)) => kprint!("signed, by its author, with an old Ed25519 key {}\n", package::key_code(&k)),
         Ok(_) => match apps::own_key() {
             Err(e) => kprint!("not signed: {e}\n"),
             Ok(_) => kprint!("not signed\n"),
@@ -214,11 +215,16 @@ fn add(p: &package::Package) {
         package::Signer::Wrong => return error("its signature is not right: it was changed after it was signed; not added"),
         package::Signer::None => String::from("not signed"),
         package::Signer::Key(k) if apps::own_public() == Some(k) => format!("signed with this device's key ({})", package::key_code(&k)),
-        package::Signer::Key(k) => {
-            let known = apps::signed_by(&k);
+        package::Signer::Key(k) | package::Signer::Old(k) => {
+            let known = apps::signed_by(signer);
             let names: Vec<String> = known.iter().map(|n| plain_line(n)).collect();
             format!(
-                "signed with key {}{}",
+                "signed with {}key {}{}",
+                if matches!(signer, package::Signer::Old(_)) {
+                    "an old Ed25519 key (a quantum computer could forge it), "
+                } else {
+                    ""
+                },
                 package::key_code(&k),
                 if names.is_empty() { String::from(" (no app here has this key yet)") } else { format!(" (the key of: {})", names.join(", ")) }
             )
@@ -363,9 +369,9 @@ fn command(line: &[u8]) {
         "/install" => install(arg.as_bytes()),
         "/key" => match apps::own_key() {
             Ok(key) => kprint!(
-                "this device's key: {}\nApps made here are signed with it. A friend who has an app of yours can see \
+                "this device's key: {}\nApps made here are signed with it (ML-DSA-87 and Ed25519). A friend who has an app of yours can see \
                  whether a new one comes from the same key.{}\n",
-                package::key_code(&key.public),
+                package::key_code(&key.id()),
                 if store::kept() { "" } else { "\nNothing is kept on this machine: after a restart it has another key." }
             ),
             Err(e) => error(&e),

@@ -21,8 +21,8 @@ PROMPT = boot_test.PROMPT
 PORT = 7843
 A, B, EVIL = "10.7.0.1", "10.7.0.2", "10.7.0.66"
 EVIL_MAC = bytes.fromhex("020000000066")
-EVIL_SECRET, EVIL_KEY = pc.keypair()
-ASK = pc.ask(bytes(8), EVIL_KEY)
+EVIL_SECRET, _ = pc.keypair()
+ASK = pc.ask(bytes(8), pc.Asking().key)
 CODE = r"code: ([a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})"
 
 
@@ -293,8 +293,8 @@ def main():
         def between():
             # somebody in between makes keys with each side and passes
             # everything on, re-encrypted
-            near_secret, near_key = pc.keypair()  # towards the sender
-            far_secret, far_key = pc.keypair()  # towards the receiver
+            near = pc.Asking()  # towards the sender
+            far_secret, _ = pc.keypair()  # towards the receiver
             state = {}
 
             def stand_between(frame):
@@ -303,11 +303,15 @@ def main():
                     return [frame]
                 if m[0] == b"A" and frame[26:30] == socket.inet_aton(B):
                     state["ask"] = m[2]
-                    return [udp(B, A, pc.ask(m[1], near_key), frame[:6])]
+                    return [udp(B, A, pc.ask(m[1], near.key), frame[:6])]
                 if m[0] == b"O" and frame[26:30] == socket.inet_aton(A) and "ask" in state:
                     _, n, session, key, sealed = m
-                    state["near"] = pc.Agreed(pc.x25519(near_secret, key), n, near_key, session, key)
-                    state["far"] = pc.Agreed(pc.x25519(far_secret, state["ask"]), n, state["ask"], session, far_key)
+                    state["near"] = near.agree(n, session, key)
+                    # (the same answer to each repeated question, as a sender gives)
+                    if state.get("far_for") != (n, session):
+                        state["far_key"], state["far"] = pc.answer(state["ask"], n, session, far_secret)
+                        state["far_for"] = (n, session)
+                    far_key = state["far_key"]
                     o = state["near"].open_offer(sealed)
                     state["digest"] = o[1]
                     return [udp(A, B, pc.offer(n, session, far_key, state["far"].seal_offer(*o)), frame[:6])]
@@ -347,7 +351,7 @@ def main():
         def garbage():
             rng = random.Random(7)
             for i in range(3000):
-                body = b"TOMPASS2" + bytes([rng.choice(b"AOGPX")]) + rng.randbytes(rng.choice((0, 3, 12, 311, 1036, 1400)))
+                body = pc.MAGIC + bytes([rng.choice(b"AOGPX")]) + rng.randbytes(rng.choice((0, 3, 12, 311, 1036, 1400)))
                 f = udp(EVIL, rng.choice((A, B, "255.255.255.255", "10.7.0.255")), body, good=i % 10 > 0)
                 if i % 7 == 0:
                     f = f[:rng.randrange(14, len(f))]
@@ -371,9 +375,9 @@ def main():
                         m = pc.parse(payload(f))
                         if m and m[0] == b"A":
                             name = b"\x1b[31mevil\x1b]0;x\x07\xe2\x80\xae"
-                            agreed = pc.Agreed(pc.x25519(EVIL_SECRET, m[2]), m[1], m[2], b"SESSION1", EVIL_KEY)
+                            evil_key, agreed = pc.answer(m[2], m[1], b"SESSION1", EVIL_SECRET)
                             sealed = agreed.seal_offer(100, bytes(32), name, b"x")
-                            hub.inject(udp(EVIL, B, pc.offer(m[1], b"SESSION1", EVIL_KEY, sealed)))
+                            hub.inject(udp(EVIL, B, pc.offer(m[1], b"SESSION1", evil_key, sealed)))
                     time.sleep(0.1)
             thread = threading.Thread(target=offer_falsely)
             thread.start()

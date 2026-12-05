@@ -36,6 +36,7 @@ mod curve25519;
 mod cipher;
 mod keccak;
 mod mlkem;
+mod mldsa;
 mod rsa;
 mod x509;
 mod roots;
