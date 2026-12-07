@@ -26,7 +26,7 @@ Runs under QEMU as a PC (x86-64) and as a 64-bit ARM machine (aarch64, QEMU's `v
 | The LLM writes, checks and launches Lua apps | Local inference inside the OS (the LLM is reached over HTTP) |
 | Serial and VGA text consoles; Japanese text on screen and Japanese input (romaji, kanji conversion by the LLM) in graphical mode | Other non-ASCII scripts on screen; Japanese on the VGA text screen (text mode) |
 | Graphical desktop: a chat-style home screen for the prompt and full-screen apps on top (switched by dragging the bottom bar), or overlapping windows; mouse; apps that draw pixels | GPU acceleration, touch gestures from a trackpad |
-| Sound: an AC'97 driver and a synthesizer (tones, melodies, samples) for apps (PC version) | Sound in the ARM version; recording, sound files (WAV/MP3) |
+| Sound: a synthesizer (tones, melodies, samples) for apps, played by an AC'97 driver (PC version) or on the computer the screen is mirrored to (also from the phone) | The phone's own speakers; recording, sound files (WAV/MP3) |
 | Screen size and 2x/3x/4x scaling, at boot or with `/display` | Following the host window size automatically (QEMU scales the picture instead) |
 | Several apps running at once, kept apart from each other by the Lua runtime ([Apps from others](#apps-from-others)) | Isolation by the CPU (user mode); sending apps between devices |
 | Booting from an ISO (BIOS) | UEFI boot, installing to disk |
@@ -172,6 +172,8 @@ python3 tools/mirror_view.py --phone <the phone's IP>
 ```
 
 A browser page opens with the phone's screen in a phone frame; `F` or a double click makes it fill the screen. On the phone, `/mirror <the computer's IP>` starts sending, `/mirror off` stops it (it also stops with a restart). Where the finger touches the screen, the page shows a circle, and a ring when it taps. The screen is sent at half size (540x1196) as UDP datagrams to port 7850. The phone keeps a copy of what it sent, so only pixels that really changed go out: a game draws its whole window every frame, but only the ball and the paddle are sent. Every row is sent again within about 3 seconds as well, so a lost datagram is made good.
+
+The sound of the phone's apps plays on the computer as well (the phone itself has no sound driver yet): click the page once, since browsers play sound only after that. It goes as 24 kHz mono, numbered by its place in time, and is played about 0.12 s after it arrives; silence is not sent. While mirroring, `sound.available()` is true on the phone.
 
 Without Wi-Fi, the USB cable does it: there the computer is `10.0.2.2` and the phone `10.0.2.15` (see step 3 above), so run `python3 tools/mirror_view.py --phone 10.0.2.15` and type `/mirror 10.0.2.2` on the phone. `/mirror <ip> <KB/s>` changes how much it may send (1500 KB/s unless told). `/mirror <ip>:<port>` sends to another port (`--udp` of the viewer). The viewer only watches: nothing goes back to the phone. The datagrams are not encrypted, so whoever is in the same network can see the screen too. `tests/mirror_test.py` tries it in QEMU.
 
