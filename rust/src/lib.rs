@@ -21,6 +21,7 @@ mod gfx;
 mod home;
 mod http;
 mod json;
+mod llm;
 mod lua;
 mod mem;
 mod mirror;

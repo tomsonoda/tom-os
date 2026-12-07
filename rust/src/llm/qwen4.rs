@@ -1,0 +1,926 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Qwen4-35B-A3B ("qwen4exp" in llama.cpp), one token at a time.
+//!
+//! The residual is four streams of 2048 ("hyper-connections"). Each of the
+//! 40 layers mixes the streams down to one vector, runs a token mixer on it
+//! (Gated DeltaNet in three of four layers, gated attention in the fourth),
+//! spreads the result back over the streams, and does the same with a
+//! mixture of experts (8 of 96 routed experts and one shared one). Layer 1
+//! also adds hashed n-gram embeddings ("PLE") read from a large table that
+//! stays on storage: 16 rows of 128 per token.
+//!
+//! Attention is sparse ("QSA"): keys are grouped in blocks of 4 tokens;
+//! an indexer scores each complete block by one pooled key, and a token
+//! attends to the best 512 blocks it can see plus its own unfinished block.
+//! Up to 2048 tokens that is everything, so the scoring is skipped there.
+//!
+//! The arithmetic follows llama.cpp's src/models/qwen4exp.cpp and ggml.
+
+use super::gguf::{Header, Kind};
+use super::math::*;
+use super::quant::{Act, Mat};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub const MAX_CONTEXT: usize = 32768;
+
+/// For checking the engine against llama.cpp: called with names like
+/// llama.cpp's and the last token's values.
+pub static mut TRACE: Option<fn(&str, &[f32])> = None;
+
+fn trace(name: &dyn Fn() -> String, v: &[f32]) {
+    // SAFETY: set once before the engine runs
+    if let Some(f) = unsafe { TRACE } {
+        f(&name(), v);
+    }
+}
+
+/// Runs jobs, perhaps on several cores. `run(n, f)` calls f(0)..f(n-1),
+/// each once, in any order, and returns when all are done.
+pub trait Pool: Sync {
+    fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync));
+}
+
+/// One core.
+pub struct Alone;
+impl Pool for Alone {
+    fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        for i in 0..n {
+            f(i);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Out(*mut f32);
+// SAFETY: jobs write disjoint parts of the buffer
+unsafe impl Sync for Out {}
+unsafe impl Send for Out {}
+
+
+pub struct Config {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_vocab: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub n_rot: usize,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub n_ff_shexp: usize,
+    pub hc: usize,
+    pub hc_lr: usize,
+    pub ssm_state: usize,
+    pub ssm_groups: usize,
+    pub ssm_heads: usize,
+    pub ssm_conv: usize,
+    pub recurrent: Vec<bool>,
+    pub ple_layer: Option<usize>,
+    pub ple_ngram: usize,
+    pub ple_per_gram: usize,
+    pub ple_conv: usize,
+    pub ple_dim: usize,
+    pub ple_eos: u32,
+    pub ple_mult: Vec<u64>,
+    pub ple_off: Vec<u64>,
+    pub ple_vocab: Vec<u64>,
+}
+
+struct Attn<'a> {
+    q: Mat<'a>,
+    k: Mat<'a>,
+    v: Mat<'a>,
+    o: Mat<'a>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    idx_q: Mat<'a>,
+    idx_k: Mat<'a>,
+    idx_q_norm: Vec<f32>,
+    idx_k_norm: Vec<f32>,
+}
+
+struct Delta<'a> {
+    qkvz: Mat<'a>,
+    conv: Vec<f32>,
+    dt: Vec<f32>,
+    a: Vec<f32>,
+    beta_alpha: Mat<'a>,
+    norm: Vec<f32>,
+    out: Mat<'a>,
+}
+
+struct Ple<'a> {
+    key: Mat<'a>,
+    value: Mat<'a>,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    conv: Vec<f32>,
+}
+
+struct Hc<'a> {
+    norm: Vec<f32>,
+    down: Mat<'a>,
+    up: Mat<'a>,
+}
+
+struct Layer<'a> {
+    hc_attn: Hc<'a>,
+    hc_ffn: Hc<'a>,
+    attn: Option<Attn<'a>>,
+    delta: Option<Delta<'a>>,
+    ple: Option<Ple<'a>>,
+    router: Mat<'a>,
+    gate_exps: Mat<'a>,
+    up_exps: Mat<'a>,
+    down_exps: Mat<'a>,
+    shared_gate: Mat<'a>,
+    gate_sh: Mat<'a>,
+    up_sh: Mat<'a>,
+    down_sh: Mat<'a>,
+}
+
+/// What one sequence has seen so far.
+struct State {
+    pos: usize,
+    /// the two tokens before the current one, newest first (None: none/EOS)
+    prev: [Option<u32>; 2],
+    /// per attention layer: keys and values, [pos][kv head][dim]
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    /// per attention layer: the indexer's raw key of each token, and the
+    /// pooled key of each complete block
+    idx_raw: Vec<Vec<f32>>,
+    idx_pool: Vec<Vec<f32>>,
+    /// per DeltaNet layer: [head][128 x 128] (transposed: row j is column j)
+    s: Vec<Vec<f32>>,
+    /// per DeltaNet layer: the last (conv - 1) inputs of the convolution, oldest first
+    conv: Vec<Vec<f32>>,
+    /// the PLE convolution's history: (conv - 1) * ngram inputs, oldest first
+    ple_hist: Vec<f32>,
+}
+
+pub struct Model<'a> {
+    pub cfg: Config,
+    embed: Mat<'a>,
+    output: Mat<'a>,
+    head: Hc<'a>,
+    /// the PLE table: rows of `ple_dim` in Q2_0, read through `ple_rows`
+    pub ple_table: Option<(u64, usize, Kind)>,
+    layers: Vec<Layer<'a>>,
+    st: State,
+    pub logits: Vec<f32>,
+}
+
+fn floats(m: &Mat) -> Vec<f32> {
+    let mut v = vec![0.0; m.cols * m.rows];
+    for r in 0..m.rows {
+        m.dequant(r, &mut v[r * m.cols..(r + 1) * m.cols]);
+    }
+    v
+}
+
+impl<'a> Model<'a> {
+    /// `data` holds the file from its start to at least the end of the
+    /// last tensor other than the PLE table.
+    pub fn new(h: &Header, data: &'a [u8]) -> Result<Model<'a>, String> {
+        let int = |k: &str| -> Result<usize, String> {
+            h.get(&format!("qwen4exp.{}", k)).and_then(|v| v.int()).map(|v| v as usize).ok_or(format!("{} missing", k))
+        };
+        let ints = |k: &str| -> Vec<i64> {
+            h.get(&format!("qwen4exp.{}", k)).and_then(|v| v.ints()).map(|v| v.to_vec()).unwrap_or_default()
+        };
+        let arch = h.get("general.architecture");
+        if !matches!(arch, Some(super::gguf::Value::Str(s)) if s == b"qwen4exp") {
+            return Err(String::from("not a qwen4exp model"));
+        }
+        let n_layer = int("block_count")?;
+        let mat = |name: &str| -> Result<Mat<'a>, String> {
+            let t = h.tensor(name).ok_or(format!("tensor {} missing", name))?;
+            let start = t.offset as usize;
+            let end = start + t.bytes();
+            if end > data.len() {
+                return Err(format!("tensor {} is outside the loaded part", name));
+            }
+            Ok(Mat { kind: t.kind, data: &data[start..end], cols: t.row_len(), rows: t.rows() })
+        };
+        let vecf = |name: &str| -> Result<Vec<f32>, String> { Ok(floats(&mat(name)?)) };
+        let recurrent: Vec<bool> = ints("attention.recurrent_layers").iter().map(|&v| v != 0).collect();
+        let ple_layers = ints("ple.layers");
+        let ple_layer = ple_layers.first().map(|&v| v as usize);
+        let cfg = Config {
+            n_layer,
+            n_embd: int("embedding_length")?,
+            n_vocab: 0,
+            n_head: int("attention.head_count")?,
+            n_head_kv: int("attention.head_count_kv")?,
+            head_dim: int("attention.key_length")?,
+            n_rot: int("rope.dimension_count")?,
+            rope_base: h.get("qwen4exp.rope.freq_base").and_then(|v| v.float()).unwrap_or(1e7) as f32,
+            eps: h.get("qwen4exp.attention.layer_norm_rms_epsilon").and_then(|v| v.float()).unwrap_or(1e-6) as f32,
+            n_expert: int("expert_count")?,
+            n_expert_used: int("expert_used_count")?,
+            n_ff_exp: int("expert_feed_forward_length")?,
+            n_ff_shexp: int("expert_shared_feed_forward_length")?,
+            hc: int("hyper_connection.count")?,
+            hc_lr: int("hyper_connection.low_rank")?,
+            ssm_state: int("ssm.state_size")?,
+            ssm_groups: int("ssm.group_count")?,
+            ssm_heads: int("ssm.time_step_rank")?,
+            ssm_conv: int("ssm.conv_kernel")?,
+            recurrent,
+            ple_layer,
+            ple_ngram: int("ple.ngram_size").unwrap_or(0),
+            ple_per_gram: int("ple.heads_per_ngram").unwrap_or(0),
+            ple_conv: int("ple.conv_kernel").unwrap_or(0),
+            ple_dim: int("embedding_length_per_layer_input").unwrap_or(0),
+            ple_eos: int("ple.eos_token_id").unwrap_or(0) as u32,
+            ple_mult: ints("ple.layer_multipliers").iter().map(|&v| v as u64).collect(),
+            ple_off: ints("ple.head_offsets").iter().map(|&v| v as u64).collect(),
+            ple_vocab: ints("ple.head_vocab_sizes").iter().map(|&v| v as u64).collect(),
+        };
+        if cfg.recurrent.len() < n_layer {
+            return Err(String::from("recurrent_layers missing"));
+        }
+        let hc = |p: &str| -> Result<Hc<'a>, String> {
+            Ok(Hc {
+                norm: vecf(&format!("{}_norm.weight", p))?,
+                down: mat(&format!("{}_down_inject.weight", p)).or_else(|_| mat(&format!("{}_down.weight", p)))?,
+                up: mat(&format!("{}_up.weight", p))?,
+            })
+        };
+        let mut layers = Vec::with_capacity(n_layer);
+        for il in 0..n_layer {
+            let b = |n: &str| format!("blk.{}.{}", il, n);
+            let attn = if !cfg.recurrent[il] {
+                Some(Attn {
+                    q: mat(&b("attn_q.weight"))?,
+                    k: mat(&b("attn_k.weight"))?,
+                    v: mat(&b("attn_v.weight"))?,
+                    o: mat(&b("attn_output.weight"))?,
+                    q_norm: vecf(&b("attn_q_norm.weight"))?,
+                    k_norm: vecf(&b("attn_k_norm.weight"))?,
+                    idx_q: mat(&b("indexer.q_proj.weight"))?,
+                    idx_k: mat(&b("indexer.k_proj.weight"))?,
+                    idx_q_norm: vecf(&b("indexer.q_norm.weight"))?,
+                    idx_k_norm: vecf(&b("indexer.k_norm.weight"))?,
+                })
+            } else {
+                None
+            };
+            let delta = if cfg.recurrent[il] {
+                Some(Delta {
+                    qkvz: mat(&b("attn_qkv_gate.weight"))?,
+                    conv: vecf(&b("ssm_conv1d.weight"))?,
+                    dt: vecf(&b("ssm_dt.bias"))?,
+                    a: vecf(&b("ssm_a"))?,
+                    beta_alpha: mat(&b("ssm_beta_alpha.weight"))?,
+                    norm: vecf(&b("ssm_norm.weight"))?,
+                    out: mat(&b("ssm_out.weight"))?,
+                })
+            } else {
+                None
+            };
+            let ple = if cfg.ple_layer == Some(il) {
+                Some(Ple {
+                    key: mat(&b("ple_key.weight"))?,
+                    value: mat(&b("ple_value.weight"))?,
+                    norm_key: vecf(&b("ple_norm_key.weight"))?,
+                    norm_query: vecf(&b("ple_norm_query.weight"))?,
+                    norm_conv: vecf(&b("ple_norm_conv.weight"))?,
+                    conv: vecf(&b("ple_conv1d.weight"))?,
+                })
+            } else {
+                None
+            };
+            layers.push(Layer {
+                hc_attn: hc(&b("hc_attn"))?,
+                hc_ffn: hc(&b("hc_ffn"))?,
+                attn,
+                delta,
+                ple,
+                router: mat(&b("ffn_gate_inp.weight"))?,
+                gate_exps: mat(&b("ffn_gate_exps.weight"))?,
+                up_exps: mat(&b("ffn_up_exps.weight"))?,
+                down_exps: mat(&b("ffn_down_exps.weight"))?,
+                shared_gate: mat(&b("ffn_gate_inp_shexp.weight"))?,
+                gate_sh: mat(&b("ffn_gate_shexp.weight"))?,
+                up_sh: mat(&b("ffn_up_shexp.weight"))?,
+                down_sh: mat(&b("ffn_down_shexp.weight"))?,
+            });
+        }
+        let embed = mat("token_embd.weight")?;
+        let output = mat("output.weight").unwrap_or(embed);
+        let head = Hc { norm: vecf("output_hc_norm.weight")?, down: mat("output_hc_down.weight")?, up: mat("output_hc_up.weight")? };
+        let ple_table = h.tensor("per_layer_token_embd.weight").map(|t| (t.offset, t.row_bytes(), t.kind));
+        let mut cfg = cfg;
+        cfg.n_vocab = output.rows;
+        let st = State::new(&cfg);
+        let n_vocab = cfg.n_vocab;
+        Ok(Model { cfg, embed, output, head, ple_table, layers, st, logits: vec![0.0; n_vocab] })
+    }
+
+    /// Forgets the conversation.
+    pub fn reset(&mut self) {
+        self.st = State::new(&self.cfg);
+    }
+
+    pub fn pos(&self) -> usize {
+        self.st.pos
+    }
+
+    /// Feeds one token; see `feed`.
+    pub fn step(&mut self, token: u32, ple_row: &mut dyn FnMut(u64, &mut [u8]), logits: bool, pool: &dyn Pool) -> Result<(), String> {
+        self.feed(&[token], ple_row, logits, pool)
+    }
+
+    /// Feeds tokens, all at once: each weight is read once for the whole
+    /// batch. `ple_row(row, out)` reads one row of the PLE table (`out` is
+    /// one row's bytes). With `logits` the scores of the token after the
+    /// last one are left in `self.logits`.
+    pub fn feed(&mut self, tokens: &[u32], ple_row: &mut dyn FnMut(u64, &mut [u8]), logits: bool, pool: &dyn Pool) -> Result<(), String> {
+        let c = &self.cfg;
+        let n = c.n_embd;
+        let hc = c.hc;
+        let nb = tokens.len();
+        if nb == 0 {
+            return Ok(());
+        }
+        if self.st.pos + nb > MAX_CONTEXT {
+            return Err(String::from("the conversation is too long"));
+        }
+        if tokens.iter().any(|&t| t as usize >= self.embed.rows) {
+            return Err(String::from("token out of range"));
+        }
+        // the residual of each token: hc copies of its embedding
+        let mut res = vec![0.0f32; nb * hc * n];
+        let mut x = vec![0.0f32; n];
+        for (b, &t) in tokens.iter().enumerate() {
+            self.embed.dequant(t as usize, &mut x);
+            for s in 0..hc {
+                res[(b * hc + s) * n..(b * hc + s + 1) * n].copy_from_slice(&x);
+            }
+        }
+        let mut ple_emb: Option<Vec<f32>> = None;
+        let mut ai = 0; // attention layer index
+        let mut di = 0; // DeltaNet layer index
+        for il in 0..c.n_layer {
+            let layer = &self.layers[il];
+            if let Some(p) = &layer.ple {
+                if ple_emb.is_none() {
+                    ple_emb = Some(self.ple_embeddings(tokens, ple_row)?);
+                }
+                ple_apply(c, p, ple_emb.as_ref().unwrap(), &mut res, &mut self.st.ple_hist, pool);
+            }
+            let (mix, inject) = hc_mix(c, &layer.hc_attn, &res, pool);
+            trace(&|| format!("hc_mixed-{}", il), &mix[(nb - 1) * n..]);
+            let out = if let Some(a) = &layer.attn {
+                let o = attention(c, a, &mix, &mut self.st, ai, pool);
+                ai += 1;
+                o
+            } else {
+                let o = deltanet(c, layer.delta.as_ref().unwrap(), &mix, &mut self.st, di, pool);
+                di += 1;
+                o
+            };
+            trace(&|| format!("mixer_out-{}", il), &out[(nb - 1) * n..]);
+            hc_combine(c, &mut res, &out, &inject);
+            let (mix, inject) = hc_mix(c, &layer.hc_ffn, &res, pool);
+            let out = moe(c, layer, &mix, pool);
+            trace(&|| format!("ffn_out-{}", il), &out[(nb - 1) * n..]);
+            hc_combine(c, &mut res, &out, &inject);
+            trace(&|| format!("l_last-{}", il), &res[(nb - 1) * hc * n..]);
+        }
+        if logits {
+            let last = &res[(nb - 1) * hc * n..];
+            let (mix, _) = hc_mix(c, &self.head, last, pool);
+            trace(&|| String::from("result_norm"), &mix);
+            let a = acts(&mix, n);
+            matmul(pool, &self.output, &a, &mut self.logits);
+        }
+        for &t in tokens {
+            self.st.prev = [Some(t), self.st.prev[0]];
+        }
+        self.st.pos += nb;
+        Ok(())
+    }
+
+    /// The 16 hashed n-gram rows of each token, one after another.
+    fn ple_embeddings(&self, tokens: &[u32], ple_row: &mut dyn FnMut(u64, &mut [u8])) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        let (_, row_bytes, kind) = self.ple_table.ok_or("the PLE table is missing")?;
+        let heads = (c.ple_ngram - 1) * c.ple_per_gram;
+        let width = heads * c.ple_dim;
+        let mut emb = vec![0.0f32; tokens.len() * width];
+        let mut raw = vec![0u8; row_bytes];
+        let mut prev = self.st.prev;
+        for (b, &token) in tokens.iter().enumerate() {
+            let mut ctx = vec![token as u64; c.ple_ngram];
+            let mut cut = false;
+            for sidx in 1..c.ple_ngram {
+                let t = if cut { None } else { prev.get(sidx - 1).copied().flatten() };
+                cut = cut || t.is_none() || t == Some(c.ple_eos);
+                ctx[sidx] = if cut { c.ple_eos as u64 } else { t.unwrap() as u64 };
+            }
+            for ng in 2..=c.ple_ngram {
+                let mut mixed = ctx[0].wrapping_mul(c.ple_mult[0]);
+                for j in 1..ng {
+                    mixed ^= ctx[j].wrapping_mul(c.ple_mult[j]);
+                }
+                let base = (ng - 2) * c.ple_per_gram;
+                for g in 0..c.ple_per_gram {
+                    let h = base + g;
+                    let row = mixed % c.ple_vocab[h] + c.ple_off[h];
+                    ple_row(row, &mut raw);
+                    let m = Mat { kind, data: &raw, cols: c.ple_dim, rows: 1 };
+                    let at = b * width + h * c.ple_dim;
+                    m.dequant(0, &mut emb[at..at + c.ple_dim]);
+                }
+            }
+            prev = [Some(token), prev[0]];
+        }
+        Ok(emb)
+    }
+}
+
+impl State {
+    fn new(c: &Config) -> State {
+        let n_attn = c.recurrent[..c.n_layer].iter().filter(|r| !**r).count();
+        let n_delta = c.n_layer - n_attn;
+        let conv_ch = c.ssm_state * c.ssm_groups * 2 + c.ssm_state * c.ssm_heads;
+        State {
+            pos: 0,
+            prev: [None, None],
+            k: (0..n_attn).map(|_| Vec::new()).collect(),
+            v: (0..n_attn).map(|_| Vec::new()).collect(),
+            idx_raw: (0..n_attn).map(|_| Vec::new()).collect(),
+            idx_pool: (0..n_attn).map(|_| Vec::new()).collect(),
+            s: (0..n_delta).map(|_| vec![0.0; c.ssm_heads * c.ssm_state * c.ssm_state]).collect(),
+            conv: (0..n_delta).map(|_| vec![0.0; (c.ssm_conv - 1) * conv_ch]).collect(),
+            ple_hist: vec![0.0; c.ple_conv.saturating_sub(1) * c.ple_ngram * c.n_embd * c.hc],
+        }
+    }
+}
+
+/// Splits `x` into vectors of `len` and quantizes each.
+fn acts(x: &[f32], len: usize) -> Vec<Act> {
+    x.chunks(len)
+        .map(|v| {
+            let mut a = Act::new(len);
+            a.set(v);
+            a
+        })
+        .collect()
+}
+
+/// out[b * rows + r] = row r of m times xs[b]; each row is read once.
+fn matmul(pool: &dyn Pool, m: &Mat, xs: &[Act], out: &mut [f32]) {
+    let rows = m.rows;
+    debug_assert!(out.len() >= rows * xs.len());
+    const CHUNK: usize = 32;
+    let jobs = rows.div_ceil(CHUNK);
+    let o = Out(out.as_mut_ptr());
+    pool.run(jobs, &|j| {
+        let o = o;
+        let r0 = j * CHUNK;
+        for r in r0..(r0 + CHUNK).min(rows) {
+            let row = m.row(r);
+            for (b, x) in xs.iter().enumerate() {
+                // SAFETY: (b, r) belongs to this job alone
+                unsafe { *o.0.add(b * rows + r) = super::quant::dot(m.kind, row, x) };
+            }
+        }
+    });
+}
+
+/// Mixes each token's streams into one vector: (mixed [nb][n], injection
+/// weights [nb][hc], empty if the module has none).
+fn hc_mix(c: &Config, w: &Hc, res: &[f32], pool: &dyn Pool) -> (Vec<f32>, Vec<f32>) {
+    let n = c.n_embd;
+    let hc = c.hc;
+    let hd = n * hc;
+    let nb = res.len() / hd;
+    let mut xn = res.to_vec();
+    // rms per stream, then the gamma of stream s, w.norm[s * n..]
+    for b in 0..nb {
+        for s in 0..hc {
+            let v = &mut xn[(b * hc + s) * n..(b * hc + s + 1) * n];
+            rms_norm(v, None, c.eps);
+            v.iter_mut().zip(&w.norm[s * n..(s + 1) * n]).for_each(|(a, g)| *a *= g);
+        }
+    }
+    let a = acts(&xn, hd);
+    let rows = w.down.rows;
+    let mut lo = vec![0.0f32; nb * rows];
+    matmul(pool, &w.down, &a, &mut lo);
+    let mut inject = Vec::new();
+    let mut lo_act = Vec::with_capacity(nb);
+    for b in 0..nb {
+        let r = &mut lo[b * rows..(b + 1) * rows];
+        r.iter_mut().for_each(|v| *v /= hc as f32);
+        if rows > c.hc_lr {
+            inject.extend_from_slice(&r[c.hc_lr..]);
+        }
+        let l: Vec<f32> = r[..c.hc_lr].iter().map(|&v| silu(v)).collect();
+        let mut act = Act::new(c.hc_lr);
+        act.set(&l);
+        lo_act.push(act);
+    }
+    let mut gate = vec![0.0f32; nb * hd];
+    matmul(pool, &w.up, &lo_act, &mut gate);
+    let mut mixed = vec![0.0f32; nb * n];
+    for b in 0..nb {
+        let m = &mut mixed[b * n..(b + 1) * n];
+        for s in 0..hc {
+            let base = b * hd + s * n;
+            for i in 0..n {
+                m[i] += xn[base + i] * sigmoid(gate[base + i]);
+            }
+        }
+        m.iter_mut().for_each(|v| *v /= hc as f32);
+    }
+    (mixed, inject)
+}
+
+fn hc_combine(c: &Config, res: &mut [f32], out: &[f32], inject: &[f32]) {
+    let n = c.n_embd;
+    let hc = c.hc;
+    let nb = out.len() / n;
+    for b in 0..nb {
+        for s in 0..hc {
+            let w = 2.0 * sigmoid(inject[b * hc + s]);
+            let r = &mut res[(b * hc + s) * n..(b * hc + s + 1) * n];
+            for (a, o) in r.iter_mut().zip(&out[b * n..(b + 1) * n]) {
+                *a += o * w;
+            }
+        }
+    }
+}
+
+/// NEOX order: dimension i turns with i + n_rot/2.
+fn rope(c: &Config, x: &mut [f32], pos: usize) {
+    let half = c.n_rot / 2;
+    for i in 0..half {
+        let theta = pos as f32 * powf(c.rope_base, -2.0 * i as f32 / c.n_rot as f32);
+        let (sn, cs) = (sinf(theta), cosf(theta));
+        let (a, b) = (x[i], x[i + half]);
+        x[i] = a * cs - b * sn;
+        x[i + half] = a * sn + b * cs;
+    }
+}
+
+fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &dyn Pool) -> Vec<f32> {
+    let n = c.n_embd;
+    let hd = c.head_dim;
+    let nb = x.len() / n;
+    let xa = acts(x, n);
+    let (qr, kr, vr, ir) = (w.q.rows, w.k.rows, w.v.rows, w.idx_k.rows);
+    let mut qg = vec![0.0f32; nb * qr];
+    matmul(pool, &w.q, &xa, &mut qg);
+    let mut k = vec![0.0f32; nb * kr];
+    matmul(pool, &w.k, &xa, &mut k);
+    let mut v = vec![0.0f32; nb * vr];
+    matmul(pool, &w.v, &xa, &mut v);
+    let mut ik = vec![0.0f32; nb * ir];
+    matmul(pool, &w.idx_k, &xa, &mut ik);
+    // the indexer's queries, only if some token sees more than the budget
+    let iq = if (st.pos + nb) / KPOOL > BUDGET / KPOOL {
+        let mut q = vec![0.0f32; nb * w.idx_q.rows];
+        matmul(pool, &w.idx_q, &xa, &mut q);
+        q
+    } else {
+        Vec::new()
+    };
+    let kv_dim = c.n_head_kv * hd;
+    let group = c.n_head / c.n_head_kv;
+    let scale = 1.0 / sqrtf(hd as f32);
+    let mut out = vec![0.0f32; nb * c.n_head * hd];
+    for b in 0..nb {
+        let pos = st.pos + b;
+        let kb = &mut k[b * kr..(b + 1) * kr];
+        for h in 0..c.n_head_kv {
+            let kh = &mut kb[h * hd..(h + 1) * hd];
+            rms_norm(kh, Some(&w.k_norm), c.eps);
+            rope(c, kh, pos);
+        }
+        st.k[ai].extend_from_slice(kb);
+        st.v[ai].extend_from_slice(&v[b * vr..(b + 1) * vr]);
+        let iqb = if iq.is_empty() { None } else { Some(&iq[b * w.idx_q.rows..(b + 1) * w.idx_q.rows]) };
+        let sel = qsa_select(c, w, &ik[b * ir..(b + 1) * ir], iqb, st, ai, pos);
+        let n_ctx = pos + 1;
+        let n_seen = sel.as_ref().map_or(n_ctx, |v| v.len());
+        let qgb = &qg[b * qr..(b + 1) * qr];
+        let ob = Out(out[b * c.n_head * hd..].as_mut_ptr());
+        let (ks, vs) = (&st.k[ai], &st.v[ai]);
+        let sel = &sel;
+        pool.run(c.n_head, &|h| {
+            let ob = ob;
+            // SAFETY: head h writes its own part of this token's output
+            let o = unsafe { core::slice::from_raw_parts_mut(ob.0.add(h * hd), hd) };
+            let mut q = qgb[h * 2 * hd..h * 2 * hd + hd].to_vec();
+            rms_norm(&mut q, Some(&w.q_norm), c.eps);
+            rope(c, &mut q, pos);
+            let kvh = h / group;
+            let seen = |i: usize| sel.as_ref().map_or(i, |v| v[i]);
+            let mut scores = vec![0.0f32; n_seen];
+            for (i, sc) in scores.iter_mut().enumerate() {
+                let t = seen(i);
+                let kt = &ks[t * kv_dim + kvh * hd..t * kv_dim + (kvh + 1) * hd];
+                *sc = q.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+            }
+            softmax(&mut scores);
+            o.fill(0.0);
+            for (i, &p) in scores.iter().enumerate() {
+                let t = seen(i);
+                let vt = &vs[t * kv_dim + kvh * hd..t * kv_dim + (kvh + 1) * hd];
+                for (a, b) in o.iter_mut().zip(vt) {
+                    *a += p * b;
+                }
+            }
+            let gate = &qgb[h * 2 * hd + hd..(h + 1) * 2 * hd];
+            for (a, g) in o.iter_mut().zip(gate) {
+                *a *= sigmoid(*g);
+            }
+        });
+    }
+    let oa = acts(&out, c.n_head * hd);
+    let mut y = vec![0.0f32; nb * n];
+    matmul(pool, &w.o, &oa, &mut y);
+    y
+}
+
+fn deltanet(c: &Config, w: &Delta, x: &[f32], st: &mut State, di: usize, pool: &dyn Pool) -> Vec<f32> {
+    let n = c.n_embd;
+    let nb = x.len() / n;
+    let dk = c.ssm_state; // 128, also the value head size
+    let nk = c.ssm_groups; // 16 key heads
+    let nv = c.ssm_heads; // 32 value heads
+    let key_dim = dk * nk;
+    let conv_ch = key_dim * 2 + dk * nv;
+    let xa = acts(x, n);
+    let zr = w.qkvz.rows;
+    let mut qkvz = vec![0.0f32; nb * zr];
+    matmul(pool, &w.qkvz, &xa, &mut qkvz);
+    let bar = w.beta_alpha.rows;
+    let mut ba_all = vec![0.0f32; nb * bar];
+    matmul(pool, &w.beta_alpha, &xa, &mut ba_all);
+    let kc = c.ssm_conv;
+    let scale = 1.0 / sqrtf(dk as f32);
+    let mut out = vec![0.0f32; nb * nv * dk];
+    let mut conv = vec![0.0f32; conv_ch];
+    for b in 0..nb {
+        let qkvz = &qkvz[b * zr..(b + 1) * zr];
+        let ba = &ba_all[b * bar..(b + 1) * bar];
+        // the causal convolution over the last `ssm_conv` inputs
+        let hist = &mut st.conv[di];
+        for ch in 0..conv_ch {
+            let wt = &w.conv[ch * kc..(ch + 1) * kc];
+            let mut sum = wt[kc - 1] * qkvz[ch];
+            for k in 0..kc - 1 {
+                sum += wt[k] * hist[k * conv_ch + ch];
+            }
+            conv[ch] = silu(sum);
+        }
+        hist.copy_within(conv_ch.., 0);
+        let last = (kc - 2) * conv_ch;
+        hist[last..last + conv_ch].copy_from_slice(&qkvz[..conv_ch]);
+        let (q, rest) = conv.split_at_mut(key_dim);
+        let (k, v) = rest.split_at_mut(key_dim);
+        for h in 0..nk {
+            for t in [&mut q[h * dk..(h + 1) * dk], &mut k[h * dk..(h + 1) * dk]] {
+                let ss: f32 = t.iter().map(|a| a * a).sum();
+                let r = 1.0 / sqrtf(ss + c.eps);
+                t.iter_mut().for_each(|a| *a *= r);
+            }
+        }
+        let z = &qkvz[conv_ch..];
+        let sp = Out(st.s[di].as_mut_ptr());
+        let op = Out(out[b * nv * dk..].as_mut_ptr());
+        let (q, k, v) = (&*q, &*k, &*v);
+        pool.run(nv, &|h| {
+            let (sp, op) = (sp, op);
+            // SAFETY: head h owns its state matrix and its part of `out`
+            let m = unsafe { core::slice::from_raw_parts_mut(sp.0.add(h * dk * dk), dk * dk) };
+            let o = unsafe { core::slice::from_raw_parts_mut(op.0.add(h * dk), dk) };
+            let beta = sigmoid(ba[h]);
+            let g = softplus(ba[nv + h] + w.dt[h]) * w.a[h];
+            let decay = expf(g);
+            let kh = &k[(h % nk) * dk..(h % nk + 1) * dk];
+            let qh = &q[(h % nk) * dk..(h % nk + 1) * dk];
+            let vh = &v[h * dk..(h + 1) * dk];
+            for j in 0..dk {
+                let row = &mut m[j * dk..(j + 1) * dk];
+                let mut sum = 0.0f32;
+                for i in 0..dk {
+                    row[i] *= decay;
+                    sum += row[i] * kh[i];
+                }
+                let delta = (vh[j] - sum) * beta;
+                let mut acc = 0.0f32;
+                for i in 0..dk {
+                    row[i] += kh[i] * delta;
+                    acc += row[i] * qh[i];
+                }
+                o[j] = acc * scale;
+            }
+            // gated norm: rms over the head, weight, sigmoid of z
+            rms_norm(o, Some(&w.norm), c.eps);
+            for j in 0..dk {
+                o[j] *= sigmoid(z[h * dk + j]);
+            }
+        });
+    }
+    let oa = acts(&out, nv * dk);
+    let mut y = vec![0.0f32; nb * n];
+    matmul(pool, &w.out, &oa, &mut y);
+    y
+}
+
+fn moe(c: &Config, w: &Layer, x: &[f32], pool: &dyn Pool) -> Vec<f32> {
+    let n = c.n_embd;
+    let ff = c.n_ff_exp;
+    let nb = x.len() / n;
+    let xa = acts(x, n);
+    let ne = c.n_expert;
+    let mut probs = vec![0.0f32; nb * ne];
+    matmul(pool, &w.router, &xa, &mut probs);
+    let mut sg = vec![0.0f32; nb];
+    matmul(pool, &w.shared_gate, &xa, &mut sg);
+    // which tokens go to which expert, with what weight
+    let mut users: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+    for b in 0..nb {
+        let p = &mut probs[b * ne..(b + 1) * ne];
+        softmax(p);
+        let mut order: Vec<usize> = (0..ne).collect();
+        order.sort_by(|&a, &bb| p[bb].partial_cmp(&p[a]).unwrap_or(core::cmp::Ordering::Equal));
+        let chosen = &order[..c.n_expert_used];
+        let total: f32 = chosen.iter().map(|&e| p[e]).sum();
+        for &e in chosen {
+            users[e].push((b, p[e] / total));
+        }
+    }
+    let mut y = vec![0.0f32; nb * n];
+    // the routed experts, then the shared one (all tokens, gate sigmoid(sg))
+    for e in 0..=ne {
+        let (gate, up, down, who): (Mat, Mat, Mat, Vec<(usize, f32)>) = if e < ne {
+            if users[e].is_empty() {
+                continue;
+            }
+            (w.gate_exps.part(e * ff, ff), w.up_exps.part(e * ff, ff), w.down_exps.part(e * n, n), core::mem::take(&mut users[e]))
+        } else {
+            (w.gate_sh, w.up_sh, w.down_sh, (0..nb).map(|b| (b, sigmoid(sg[b]))).collect())
+        };
+        let ins: Vec<Act> = who
+            .iter()
+            .map(|&(b, _)| {
+                let mut a = Act::new(n);
+                a.set(&x[b * n..(b + 1) * n]);
+                a
+            })
+            .collect();
+        let m = who.len();
+        let mut g = vec![0.0f32; m * ff];
+        matmul(pool, &gate, &ins, &mut g);
+        let mut u = vec![0.0f32; m * ff];
+        matmul(pool, &up, &ins, &mut u);
+        let hs: Vec<Act> = (0..m)
+            .map(|i| {
+                let h: Vec<f32> = (0..ff).map(|j| silu(g[i * ff + j]) * u[i * ff + j]).collect();
+                let mut a = Act::new(ff);
+                a.set(&h);
+                a
+            })
+            .collect();
+        let mut d = vec![0.0f32; m * n];
+        matmul(pool, &down, &hs, &mut d);
+        for (i, &(b, wt)) in who.iter().enumerate() {
+            for j in 0..n {
+                y[b * n + j] += d[i * n + j] * wt;
+            }
+        }
+    }
+    y
+}
+
+fn ple_apply(c: &Config, w: &Ple, emb: &[f32], res: &mut [f32], hist: &mut [f32], pool: &dyn Pool) {
+    let n = c.n_embd;
+    let hc = c.hc;
+    let hd = n * hc;
+    let width = w.key.cols;
+    let nb = emb.len() / width;
+    let ea = acts(emb, width);
+    let kr = w.key.rows;
+    let mut key_all = vec![0.0f32; nb * kr];
+    matmul(pool, &w.key, &ea, &mut key_all);
+    let mut value_all = vec![0.0f32; nb * n];
+    matmul(pool, &w.value, &ea, &mut value_all);
+    let kern = c.ple_conv;
+    let dil = c.ple_ngram;
+    let h = (kern - 1) * dil; // history length
+    let mut gated = vec![0.0f32; hd];
+    for b in 0..nb {
+        let key = &mut key_all[b * kr..(b + 1) * kr];
+        let value = &value_all[b * n..(b + 1) * n];
+        let resb = &mut res[b * hd..(b + 1) * hd];
+        for st in 0..hc {
+            let r = st * n..(st + 1) * n;
+            rms_norm(&mut key[r.clone()], Some(&w.norm_key[r.clone()]), c.eps);
+            let mut q = resb[r.clone()].to_vec();
+            rms_norm(&mut q, Some(&w.norm_query[r.clone()]), c.eps);
+            let sc = key[r.clone()].iter().zip(&q).map(|(a, b)| a * b).sum::<f32>() / sqrtf(n as f32);
+            let mag = sqrtf(sc.abs().max(1e-6));
+            let sign = if sc > 0.0 {
+                1.0
+            } else if sc < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            let gate = sigmoid(sign * mag);
+            for i in 0..n {
+                gated[st * n + i] = value[i] * gate;
+            }
+        }
+        let mut normed = gated.clone();
+        for st in 0..hc {
+            let r = st * n..(st + 1) * n;
+            rms_norm(&mut normed[r.clone()], Some(&w.norm_conv[r]), c.eps);
+        }
+        // depthwise causal convolution, dilated by the n-gram size:
+        // out[ch] = sum_k w[ch][k] * x[ch][t - (K-1-k)*dil]
+        for ch in 0..hd {
+            let wt = &w.conv[ch * kern..(ch + 1) * kern];
+            let mut sum = wt[kern - 1] * normed[ch];
+            for k in 0..kern - 1 {
+                let back = (kern - 1 - k) * dil; // 1..=h steps back
+                sum += wt[k] * hist[(h - back) * hd + ch];
+            }
+            resb[ch] += gated[ch] + silu(sum);
+        }
+        hist.copy_within(hd.., 0);
+        hist[(h - 1) * hd..].copy_from_slice(&normed);
+    }
+}
+
+const KPOOL: usize = 4;
+const BUDGET: usize = 2048;
+
+/// Keeps the indexer's keys up to date (`raw`: this token's raw key) and,
+/// when the token sees more blocks than the budget, picks the positions it
+/// attends to (`iq`: its indexer queries, given then).
+fn qsa_select(c: &Config, w: &Attn, raw: &[f32], iq: Option<&[f32]>, st: &mut State, ai: usize, pos: usize) -> Option<Vec<usize>> {
+    let d = w.idx_k.rows; // 128
+    st.idx_raw[ai].extend_from_slice(raw);
+    if (pos + 1) % KPOOL == 0 {
+        // a block is complete: mean of the raw keys, normed, turned to its first position
+        let first = pos + 1 - KPOOL;
+        let mut k = vec![0.0f32; d];
+        for t in first..=pos {
+            for (a, b) in k.iter_mut().zip(&st.idx_raw[ai][t * d..(t + 1) * d]) {
+                *a += b;
+            }
+        }
+        k.iter_mut().for_each(|a| *a /= KPOOL as f32);
+        rms_norm(&mut k, Some(&w.idx_k_norm), c.eps);
+        rope(c, &mut k, first);
+        st.idx_pool[ai].extend_from_slice(&k);
+    }
+    let visible = (pos + 1) / KPOOL;
+    let top = BUDGET / KPOOL;
+    if visible <= top {
+        return None;
+    }
+    let mut q = iq?.to_vec();
+    let heads = q.len() / d;
+    for h in 0..heads {
+        let qh = &mut q[h * d..(h + 1) * d];
+        rms_norm(qh, Some(&w.idx_q_norm), c.eps);
+        rope(c, qh, pos);
+    }
+    let scale = 1.0 / sqrtf(d as f32);
+    let mut scores: Vec<(f32, usize)> = (0..visible)
+        .map(|b| {
+            let kb = &st.idx_pool[ai][b * d..(b + 1) * d];
+            let mut sc = 0.0f32;
+            for h in 0..heads {
+                let dot: f32 = q[h * d..(h + 1) * d].iter().zip(kb).map(|(a, b)| a * b).sum();
+                sc += dot.max(0.0) * scale;
+            }
+            (sc, b)
+        })
+        .collect();
+    scores.select_nth_unstable_by(top - 1, |a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
+    let mut sel: Vec<usize> = Vec::with_capacity(top * KPOOL + KPOOL);
+    for &(_, b) in &scores[..top] {
+        sel.extend(b * KPOOL..(b + 1) * KPOOL);
+    }
+    sel.extend(visible * KPOOL..=pos);
+    sel.sort_unstable();
+    Some(sel)
+}

@@ -14,6 +14,7 @@ mod fdt;
 mod mmio;
 mod pci;
 mod qcom;
+pub mod smp;
 pub mod serial;
 pub mod sound;
 pub mod thread;

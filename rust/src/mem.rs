@@ -42,8 +42,9 @@ struct Heap {
 /// borrowed, so it has no borrow flag of its own.
 struct HeapCell(UnsafeCell<Heap>);
 
-// SAFETY: one CPU, cooperative threads, and the allocator never yields or
-// calls out, so only one of its functions runs at a time.
+// SAFETY: cooperative threads, the allocator never yields or calls out,
+// and other cores (arch smp) go through LOCK, so only one of its functions
+// runs at a time.
 unsafe impl Sync for HeapCell {}
 
 static HEAP: HeapCell = HeapCell(UnsafeCell::new(Heap { lo: 0, hi: 0, free_list: null_mut(), used: 0 }));
@@ -206,9 +207,32 @@ fn heap() -> &'static mut Heap {
 /// aligned address.
 struct KernelHeap;
 
+/// Held while the heap's lists change: on the phone other cores may
+/// allocate too, inside jobs of the language model (arch smp).
+static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+struct Locked;
+
+impl Locked {
+    fn take() -> Locked {
+        use core::sync::atomic::Ordering;
+        while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        Locked
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        LOCK.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe {
+            let _lock = Locked::take();
             if layout.align() <= 16 {
                 return heap().alloc(layout.size().max(1));
             }
@@ -224,6 +248,7 @@ unsafe impl GlobalAlloc for KernelHeap {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe {
+            let _lock = Locked::take();
             if layout.align() <= 16 {
                 heap().free(ptr)
             } else {
@@ -234,7 +259,10 @@ unsafe impl GlobalAlloc for KernelHeap {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         unsafe {
-            if layout.align() <= 16 && heap().grow(ptr, new_size) {
+            if layout.align() <= 16 && {
+                let _lock = Locked::take();
+                heap().grow(ptr, new_size)
+            } {
                 return ptr;
             }
             let new = self.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));

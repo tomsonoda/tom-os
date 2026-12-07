@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Runs the kernel's language model engine on this computer, to compare it
+//! with llama.cpp before it goes to the phone:
+//!
+//!   cd rust && rustc --edition 2024 -O --cfg host ../tests/host/llm_run.rs -o ../build/llm_run
+//!   build/llm_run MODEL.gguf 248044,9707,11 [tokens to generate] [threads]
+//!
+//! Prints the five best next tokens after the prompt, then generates
+//! greedily and prints the token ids.
+#![allow(dead_code)]
+extern crate alloc;
+
+#[path = "../../rust/src/llm/mod.rs"]
+mod llm;
+#[path = "../../rust/src/json.rs"]
+mod json;
+
+use llm::qwen4::{Model, Pool};
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Worker threads that spin waiting for work: each `run` hands out job
+/// numbers until they are used up.
+struct Threads {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    job: Mutex<Option<(usize, usize)>>, // (fat pointer parts of the closure)
+    generation: AtomicUsize,
+    next: AtomicUsize,
+    count: AtomicUsize,
+    done: AtomicUsize,
+    active: AtomicUsize,
+}
+
+type Job<'a> = &'a (dyn Fn(usize) + Sync);
+
+impl Threads {
+    fn new(n: usize) -> Threads {
+        let shared = Arc::new(Shared {
+            job: Mutex::new(None),
+            generation: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+        });
+        for _ in 1..n {
+            let s = shared.clone();
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                loop {
+                    let g = s.generation.load(Ordering::Acquire);
+                    if g == seen {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    seen = g;
+                    s.active.fetch_add(1, Ordering::AcqRel);
+                    if let Some((a, b)) = *s.job.lock().unwrap() {
+                        // SAFETY: `run` keeps the closure alive while a worker is active
+                        let f: Job = unsafe { std::mem::transmute::<(usize, usize), Job>((a, b)) };
+                        work(&s, f);
+                    }
+                    s.active.fetch_sub(1, Ordering::AcqRel);
+                }
+            });
+        }
+        Threads { shared }
+    }
+}
+
+fn work(s: &Shared, f: Job) {
+    let n = s.count.load(Ordering::Acquire);
+    loop {
+        let i = s.next.fetch_add(1, Ordering::AcqRel);
+        if i >= n {
+            break;
+        }
+        f(i);
+        s.done.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Pool for Threads {
+    fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        let s = &self.shared;
+        if n <= 1 {
+            (0..n).for_each(f);
+            return;
+        }
+        // SAFETY: only passed to the workers for the duration of this call
+        let parts: (usize, usize) = unsafe { std::mem::transmute::<Job, (usize, usize)>(f) };
+        *s.job.lock().unwrap() = Some(parts);
+        s.next.store(0, Ordering::Release);
+        s.done.store(0, Ordering::Release);
+        s.count.store(n, Ordering::Release);
+        s.generation.fetch_add(1, Ordering::AcqRel);
+        work(s, f);
+        while s.done.load(Ordering::Acquire) < n {
+            std::hint::spin_loop();
+        }
+        // stragglers may still read `next`: make them see the end
+        s.count.store(0, Ordering::Release);
+        *s.job.lock().unwrap() = None;
+        while s.active.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let path = &args[1];
+    if args[2] == "tok" {
+        // tokenize each following argument (\n written as \\n)
+        let mut head = Vec::new();
+        File::open(path).unwrap().take(16 << 20).read_to_end(&mut head).unwrap();
+        let h = llm::gguf::parse(&head).unwrap();
+        let t0 = Instant::now();
+        let tk = llm::tokenizer::Tokenizer::new(&h).unwrap();
+        eprintln!("tokenizer ready in {:.2} s", t0.elapsed().as_secs_f32());
+        for text in &args[3..] {
+            let text = text.replace("\\n", "\n");
+            let ids = tk.encode(text.as_bytes());
+            println!("{}", ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+            assert_eq!(tk.decode(&ids), text.as_bytes());
+        }
+        return;
+    }
+    let tokens: Vec<u32> = args[2].split(',').map(|t| t.trim().parse().unwrap()).collect();
+    let n_gen: usize = args.get(3).map(|v| v.parse().unwrap()).unwrap_or(8);
+    let threads: usize = args.get(4).map(|v| v.parse().unwrap()).unwrap_or(8);
+
+    let mut f = File::open(path).unwrap();
+    let mut head = vec![0u8; 16 << 20];
+    f.read_exact(&mut head).unwrap();
+    let h = llm::gguf::parse(&head).unwrap();
+    let ple = h.tensor("per_layer_token_embd.weight").map(|t| t.offset).unwrap_or(u64::MAX);
+    let trunk = h.tensors.iter().filter(|t| t.offset < ple).map(|t| t.offset + t.bytes() as u64).max().unwrap();
+    let t0 = Instant::now();
+    let mut data = vec![0u8; trunk as usize];
+    f.read_exact_at(&mut data, 0).unwrap();
+    eprintln!("read {} MiB in {:.1} s", trunk >> 20, t0.elapsed().as_secs_f32());
+    let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+    let mut m = Model::new(&h, data).unwrap();
+    fn show(name: &str, v: &[f32]) {
+        let n = v.len();
+        println!("{:<16} {:>10.4} {:>10.4} {:>10.4} ... {:>10.4} {:>10.4} {:>10.4}  sum = {:.6}", name, v[0], v[1], v[2], v[n - 3], v[n - 2], v[n - 1], v.iter().sum::<f32>());
+    }
+    if std::env::var("LLM_TRACE").is_ok() {
+        // SAFETY: before the engine runs
+        unsafe { llm::qwen4::TRACE = Some(show) };
+    }
+    let pool = Threads::new(threads);
+    let (ple_off, row_bytes, _) = m.ple_table.unwrap();
+    let mut ple_row = |row: u64, out: &mut [u8]| {
+        f.read_exact_at(out, ple_off + row * row_bytes as u64).unwrap();
+    };
+    let t0 = Instant::now();
+    if std::env::var("LLM_STEP").is_ok() {
+        for (i, &t) in tokens.iter().enumerate() {
+            m.step(t, &mut ple_row, i + 1 == tokens.len(), &pool).unwrap();
+        }
+    } else {
+        m.feed(&tokens, &mut ple_row, true, &pool).unwrap();
+    }
+    let dt = t0.elapsed().as_secs_f32();
+    eprintln!("prompt: {} tokens in {:.2} s ({:.2} tok/s)", tokens.len(), dt, tokens.len() as f32 / dt);
+    let top = |l: &[f32]| {
+        let mut idx: Vec<usize> = (0..l.len()).collect();
+        idx.sort_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap());
+        idx[..5].iter().map(|&i| format!("{}:{:.3}", i, l[i])).collect::<Vec<_>>().join(" ")
+    };
+    println!("top {}", top(&m.logits));
+    let mut out = Vec::new();
+    let t0 = Instant::now();
+    for i in 0..n_gen {
+        if i > 0 && std::env::var("LLM_TOPS").is_ok() {
+            println!("top {}", top(&m.logits));
+        }
+        let next = (0..m.logits.len()).max_by(|&a, &b| m.logits[a].partial_cmp(&m.logits[b]).unwrap()).unwrap() as u32;
+        out.push(next);
+        m.step(next, &mut ple_row, true, &pool).unwrap();
+    }
+    let dt = t0.elapsed().as_secs_f32();
+    eprintln!("generated {} tokens in {:.2} s ({:.2} tok/s)", n_gen, dt, n_gen as f32 / dt);
+    println!("gen {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+    let tk = llm::tokenizer::Tokenizer::new(&h).unwrap();
+    println!("text {}", String::from_utf8_lossy(&tk.decode(&out)));
+}
