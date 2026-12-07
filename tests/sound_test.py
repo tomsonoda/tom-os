@@ -87,6 +87,16 @@ def main():
             vm.proc.wait(timeout=15)
         step("powers off (QEMU finishes the recording)", halt)
 
+        # some versions of QEMU (11.1 on macOS) leave the lengths in the
+        # header at 0 when they exit; everything recorded is there
+        with open(wav_path, "r+b") as f:
+            head = bytearray(f.read(44))
+            size = os.path.getsize(wav_path)
+            if head[:4] == b"RIFF" and head[36:40] == b"data" and head[4:8] == bytes(4):
+                head[4:8] = struct.pack("<I", size - 8)
+                head[40:44] = struct.pack("<I", size - 44)
+                f.seek(0)
+                f.write(head)
         w = wave.open(wav_path)
         rate, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
         data = struct.unpack("<%dh" % (n * ch), w.readframes(n))

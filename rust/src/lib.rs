@@ -10,7 +10,7 @@ extern crate alloc;
 pub mod rt;
 
 mod arch;
-pub(crate) use arch::{cpu, sound};
+pub(crate) use arch::cpu;
 
 mod agent;
 mod apps;
@@ -37,6 +37,7 @@ mod random;
 mod share;
 mod shell;
 mod snapshot;
+mod sound;
 mod start;
 mod store;
 mod tcp;

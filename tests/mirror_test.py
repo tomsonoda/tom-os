@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Mirroring test: /mirror sends the screen and the finger to a viewer
+"""Mirroring test: /mirror sends the screen, the finger and the sound to a viewer
 (tools/mirror_view.py's Screen, fed here directly) on the host, which QEMU's
 user networking reaches as 10.0.2.2. A screen 720 or more wide is sent at half size.
 
     make ARCH=aarch64 && TOMOS_ARCH=aarch64 python3 tests/mirror_test.py
 """
+import array
 import os
 import socket
 import sys
@@ -81,6 +82,9 @@ def main():
         def boot():
             vm.expect("network up", 90)
             vm.expect(PROMPT)
+            if os.environ.get("TOMOS_ARCH") == "aarch64":
+                # no sound driver: nothing to play on until mirroring
+                vm.command("/lua print(sound.available())", "false", PROMPT)
         step("boots", boot)
 
         def start():
@@ -115,6 +119,30 @@ def main():
             wait(lambda: close(mirrored(W // 2, 200), GREEN), "the app on the viewer", 5)
         step("changes reach the viewer", changes)
 
+        def sound():
+            vm.command("/lua print(sound.available())", "true", PROMPT)
+            vm.command("/info", "sound  :", PROMPT)
+            start = view.sound_count
+            vm.command("/lua sound.tone(440, 400, 'sine') sound.wait() print('played')", "played", PROMPT)
+            wait(lambda: view.sound_count > start + 10, "sound reaches the viewer", 5)
+            time.sleep(0.5)
+            got = [p for p in list(view.sound) if p[0] > start]
+            rate = got[0][2]
+            samples = array.array("h", b"".join(p[3] for p in got))
+            seconds = len(samples) / rate
+            assert 0.35 <= seconds <= 0.5, "%.3f s of sound for a tone of 0.4 s" % seconds
+            # numbered by their place in time: one after the other, no gaps
+            for a, b in zip(got, got[1:]):
+                assert b[1] == a[1] + len(a[3]) // 2, "a gap in the sound at %d" % b[1]
+            crossings = sum(1 for x, y in zip(samples, samples[1:]) if x < 0 <= y)
+            assert abs(crossings / seconds - 440) < 15, "%.0f Hz, not 440" % (crossings / seconds)
+            assert max(samples) > 3000, "too quiet: %d" % max(samples)
+            # silence is not sent
+            n = view.sound_count
+            time.sleep(1)
+            assert view.sound_count == n, "silence is sent"
+        step("the sound of apps is played on the viewer, in time and at its pitch", sound)
+
         def unchanged():
             # the app draws all of its window every frame, the same
             time.sleep(4)
@@ -131,6 +159,8 @@ def main():
             n = view.packets
             time.sleep(1)
             assert view.packets == n, "still sending after /mirror off"
+            if os.environ.get("TOMOS_ARCH") == "aarch64":
+                vm.command("/lua print(sound.available())", "false", PROMPT)
         step("/mirror off stops it", off)
 
         def halt():

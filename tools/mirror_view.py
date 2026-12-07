@@ -7,16 +7,18 @@ Here:
     python3 tools/mirror_view.py [--phone <the phone's IP>]
 
 then open http://localhost:8090 (it opens by itself); F or a double click
-makes it fill the screen. Over the USB cable this computer is 10.0.2.2 and
+makes it fill the screen. The sound of the phone's apps plays here too,
+once the page has been clicked (browsers ask for that). Over the USB cable this computer is 10.0.2.2 and
 the phone 10.0.2.15: /mirror 10.0.2.2 there, --phone 10.0.2.15 here.
 
 The phone sends datagrams to UDP port 7850 (see "mirroring" in
 rust/src/wm.rs): rows of its screen in RGB565 runs, and where the finger
-is. This only watches: nothing is sent to the phone. With --phone,
+is; and the sound of its apps (rust/src/mirror.rs), 24 kHz mono. This only watches: nothing is sent to the phone. With --phone,
 datagrams from other addresses are ignored. The page is served to this
 computer only (127.0.0.1) unless --bind says otherwise.
 """
 import argparse
+import collections
 import http.server
 import socket
 import struct
@@ -40,6 +42,9 @@ class Screen:
         self.finger = (0, 0, 0)
         self.packets = 0
         self.source = None
+        # sound: (number of the packet, number of its first sample, rate, samples)
+        self.sound = collections.deque(maxlen=200)
+        self.sound_count = 0
 
     def resize(self, w, h):
         self.size = (w, h)
@@ -51,6 +56,14 @@ class Screen:
         if len(data) < 12 or data[:2] != b"TM":
             return
         kind = data[2]
+        if kind == 3:
+            at, rate = struct.unpack_from("<IH", data, 4)
+            if 8000 <= rate <= 48000 and len(data) % 2 == 0 and len(data) <= 10 + 2 * 4096:
+                with self.lock:
+                    self.packets += 1
+                    self.sound_count += 1
+                    self.sound.append((self.sound_count, at, rate, data[10:]))
+            return
         w, h = struct.unpack_from("<HH", data, 4)
         if not (0 < w <= 4096 and 0 < h <= 4096):
             return
@@ -90,6 +103,17 @@ class Screen:
                 out.append(bytes(self.rows[y]))
             return b"".join(out)
 
+    def sound_since(self, count):
+        """The sound packets after number `count`: the last number, then for
+        each its first sample, rate, length and samples."""
+        with self.lock:
+            fresh = [p for p in self.sound if p[0] > count]
+            out = [struct.pack("<I", self.sound_count)]
+            for _, at, rate, samples in fresh:
+                out.append(struct.pack("<IHH", at, rate, len(samples) // 2))
+                out.append(samples)
+            return b"".join(out)
+
 
 PAGE = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>tom-os</title>
@@ -101,9 +125,11 @@ html,body{margin:0;height:100%;background:#111;overflow:hidden;font:14px system-
 canvas{display:block;width:100%;height:100%}
 #touch{position:absolute;left:0;top:0}
 #wait{position:absolute;left:0;right:0;top:45%;text-align:center}
+#hear{position:fixed;left:16px;bottom:12px;color:#aaa;cursor:pointer}
 </style></head><body>
 <div id="phone"><div id="wrap"><canvas id="screen"></canvas><canvas id="touch"></canvas>
 <div id="wait">waiting for the phone: /mirror &lt;this computer's IP&gt;</div></div></div>
+<div id="hear">&#128263; click to hear the sound</div>
 <script>
 const scr = document.getElementById('screen'), touch = document.getElementById('touch');
 const wrap = document.getElementById('wrap'), phone = document.getElementById('phone');
@@ -162,7 +188,46 @@ function draw() {
   }
   requestAnimationFrame(draw);
 }
-poll(); draw();
+// sound: each block is played at its place in time, a little later than
+// it arrives; when blocks come late or far too early, the place is found again
+let actx = null, base = null, heard = 0, caught_up = false;
+function hear() {
+  if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+  actx.resume();
+  document.getElementById('hear').style.display = 'none';
+}
+addEventListener('click', hear);
+addEventListener('keydown', hear);
+function play(at, rate, samples) {
+  if (!actx || actx.state !== 'running') return;
+  const now = actx.currentTime;
+  let t = base ? base.t + (at - base.at) / rate : 0;
+  if (!base || base.rate !== rate || t < now + 0.01 || t > now + 0.6) {
+    base = {at, rate, t: now + 0.12};
+    t = base.t;
+  }
+  const buf = actx.createBuffer(1, samples.length, rate), ch = buf.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) ch[i] = samples[i] / 32768;
+  const src = actx.createBufferSource();
+  src.buffer = buf; src.connect(actx.destination); src.start(t);
+}
+async function listen() {
+  try {
+    const r = await fetch('/sound?since=' + heard);
+    const b = await r.arrayBuffer(), v = new DataView(b);
+    const last = v.getUint32(0, true);
+    let at = 4;
+    while (at + 8 <= b.byteLength) {
+      const first = v.getUint32(at, true), rate = v.getUint16(at + 4, true), n = v.getUint16(at + 6, true);
+      at += 8;
+      if (caught_up) play(first, rate, new Int16Array(b.slice(at, at + 2 * n)));
+      at += 2 * n;
+    }
+    heard = last; caught_up = true;  // (what came before the page is not played)
+  } catch (e) {}
+  setTimeout(listen, 20);
+}
+poll(); draw(); listen();
 </script></body></html>
 """
 
@@ -209,6 +274,13 @@ def main():
                     body = screen.since(int(q.get("since", 0)), int(q.get("w", 0)), int(q.get("h", 0)))
                 except ValueError:
                     body = screen.since(0, 0, 0)
+                kind = "application/octet-stream"
+            elif self.path.startswith("/sound"):
+                q = dict(p.split("=", 1) for p in self.path.partition("?")[2].split("&") if "=" in p)
+                try:
+                    body = screen.sound_since(int(q.get("since", 0)))
+                except ValueError:
+                    body = screen.sound_since(0)
                 kind = "application/octet-stream"
             elif self.path == "/":
                 body, kind = PAGE.encode(), "text/html; charset=utf-8"
