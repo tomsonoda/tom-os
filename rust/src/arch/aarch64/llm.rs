@@ -147,8 +147,22 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
     let tok = Tokenizer::new(&h).map_err(String::from)?;
     let (table, row_bytes, _) = model.ple_table.ok_or("the model has no n-gram table")?;
     let cores = smp::start() + 1;
+    little_cores_up();
     kprint!("the model is ready ({cores} cores)\n");
     Ok(Engine { disk, model, tok, ple: (table, row_bytes), seen: Vec::new(), saved: None })
+}
+
+/// The phone starts its four little cores at 1.6 GHz: asks their clock
+/// controller (EPSS, domain 0) for its fastest level, 1.8 GHz. (The big
+/// cores already run at their fastest.)
+fn little_cores_up() {
+    const EPSS_DOMAIN0: usize = 0x17D9_1000;
+    const PERF_STATE: usize = 0x320;
+    let volcano = super::fdt::tree().is_some_and(|t| t.compatible("qcom,volcano-pinctrl").is_some());
+    if volcano {
+        // SAFETY: the clock controller's level register, found on this SoC
+        unsafe { super::mmio::Registers::new(EPSS_DOMAIN0) }.write32(PERF_STATE, 11);
+    }
 }
 
 /// Should this request be answered here?
@@ -180,13 +194,16 @@ pub fn probe(ids: &[u32], step: bool, wait: &dyn Fn()) -> Result<String, String>
         };
         e.model.reset();
         e.seen.clear();
+        for p in &crate::llm::qwen4::PROF {
+            p.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         let t0 = cpu::time_ms();
         if step {
             for (i, &t) in ids.iter().enumerate() {
-                e.model.step(t, &mut row, i + 1 == ids.len(), &Cores)?;
+                smp::on_fast(|| e.model.step(t, &mut row, i + 1 == ids.len(), &Cores))?;
             }
         } else {
-            e.model.feed(ids, &mut row, true, &Cores)?;
+            smp::on_fast(|| e.model.feed(ids, &mut row, true, &Cores))?;
         }
         let ms = cpu::time_ms() - t0;
         let l = &e.model.logits;
@@ -195,6 +212,12 @@ pub fn probe(ids: &[u32], step: bool, wait: &dyn Fn()) -> Result<String, String>
         let mut out = format!("{ms} ms, {} cores:", smp::cores());
         for &i in &idx[..5] {
             out.push_str(&format!(" {}:{:.3}", i, l[i]));
+        }
+        for (i, n) in crate::llm::qwen4::PROF_NAMES.iter().enumerate() {
+            let ns = crate::llm::qwen4::PROF[i].load(core::sync::atomic::Ordering::Relaxed);
+            if ns > 0 {
+                out.push_str(&format!("\n  {n}: {} ms", ns / 1_000_000));
+            }
         }
         Ok(out)
     })
@@ -254,7 +277,7 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
             end = s;
         }
         let last = end == ids.len();
-        e.model.feed(&ids[at..end], &mut row, last, &pool)?;
+        smp::on_fast(|| e.model.feed(&ids[at..end], &mut row, last, &pool))?;
         e.seen.extend_from_slice(&ids[at..end]);
         at = end;
         if e.saved.is_none() && Some(at) == system_end {
@@ -287,7 +310,7 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
             break;
         }
         out.push(next);
-        e.model.step(next, &mut row, true, &pool)?;
+        smp::on_fast(|| e.model.step(next, &mut row, true, &pool))?;
         e.seen.push(next);
         if let Some(m) = trouble.borrow_mut().take() {
             e.model.reset();

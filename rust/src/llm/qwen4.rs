@@ -18,7 +18,7 @@
 
 use super::gguf::{Header, Kind};
 use super::math::*;
-use super::quant::{Act, Mat};
+use super::quant::{dot_f32, Act, Mat};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -26,22 +26,36 @@ use alloc::vec::Vec;
 
 pub const MAX_CONTEXT: usize = 32768;
 
-/// Time spent, by part (only measured on the computer the engine is tried on).
-#[cfg(host)]
-pub static PROF: [core::sync::atomic::AtomicU64; 12] = [const { core::sync::atomic::AtomicU64::new(0) }; 12];
-#[cfg(host)]
-pub const PROF_NAMES: [&str; 12] = ["mm F32", "mm Q4_0", "mm Q2_0", "mm other", "hc_mix", "attention", "deltanet", "moe", "ple", "output", "acts", "embed"];
-#[cfg(host)]
-fn timed<R>(i: usize, f: impl FnOnce() -> R) -> R {
-    let t = std::time::Instant::now();
-    let r = f();
-    PROF[i].fetch_add(t.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
-    r
+/// Time spent, by part, in nanoseconds.
+pub static PROF: [core::sync::atomic::AtomicU64; 18] = [const { core::sync::atomic::AtomicU64::new(0) }; 18];
+pub const PROF_NAMES: [&str; 18] = ["mm F32", "mm Q4_0", "mm Q2_0", "mm other", "hc_mix", "attention", "deltanet", "moe", "ple", "output", "acts", "embed", "hc norm", "hc down", "hc lo", "hc up", "hc mix", "hc combine"];
+
+/// A clock in nanoseconds (0 where there is none).
+fn now_ns() -> u64 {
+    #[cfg(host)]
+    {
+        use std::sync::OnceLock;
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+    #[cfg(all(not(host), target_arch = "aarch64"))]
+    {
+        let (t, f): (u64, u64);
+        // SAFETY: reads the timer
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", "mrs {}, cntfrq_el0", out(reg) t, out(reg) f) };
+        (t as u128 * 1_000_000_000 / f.max(1) as u128) as u64
+    }
+    #[cfg(all(not(host), not(target_arch = "aarch64")))]
+    {
+        0
+    }
 }
-#[cfg(not(host))]
-#[inline(always)]
-fn timed<R>(_: usize, f: impl FnOnce() -> R) -> R {
-    f()
+
+fn timed<R>(i: usize, f: impl FnOnce() -> R) -> R {
+    let t = now_ns();
+    let r = f();
+    PROF[i].fetch_add(now_ns() - t, core::sync::atomic::Ordering::Relaxed);
+    r
 }
 
 /// For checking the engine against llama.cpp: called with names like
@@ -424,11 +438,11 @@ impl<'a> Model<'a> {
                 o
             };
             trace(&|| format!("mixer_out-{}", il), &out[(nb - 1) * n..]);
-            hc_combine(c, &mut res, &out, &inject);
+            timed(17, || hc_combine(c, &mut res, &out, &inject));
             let (mix, inject) = timed(4, || hc_mix(c, &layer.hc_ffn, &res, pool));
             let out = timed(7, || moe(c, layer, &mix, pool));
             trace(&|| format!("ffn_out-{}", il), &out[(nb - 1) * n..]);
-            hc_combine(c, &mut res, &out, &inject);
+            timed(17, || hc_combine(c, &mut res, &out, &inject));
             trace(&|| format!("l_last-{}", il), &res[(nb - 1) * hc * n..]);
         }
         if logits {
@@ -504,6 +518,10 @@ impl State {
 
 /// Splits `x` into vectors of `len` and quantizes each.
 fn acts(x: &[f32], len: usize) -> Vec<Act> {
+    timed(10, || acts_(x, len))
+}
+
+fn acts_(x: &[f32], len: usize) -> Vec<Act> {
     x.chunks(len)
         .map(|v| {
             let mut a = Act::new(len);
@@ -515,24 +533,38 @@ fn acts(x: &[f32], len: usize) -> Vec<Act> {
 
 /// out[b * rows + r] = row r of m times xs[b]; each row is read once.
 fn matmul(pool: &dyn Pool, m: &Mat, xs: &[Act], out: &mut [f32]) {
-    let rows = m.rows;
-    debug_assert!(out.len() >= rows * xs.len());
-    const CHUNK: usize = 32;
-    let jobs = rows.div_ceil(CHUNK);
-    let o = Out(out.as_mut_ptr());
-    let k = match m.kind {
-        Kind::F32 => 0,
-        Kind::Q4_0 => 1,
-        Kind::Q2_0 => 2,
+    debug_assert!(out.len() >= m.rows * xs.len());
+    matmuls(pool, &mut [(*m, xs, out)]);
+}
+
+/// Several products at once, in one hand-out of jobs (fewer waits for the
+/// slowest core than one `matmul` each): (matrix, inputs, output).
+fn matmuls(pool: &dyn Pool, list: &mut [(Mat, &[Act], &mut [f32])]) {
+    // rows per job: up to 32, fewer for a small matrix so that all the
+    // cores get some
+    let chunk = |rows: usize| (rows / 16).clamp(1, 32);
+    let mut starts = Vec::with_capacity(list.len() + 1);
+    starts.push(0);
+    for (m, _, _) in list.iter() {
+        starts.push(starts.last().unwrap() + m.rows.div_ceil(chunk(m.rows)));
+    }
+    let parts: Vec<(Mat, &[Act], Out)> = list.iter_mut().map(|(m, x, o)| (*m, *x, Out(o.as_mut_ptr()))).collect();
+    let k = match list.first().map(|l| l.0.kind) {
+        Some(Kind::F32) => 0,
+        Some(Kind::Q4_0) => 1,
+        Some(Kind::Q2_0) => 2,
         _ => 3,
     };
-    timed(k, || pool.run(jobs, &|j| {
-        let o = o;
-        let r0 = j * CHUNK;
-        for r in r0..(r0 + CHUNK).min(rows) {
+    timed(k, || pool.run(*starts.last().unwrap(), &|j| {
+        let i = starts.partition_point(|&s| s <= j) - 1;
+        let (m, xs, o) = &parts[i];
+        let rows = m.rows;
+        let c = chunk(rows);
+        let r0 = (j - starts[i]) * c;
+        for r in r0..(r0 + c).min(rows) {
             let row = m.row(r);
             for (b, x) in xs.iter().enumerate() {
-                // SAFETY: (b, r) belongs to this job alone
+                // SAFETY: (b, r) of product i belongs to this job alone
                 unsafe { *o.0.add(b * rows + r) = super::quant::dot(m.kind, row, x) };
             }
         }
@@ -548,17 +580,19 @@ fn hc_mix(c: &Config, w: &Hc, res: &[f32], pool: &dyn Pool) -> (Vec<f32>, Vec<f3
     let nb = res.len() / hd;
     let mut xn = res.to_vec();
     // rms per stream, then the gamma of stream s, w.norm[s * n..]
-    for b in 0..nb {
-        for s in 0..hc {
-            let v = &mut xn[(b * hc + s) * n..(b * hc + s + 1) * n];
-            rms_norm(v, None, c.eps);
-            v.iter_mut().zip(&w.norm[s * n..(s + 1) * n]).for_each(|(a, g)| *a *= g);
-        }
-    }
+    let xp = Out(xn.as_mut_ptr());
+    timed(12, || pool.run(nb * hc, &|bs| {
+        let xp = xp;
+        let s = bs % hc;
+        // SAFETY: stream bs of token bs / hc is this job's alone
+        let v = unsafe { core::slice::from_raw_parts_mut(xp.0.add(bs * n), n) };
+        rms_norm(v, Some(&w.norm[s * n..(s + 1) * n]), c.eps);
+    }));
     let a = acts(&xn, hd);
     let rows = w.down.rows;
     let mut lo = vec![0.0f32; nb * rows];
-    matmul(pool, &w.down, &a, &mut lo);
+    timed(13, || matmul(pool, &w.down, &a, &mut lo));
+    let t_lo = now_ns();
     let mut inject = Vec::new();
     let mut lo_act = Vec::with_capacity(nb);
     for b in 0..nb {
@@ -572,19 +606,30 @@ fn hc_mix(c: &Config, w: &Hc, res: &[f32], pool: &dyn Pool) -> (Vec<f32>, Vec<f3
         act.set(&l);
         lo_act.push(act);
     }
+    PROF[14].fetch_add(now_ns() - t_lo, core::sync::atomic::Ordering::Relaxed);
     let mut gate = vec![0.0f32; nb * hd];
-    matmul(pool, &w.up, &lo_act, &mut gate);
+    timed(15, || matmul(pool, &w.up, &lo_act, &mut gate));
+    let t_mix = now_ns();
     let mut mixed = vec![0.0f32; nb * n];
-    for b in 0..nb {
-        let m = &mut mixed[b * n..(b + 1) * n];
+    const PIECE: usize = 256;
+    let pieces = n.div_ceil(PIECE);
+    let mp = Out(mixed.as_mut_ptr());
+    let (xn, gate) = (&xn, &gate);
+    pool.run(nb * pieces, &|j| {
+        let mp = mp;
+        let (b, i0) = (j / pieces, j % pieces * PIECE);
+        let len = PIECE.min(n - i0);
+        // SAFETY: this piece of token b's output is this job's alone
+        let m = unsafe { core::slice::from_raw_parts_mut(mp.0.add(b * n + i0), len) };
         for s in 0..hc {
-            let base = b * hd + s * n;
-            for i in 0..n {
+            let base = b * hd + s * n + i0;
+            for i in 0..len {
                 m[i] += xn[base + i] * sigmoid(gate[base + i]);
             }
         }
         m.iter_mut().for_each(|v| *v /= hc as f32);
-    }
+    });
+    PROF[16].fetch_add(now_ns() - t_mix, core::sync::atomic::Ordering::Relaxed);
     (mixed, inject)
 }
 
@@ -622,13 +667,10 @@ fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &
     let xa = acts(x, n);
     let (qr, kr, vr, ir) = (w.q.rows, w.k.rows, w.v.rows, w.idx_k.rows);
     let mut qg = vec![0.0f32; nb * qr];
-    matmul(pool, &w.q, &xa, &mut qg);
     let mut k = vec![0.0f32; nb * kr];
-    matmul(pool, &w.k, &xa, &mut k);
     let mut v = vec![0.0f32; nb * vr];
-    matmul(pool, &w.v, &xa, &mut v);
     let mut ik = vec![0.0f32; nb * ir];
-    matmul(pool, &w.idx_k, &xa, &mut ik);
+    matmuls(pool, &mut [(w.q, &xa, &mut qg), (w.k, &xa, &mut k), (w.v, &xa, &mut v), (w.idx_k, &xa, &mut ik)]);
     // the indexer's queries, only if some token sees more than the budget
     let iq = if (st.pos + nb) / KPOOL > BUDGET / KPOOL {
         let mut q = vec![0.0f32; nb * w.idx_q.rows];
@@ -706,10 +748,9 @@ fn deltanet(c: &Config, w: &Delta, x: &[f32], st: &mut State, di: usize, pool: &
     let xa = acts(x, n);
     let zr = w.qkvz.rows;
     let mut qkvz = vec![0.0f32; nb * zr];
-    matmul(pool, &w.qkvz, &xa, &mut qkvz);
     let bar = w.beta_alpha.rows;
     let mut ba_all = vec![0.0f32; nb * bar];
-    matmul(pool, &w.beta_alpha, &xa, &mut ba_all);
+    matmuls(pool, &mut [(w.qkvz, &xa, &mut qkvz), (w.beta_alpha, &xa, &mut ba_all)]);
     let kc = c.ssm_conv;
     let scale = 1.0 / sqrtf(dk as f32);
     let mut out = vec![0.0f32; nb * nv * dk];
@@ -756,18 +797,10 @@ fn deltanet(c: &Config, w: &Delta, x: &[f32], st: &mut State, di: usize, pool: &
             let vh = &v[h * dk..(h + 1) * dk];
             for j in 0..dk {
                 let row = &mut m[j * dk..(j + 1) * dk];
-                let mut sum = 0.0f32;
-                for i in 0..dk {
-                    row[i] *= decay;
-                    sum += row[i] * kh[i];
-                }
-                let delta = (vh[j] - sum) * beta;
-                let mut acc = 0.0f32;
-                for i in 0..dk {
-                    row[i] += kh[i] * delta;
-                    acc += row[i] * qh[i];
-                }
-                o[j] = acc * scale;
+                row.iter_mut().for_each(|r| *r *= decay);
+                let delta = (vh[j] - dot_f32(row, kh)) * beta;
+                row.iter_mut().zip(kh).for_each(|(r, k)| *r += k * delta);
+                o[j] = dot_f32(row, qh) * scale;
             }
             // gated norm: rms over the head, weight, sigmoid of z
             rms_norm(o, Some(&w.norm), c.eps);
@@ -806,39 +839,60 @@ fn moe(c: &Config, w: &Layer, x: &[f32], pool: &dyn Pool) -> Vec<f32> {
         }
     }
     let mut y = vec![0.0f32; nb * n];
-    // the routed experts, then the shared one (all tokens, gate sigmoid(sg))
+    // the routed experts, then the shared one (all tokens, gate sigmoid(sg)):
+    // every expert's gate and up in one go, then every down
+    let mut work: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
     for e in 0..=ne {
-        let (gate, up, down, who): (Mat, Mat, Mat, Vec<(usize, f32)>) = if e < ne {
-            if users[e].is_empty() {
-                continue;
+        if e < ne {
+            if !users[e].is_empty() {
+                work.push((e, core::mem::take(&mut users[e])));
             }
-            (w.gate_exps.part(e * ff, ff), w.up_exps.part(e * ff, ff), w.down_exps.part(e * n, n), core::mem::take(&mut users[e]))
         } else {
-            (w.gate_sh, w.up_sh, w.down_sh, (0..nb).map(|b| (b, sigmoid(sg[b]))).collect())
-        };
-        let ins: Vec<Act> = who
-            .iter()
-            .map(|&(b, _)| {
-                let mut a = Act::new(n);
-                a.set(&x[b * n..(b + 1) * n]);
-                a
-            })
-            .collect();
-        let m = who.len();
-        let mut g = vec![0.0f32; m * ff];
-        matmul(pool, &gate, &ins, &mut g);
-        let mut u = vec![0.0f32; m * ff];
-        matmul(pool, &up, &ins, &mut u);
-        let hs: Vec<Act> = (0..m)
-            .map(|i| {
-                let h: Vec<f32> = (0..ff).map(|j| silu(g[i * ff + j]) * u[i * ff + j]).collect();
-                let mut a = Act::new(ff);
-                a.set(&h);
-                a
-            })
-            .collect();
-        let mut d = vec![0.0f32; m * n];
-        matmul(pool, &down, &hs, &mut d);
+            work.push((e, (0..nb).map(|b| (b, sigmoid(sg[b]))).collect()));
+        }
+    }
+    let mats = |e: usize| -> (Mat, Mat, Mat) {
+        if e < ne {
+            (w.gate_exps.part(e * ff, ff), w.up_exps.part(e * ff, ff), w.down_exps.part(e * n, n))
+        } else {
+            (w.gate_sh, w.up_sh, w.down_sh)
+        }
+    };
+    let ins: Vec<Vec<Act>> = work.iter().map(|(_, who)| who.iter().map(|&(b, _)| xa[b].clone()).collect()).collect();
+    let mut gs: Vec<Vec<f32>> = work.iter().map(|(_, who)| vec![0.0f32; who.len() * ff]).collect();
+    let mut us: Vec<Vec<f32>> = gs.clone();
+    {
+        let mut list: Vec<(Mat, &[Act], &mut [f32])> = Vec::new();
+        for (((&(e, _), x), g), u) in work.iter().zip(&ins).zip(gs.iter_mut()).zip(us.iter_mut()) {
+            let (gm, um, _) = mats(e);
+            list.push((gm, x, g));
+            list.push((um, x, u));
+        }
+        matmuls(pool, &mut list);
+    }
+    let hs: Vec<Vec<Act>> = gs
+        .iter()
+        .zip(&us)
+        .map(|(g, u)| {
+            (0..g.len() / ff)
+                .map(|i| {
+                    let h: Vec<f32> = (0..ff).map(|j| silu(g[i * ff + j]) * u[i * ff + j]).collect();
+                    let mut a = Act::new(ff);
+                    a.set(&h);
+                    a
+                })
+                .collect()
+        })
+        .collect();
+    let mut ds: Vec<Vec<f32>> = work.iter().map(|(_, who)| vec![0.0f32; who.len() * n]).collect();
+    {
+        let mut list: Vec<(Mat, &[Act], &mut [f32])> = Vec::new();
+        for ((&(e, _), h), d) in work.iter().zip(&hs).zip(ds.iter_mut()) {
+            list.push((mats(e).2, h, d));
+        }
+        matmuls(pool, &mut list);
+    }
+    for ((_, who), d) in work.iter().zip(&ds) {
         for (i, &(b, wt)) in who.iter().enumerate() {
             for j in 0..n {
                 y[b * n + j] += d[i * n + j] * wt;

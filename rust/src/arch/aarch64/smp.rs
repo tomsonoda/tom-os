@@ -7,12 +7,13 @@
 //! interrupts, no threads, no devices.
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::fdt;
 
 const MAX_CORES: usize = 16;
-const STACK: usize = 64 * 1024;
+const STACK: usize = 256 * 1024;
 
 #[repr(C, align(16))]
 struct Stacks([[u8; STACK]; MAX_CORES]);
@@ -31,6 +32,14 @@ static DONE: AtomicUsize = AtomicUsize::new(0);
 /// cores inside `work`: `run` returns only when none is left in it
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+/// The fastest of the other cores (by the tree's capacity-dmips-mhz): its
+/// MPIDR, and the work handed to it alone (`on_fast`).
+static FAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static ALONE_DATA: AtomicUsize = AtomicUsize::new(0);
+static ALONE_VTABLE: AtomicUsize = AtomicUsize::new(0);
+static ALONE_GENERATION: AtomicUsize = AtomicUsize::new(0);
+static ALONE_DONE: AtomicBool = AtomicBool::new(true);
 
 global_asm!(
     r#"
@@ -144,6 +153,7 @@ pub fn start() -> usize {
     // the values above must be in memory before the others read it uncached
     clean(&raw const smp_ttbr as usize, 64);
     let mut ids = [0u64; MAX_CORES];
+    let mut capacity = [0u32; MAX_CORES];
     let mut n = 0;
     tree.each_named("cpu@", |node| {
         if node.property("device_type").is_some_and(|t| t.starts_with(b"cpu")) {
@@ -151,11 +161,23 @@ pub fn start() -> usize {
                 let id = reg.iter().fold(0u64, |v, &b| v << 8 | b as u64);
                 if n < MAX_CORES {
                     ids[n] = id;
+                    capacity[n] = node.u32("capacity-dmips-mhz").unwrap_or(0);
                     n += 1;
                 }
             }
         }
     });
+    // the fastest other core, the last of equals; none if all are alike
+    let mut fast = None;
+    for i in 0..n {
+        if ids[i] != me && fast.is_none_or(|f: usize| capacity[i] >= capacity[f]) {
+            fast = Some(i);
+        }
+    }
+    let mine = (0..n).find(|&i| ids[i] == me).map_or(0, |i| capacity[i]);
+    if let Some(f) = fast.filter(|&f| capacity[f] > mine) {
+        FAST.store(ids[f], Ordering::Release);
+    }
     let mut started = 0;
     for (i, &id) in ids[..n].iter().enumerate() {
         if id == me {
@@ -229,9 +251,26 @@ fn work_inner() {
 
 #[unsafe(no_mangle)]
 extern "C" fn smp_main() -> ! {
+    let me: u64;
+    // SAFETY: reads this core's number
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) me) };
+    let fast = me & 0xff_00ff_ffff == FAST.load(Ordering::Acquire);
     READY.fetch_add(1, Ordering::AcqRel);
     let mut seen = GENERATION.load(Ordering::Acquire);
+    let mut alone_seen = ALONE_GENERATION.load(Ordering::Acquire);
     loop {
+        if fast {
+            let a = ALONE_GENERATION.load(Ordering::Acquire);
+            if a != alone_seen {
+                alone_seen = a;
+                let (d, v) = (ALONE_DATA.load(Ordering::Acquire), ALONE_VTABLE.load(Ordering::Acquire));
+                // SAFETY: `on_fast` keeps it alive until ALONE_DONE
+                let f: &(dyn Fn() + Sync) = unsafe { core::mem::transmute::<(usize, usize), &(dyn Fn() + Sync)>((d, v)) };
+                f();
+                ALONE_DONE.store(true, Ordering::Release);
+                continue;
+            }
+        }
         let g = GENERATION.load(Ordering::Acquire);
         if g == seen {
             // SAFETY: waits for an event (the first core's sev)
@@ -268,4 +307,47 @@ pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
     while ACTIVE.load(Ordering::SeqCst) != 0 {
         core::hint::spin_loop();
     }
+}
+
+/// Runs `f` on the fastest core (a phone's first core is one of its slow
+/// ones); meanwhile this core does the jobs `run` hands out, as the others.
+/// `f` itself on this core if there is no faster one.
+pub fn on_fast<R>(f: impl FnOnce() -> R) -> R {
+    struct Once<F, R>(UnsafeCell<Option<F>>, UnsafeCell<Option<R>>);
+    // SAFETY: only one core touches it at a time: the fast one while this
+    // one waits for ALONE_DONE
+    unsafe impl<F, R> Sync for Once<F, R> {}
+    let once = Once(UnsafeCell::new(Some(f)), UnsafeCell::new(None));
+    let o = &once;
+    let job = move || {
+        // SAFETY: see above; called once
+        unsafe {
+            let f = (*o.0.get()).take().unwrap();
+            *o.1.get() = Some(f());
+        }
+    };
+    if READY.load(Ordering::Acquire) == 0 || FAST.load(Ordering::Acquire) == u64::MAX {
+        job();
+    } else {
+        let job: &(dyn Fn() + Sync) = &job;
+        // SAFETY: the fast core uses it only until it sets ALONE_DONE
+        let (d, v): (usize, usize) = unsafe { core::mem::transmute::<&(dyn Fn() + Sync), (usize, usize)>(job) };
+        ALONE_DATA.store(d, Ordering::Release);
+        ALONE_VTABLE.store(v, Ordering::Release);
+        ALONE_DONE.store(false, Ordering::Release);
+        ALONE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: wakes cores waiting in wfe
+        unsafe { asm!("dsb ish", "sev", options(nomem, nostack)) };
+        let mut seen = GENERATION.load(Ordering::Acquire);
+        while !ALONE_DONE.load(Ordering::Acquire) {
+            let g = GENERATION.load(Ordering::Acquire);
+            if g != seen {
+                seen = g;
+                work();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    once.1.into_inner().unwrap()
 }

@@ -79,6 +79,7 @@ fn scale(b: &[u8]) -> f32 {
 
 /// A vector ready to be multiplied: as floats and as Q8_0 blocks
 /// (scale as f32, already rounded to f16 as ggml stores it).
+#[derive(Clone)]
 pub struct Act {
     pub f: Vec<f32>,
     pub d: Vec<f32>,
@@ -195,11 +196,17 @@ pub fn dequant_q2_0(row: &[u8], out: &mut [f32]) {
 pub fn dot(kind: Kind, row: &[u8], x: &Act) -> f32 {
     match kind {
         Kind::F32 => {
-            let mut s = 0.0f32;
-            for (c, v) in row.chunks_exact(4).zip(x.f.iter()) {
-                s += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * v;
+            // SAFETY: any bytes are a float
+            let (head, w, _) = unsafe { row.align_to::<f32>() };
+            if head.is_empty() {
+                dot_f32(w, &x.f)
+            } else {
+                let mut s = 0.0f32;
+                for (c, v) in row.chunks_exact(4).zip(x.f.iter()) {
+                    s += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * v;
+                }
+                s
             }
-            s
         }
         Kind::Q4_0 => dot_q4_0(row, &x.d, &x.q),
         Kind::Q2_0 => dot_q2_0(row, &x.d, &x.q),
@@ -214,6 +221,25 @@ pub fn dot(kind: Kind, row: &[u8], x: &Act) -> f32 {
             s
         }
     }
+}
+
+/// Sum of a[i] * b[i], in eight running sums (which the compiler makes
+/// vector instructions of).
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut acc = [0.0f32; 8];
+    let (a8, b8) = (a[..n].chunks_exact(8), b[..n].chunks_exact(8));
+    let (ra, rb) = (a8.remainder(), b8.remainder());
+    for (x, y) in a8.zip(b8) {
+        for k in 0..8 {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (x, y) in ra.iter().zip(rb) {
+        s += x * y;
+    }
+    s
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -271,6 +297,21 @@ mod neon {
     use core::arch::aarch64::*;
     use core::arch::asm;
 
+    /// 16 bytes from anywhere: one ld1 (the kernel is built for strict
+    /// alignment, which would make vld1q_u8 of an odd address 16 byte loads)
+    #[inline(always)]
+    unsafe fn ld(p: *const u8) -> uint8x16_t {
+        let v: uint8x16_t;
+        // SAFETY: the caller's pointer is valid for 16 bytes
+        unsafe { asm!("ld1 {{ {v:v}.16b }}, [{p}]", v = out(vreg) v, p = in(reg) p, options(pure, readonly, nostack, preserves_flags)) };
+        v
+    }
+
+    #[inline(always)]
+    unsafe fn lds(p: *const i8) -> int8x16_t {
+        unsafe { vreinterpretq_s8_u8(ld(p as *const u8)) }
+    }
+
     /// f16 to f32 in one instruction
     #[inline(always)]
     unsafe fn h2f(p: *const u8) -> f32 {
@@ -286,32 +327,37 @@ mod neon {
         let n = row.len() / 18;
         assert!(q.len() >= n * 32 && d.len() >= n);
         // SAFETY: the assert keeps every load inside the slices
+        // (written out, not with a closure: a closure would not get this
+        // function's target features and would call each instruction)
         unsafe {
             let m4 = vdupq_n_u8(15);
             let s8 = vdupq_n_s8(8);
             let mut acc0 = vdupq_n_f32(0.0);
             let mut acc1 = vdupq_n_f32(0.0);
-            let block = |b: usize| -> (int32x4_t, f32) {
-                let blk = row.as_ptr().add(b * 18);
-                let v = vld1q_u8(blk.add(2));
-                let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, m4)), s8);
-                let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v, 4)), s8);
-                let y0 = vld1q_s8(q.as_ptr().add(b * 32));
-                let y1 = vld1q_s8(q.as_ptr().add(b * 32 + 16));
-                let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, y0), hi, y1);
-                (p, h2f(blk) * *d.get_unchecked(b))
-            };
+            let (rp, qp) = (row.as_ptr(), q.as_ptr());
             let mut b = 0;
             while b + 1 < n {
-                let (p0, s0) = block(b);
-                let (p1, s1) = block(b + 1);
-                acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p0), s0);
-                acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(p1), s1);
+                let (x0, x1) = (rp.add(b * 18), rp.add(b * 18 + 18));
+                let (v0, v1) = (ld(x0.add(2)), ld(x1.add(2)));
+                let lo0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4)), s8);
+                let hi0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8);
+                let lo1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4)), s8);
+                let hi1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8);
+                let y = qp.add(b * 32);
+                let p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, lds(y)), hi0, lds(y.add(16)));
+                let p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo1, lds(y.add(32))), hi1, lds(y.add(48)));
+                acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p0), h2f(x0) * *d.get_unchecked(b));
+                acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(p1), h2f(x1) * *d.get_unchecked(b + 1));
                 b += 2;
             }
             if b < n {
-                let (p0, s0) = block(b);
-                acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p0), s0);
+                let x0 = rp.add(b * 18);
+                let v0 = ld(x0.add(2));
+                let lo0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4)), s8);
+                let hi0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8);
+                let y = qp.add(b * 32);
+                let p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, lds(y)), hi0, lds(y.add(16)));
+                acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p0), h2f(x0) * *d.get_unchecked(b));
             }
             vaddvq_f32(vaddq_f32(acc0, acc1))
         }
@@ -330,7 +376,7 @@ mod neon {
                 let blk = row.as_ptr().add(b * 18);
                 // bytes 0..8 hold the first 32 weights, 8..16 the next 32;
                 // weight 4j+p of a half is plane p of byte j
-                let x = vld1q_u8(blk.add(2));
+                let x = ld(blk.add(2));
                 let p0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(x, m3)), one);
                 let p1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(x, 2), m3)), one);
                 let p2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(x, 4), m3)), one);

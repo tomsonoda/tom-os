@@ -267,6 +267,113 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             }
             out.extend(t.into_bytes());
         }
+        // each core's clock, from its cycle counter over 20 ms: (core, MHz)
+        20 => {
+            use core::fmt::Write;
+            use core::sync::atomic::{AtomicU64, Ordering};
+            let rec: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+            super::smp::run(32, &|i| {
+                let (id, f, c0, c1, t0, t1): (u64, u64, u64, u64, u64, u64);
+                // SAFETY: the cycle counter of this core (PMU), and the timer
+                unsafe {
+                    asm!("mrs {}, mpidr_el1", out(reg) id);
+                    asm!("mrs {}, cntfrq_el0", out(reg) f);
+                    asm!("msr pmcr_el0, {}", in(reg) 1u64 | 1 << 2);
+                    asm!("msr pmcntenset_el0, {}", in(reg) 1u64 << 31);
+                    asm!("msr pmccfiltr_el0, xzr");
+                    asm!("isb", "mrs {}, cntvct_el0", "mrs {}, pmccntr_el0", out(reg) t0, out(reg) c0);
+                    let mut t = t0;
+                    while t - t0 < f / 50 {
+                        asm!("isb", "mrs {}, cntvct_el0", out(reg) t);
+                    }
+                    asm!("isb", "mrs {}, cntvct_el0", "mrs {}, pmccntr_el0", out(reg) t1, out(reg) c1);
+                }
+                let mhz = (c1 - c0) * f / (t1 - t0) / 1_000_000;
+                rec[i].store((id >> 8 & 0xF) << 32 | mhz, Ordering::Relaxed);
+            });
+            let mut t = alloc::string::String::new();
+            for r in &rec {
+                let v = r.load(Ordering::Relaxed);
+                let _ = write!(t, "{}:{} ", v >> 32, v & 0xFFFF_FFFF);
+            }
+            out.extend(t.into_bytes());
+        }
+        // the Q4_0 and Q2_0 dot products over 32 MiB of spare memory taken as
+        // rows of 2048: on this core, on the fast core, on all
+        21 => {
+            use crate::llm::gguf::Kind;
+            use crate::llm::quant::{Act, dot};
+            use core::fmt::Write;
+            let Some(&(base, _)) = super::boot::spare().first() else { return Err(2) };
+            let mut x = Act::new(2048);
+            let v: Vec<f32> = (0..2048).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+            x.set(&v);
+            let mut t = alloc::string::String::new();
+            for (kind, rb) in [(Kind::Q4_0, 2048 / 32 * 18), (Kind::Q2_0, 2048 / 64 * 18)] {
+                let rows = (32 << 20) / rb;
+                // SAFETY: spare memory (whatever it holds)
+                let data = unsafe { core::slice::from_raw_parts(base as *const u8, rows * rb) };
+                let one = || {
+                    let t0 = crate::cpu::time_ms();
+                    let mut s = 0.0f32;
+                    for r in 0..rows {
+                        s += dot(kind, &data[r * rb..(r + 1) * rb], &x);
+                    }
+                    (crate::cpu::time_ms() - t0, s)
+                };
+                let (ms0, s0) = one();
+                let (ms1, s1) = super::smp::on_fast(one);
+                let t0 = crate::cpu::time_ms();
+                super::smp::run(rows / 256, &|j| {
+                    let mut s = 0.0f32;
+                    for r in j * 256..(j + 1) * 256 {
+                        s += dot(kind, &data[r * rb..(r + 1) * rb], &x);
+                    }
+                    core::hint::black_box(s);
+                });
+                let ms2 = crate::cpu::time_ms() - t0;
+                let gmac = |ms: u64| (rows * 2048) as u64 / ms.max(1) / 1000;
+                let _ = writeln!(t, "{kind:?}: {rows} rows; this core {ms0} ms ({} M/s), fast core {ms1} ms ({} M/s), all {ms2} ms ({} M/s) [{s0} {s1}]", gmac(ms0), gmac(ms1), gmac(ms2));
+            }
+            out.extend(t.into_bytes());
+        }
+        // memory read with ld1 of 64 bytes: `len` jobs at once, each 64 MiB:
+        // (core, MiB/s) of each, and the total
+        22 => {
+            use core::fmt::Write;
+            use core::sync::atomic::{AtomicU64, Ordering};
+            let Some(&(base, size)) = super::boot::spare().first() else { return Err(2) };
+            let jobs = len.clamp(1, 16);
+            let each = (size / jobs).min(64 << 20) & !63;
+            let rec: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+            let t0 = crate::cpu::time_ms();
+            super::smp::run(jobs, &|i| {
+                let (id, f, a, b): (u64, u64, u64, u64);
+                let start = base + i * each;
+                // SAFETY: reads mapped spare memory
+                unsafe {
+                    asm!("mrs {}, mpidr_el1", out(reg) id);
+                    asm!("mrs {}, cntfrq_el0", out(reg) f);
+                    asm!("isb", "mrs {}, cntvct_el0", out(reg) a);
+                    let mut p = start;
+                    while p < start + each {
+                        asm!("ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{p}]", p = in(reg) p, out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(readonly, nostack));
+                        p += 64;
+                    }
+                    asm!("isb", "mrs {}, cntvct_el0", out(reg) b);
+                }
+                let mibs = (each as u64 >> 20) * f / (b - a).max(1);
+                rec[i].store((id >> 8 & 0xF) << 32 | mibs, Ordering::Relaxed);
+            });
+            let ms = (crate::cpu::time_ms() - t0).max(1);
+            let mut t = alloc::string::String::new();
+            for r in &rec[..jobs] {
+                let v = r.load(Ordering::Relaxed);
+                let _ = write!(t, "{}:{} ", v >> 32, v & 0xFFFF_FFFF);
+            }
+            let _ = write!(t, "total {} MiB/s", (jobs * each) as u64 / ms * 1000 >> 20);
+            out.extend(t.into_bytes());
+        }
         _ => return Err(1),
     }
     Ok(out)
