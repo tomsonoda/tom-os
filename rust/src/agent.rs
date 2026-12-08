@@ -165,7 +165,11 @@ fn clip(s: &[u8], max: usize) -> String {
 /// Sends a chat request to the LLM; gives the HTTP status and the body.
 fn chat(req: &[u8], timeout_ms: u64) -> Result<(i32, Vec<u8>), String> {
     // some machines carry the request for us (the browser)
-    if let Some(result) = llm::post(req, timeout_ms, &tcp::wait_tick) {
+    let wait = || {
+        tcp::wait_tick();
+        crate::sched::keep_going();
+    };
+    if let Some(result) = llm::post(req, timeout_ms, &wait) {
         return result;
     }
     let (ip, port, shown) = endpoint()?;

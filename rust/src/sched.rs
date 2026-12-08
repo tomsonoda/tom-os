@@ -121,6 +121,12 @@ fn tick() {
     IN_TICK.store(false, Ordering::Relaxed);
 }
 
+/// For a thread that is busy for long without waiting (the language model
+/// on the phone): keeps the screen, the keys and the network going.
+pub fn keep_going() {
+    tick();
+}
+
 fn switch_next(idle: bool) {
     me(|t| t.idle = idle);
     tick();
