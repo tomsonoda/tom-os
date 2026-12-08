@@ -20,17 +20,17 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Worker threads that spin waiting for work: each `run` hands out job
-/// numbers until they are used up.
+/// numbers until they are used up (the kernel's arch smp works the same way).
 struct Threads {
-    shared: Arc<Shared>,
+    s: &'static Shared,
 }
 
 struct Shared {
-    job: Mutex<Option<(usize, usize)>>, // (fat pointer parts of the closure)
+    data: AtomicUsize,
+    vtable: AtomicUsize,
     generation: AtomicUsize,
     next: AtomicUsize,
     count: AtomicUsize,
@@ -42,16 +42,11 @@ type Job<'a> = &'a (dyn Fn(usize) + Sync);
 
 impl Threads {
     fn new(n: usize) -> Threads {
-        let shared = Arc::new(Shared {
-            job: Mutex::new(None),
-            generation: AtomicUsize::new(0),
-            next: AtomicUsize::new(0),
-            count: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
-            active: AtomicUsize::new(0),
-        });
+        let z = || AtomicUsize::new(0);
+        let s: &'static Shared = Box::leak(Box::new(Shared {
+            data: z(), vtable: z(), generation: z(), next: z(), count: z(), done: z(), active: z(),
+        }));
         for _ in 1..n {
-            let s = shared.clone();
             std::thread::spawn(move || {
                 let mut seen = 0;
                 loop {
@@ -61,22 +56,27 @@ impl Threads {
                         continue;
                     }
                     seen = g;
-                    s.active.fetch_add(1, Ordering::AcqRel);
-                    if let Some((a, b)) = *s.job.lock().unwrap() {
-                        // SAFETY: `run` keeps the closure alive while a worker is active
-                        let f: Job = unsafe { std::mem::transmute::<(usize, usize), Job>((a, b)) };
-                        work(&s, f);
-                    }
+                    // SeqCst: with `run`'s count store and active load, either this core
+                    // sees the count cleared or `run` sees it active
+                    s.active.fetch_add(1, Ordering::SeqCst);
+                    work(s);
                     s.active.fetch_sub(1, Ordering::AcqRel);
                 }
             });
         }
-        Threads { shared }
+        Threads { s }
     }
 }
 
-fn work(s: &Shared, f: Job) {
-    let n = s.count.load(Ordering::Acquire);
+fn work(s: &Shared) {
+    let n = s.count.load(Ordering::SeqCst);
+    let (d, v) = (s.data.load(Ordering::Acquire), s.vtable.load(Ordering::Acquire));
+    // a late worker sees no job: it must not take a number of the next one
+    if n == 0 || d == 0 {
+        return;
+    }
+    // SAFETY: `run` keeps the closure alive while a worker is active
+    let f: Job = unsafe { std::mem::transmute::<(usize, usize), Job>((d, v)) };
     loop {
         let i = s.next.fetch_add(1, Ordering::AcqRel);
         if i >= n {
@@ -89,26 +89,31 @@ fn work(s: &Shared, f: Job) {
 
 impl Pool for Threads {
     fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let s = &self.shared;
+        let s = self.s;
         if n <= 1 {
             (0..n).for_each(f);
             return;
         }
-        // SAFETY: only passed to the workers for the duration of this call
-        let parts: (usize, usize) = unsafe { std::mem::transmute::<Job, (usize, usize)>(f) };
-        *s.job.lock().unwrap() = Some(parts);
-        s.next.store(0, Ordering::Release);
+        // SAFETY: only used by the workers for the duration of this call
+        let (d, v): (usize, usize) = unsafe { std::mem::transmute::<Job, (usize, usize)>(f) };
+        s.data.store(d, Ordering::Release);
+        s.vtable.store(v, Ordering::Release);
         s.done.store(0, Ordering::Release);
+        s.next.store(0, Ordering::Release);
         s.count.store(n, Ordering::Release);
         s.generation.fetch_add(1, Ordering::AcqRel);
-        work(s, f);
+        work(s);
+        let t0 = Instant::now();
+        let mut said = false;
         while s.done.load(Ordering::Acquire) < n {
             std::hint::spin_loop();
+            if !said && t0.elapsed().as_secs() > 5 {
+                said = true;
+                eprintln!("STUCK n={} done={} next={} count={} active={} gen={}", n, s.done.load(Ordering::SeqCst), s.next.load(Ordering::SeqCst), s.count.load(Ordering::SeqCst), s.active.load(Ordering::SeqCst), s.generation.load(Ordering::SeqCst));
+            }
         }
-        // stragglers may still read `next`: make them see the end
-        s.count.store(0, Ordering::Release);
-        *s.job.lock().unwrap() = None;
-        while s.active.load(Ordering::Acquire) != 0 {
+        s.count.store(0, Ordering::SeqCst);
+        while s.active.load(Ordering::SeqCst) != 0 {
             std::hint::spin_loop();
         }
     }

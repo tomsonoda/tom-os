@@ -268,19 +268,30 @@ fn dot_q2_0(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::scale;
     use core::arch::aarch64::*;
+    use core::arch::asm;
+
+    /// f16 to f32 in one instruction
+    #[inline(always)]
+    unsafe fn h2f(p: *const u8) -> f32 {
+        let h = unsafe { (p as *const u16).read_unaligned() };
+        let f: f32;
+        // SAFETY: a register conversion
+        unsafe { asm!("fmov {t:h}, {h:w}", "fcvt {f:s}, {t:h}", h = in(reg) h as u32, t = out(vreg) _, f = lateout(vreg) f, options(pure, nomem, nostack)) };
+        f
+    }
 
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_q4_0(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
-        // SAFETY: the asserts keep every load inside the slices
+        let n = row.len() / 18;
+        assert!(q.len() >= n * 32 && d.len() >= n);
+        // SAFETY: the assert keeps every load inside the slices
         unsafe {
-            let n = row.len() / 18;
-            assert!(q.len() >= n * 32 && d.len() >= n);
-            let mut acc = vdupq_n_f32(0.0);
             let m4 = vdupq_n_u8(15);
             let s8 = vdupq_n_s8(8);
-            for b in 0..n {
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let block = |b: usize| -> (int32x4_t, f32) {
                 let blk = row.as_ptr().add(b * 18);
                 let v = vld1q_u8(blk.add(2));
                 let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, m4)), s8);
@@ -288,42 +299,55 @@ mod neon {
                 let y0 = vld1q_s8(q.as_ptr().add(b * 32));
                 let y1 = vld1q_s8(q.as_ptr().add(b * 32 + 16));
                 let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, y0), hi, y1);
-                let sc = scale(core::slice::from_raw_parts(blk, 2)) * *d.get_unchecked(b);
-                acc = vmlaq_n_f32(acc, vcvtq_f32_s32(p), sc);
+                (p, h2f(blk) * *d.get_unchecked(b))
+            };
+            let mut b = 0;
+            while b + 1 < n {
+                let (p0, s0) = block(b);
+                let (p1, s1) = block(b + 1);
+                acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p0), s0);
+                acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(p1), s1);
+                b += 2;
             }
-            vaddvq_f32(acc)
+            if b < n {
+                let (p0, s0) = block(b);
+                acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p0), s0);
+            }
+            vaddvq_f32(vaddq_f32(acc0, acc1))
         }
     }
 
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_q2_0(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
-        // SAFETY: the asserts keep every load inside the slices
+        let n = row.len() / 18;
+        assert!(q.len() >= n * 64 && d.len() >= n * 2);
+        // SAFETY: the assert keeps every load inside the slices
         unsafe {
-            let n = row.len() / 18;
-            assert!(q.len() >= n * 64 && d.len() >= n * 2);
-            let mut acc = 0.0f32;
-            let m3 = vdup_n_u8(3);
-            let one = vdup_n_s8(1);
+            let m3 = vdupq_n_u8(3);
+            let one = vdupq_n_s8(1);
+            let mut acc = vdupq_n_f32(0.0);
             for b in 0..n {
                 let blk = row.as_ptr().add(b * 18);
-                let mut sumi = 0.0f32;
-                for k in 0..2 {
-                    let x = vld1_u8(blk.add(2 + k * 8));
-                    // y[4j + p] for p = 0..3, j = 0..7: the weights of plane p
-                    let y = vld4_s8(q.as_ptr().add((b * 2 + k) * 32));
-                    let p0 = vsub_s8(vreinterpret_s8_u8(vand_u8(x, m3)), one);
-                    let p1 = vsub_s8(vreinterpret_s8_u8(vand_u8(vshr_n_u8(x, 2), m3)), one);
-                    let p2 = vsub_s8(vreinterpret_s8_u8(vand_u8(vshr_n_u8(x, 4), m3)), one);
-                    let p3 = vsub_s8(vreinterpret_s8_u8(vshr_n_u8(x, 6)), one);
-                    let mut s = vdot_s32(vdup_n_s32(0), p0, y.0);
-                    s = vdot_s32(s, p1, y.1);
-                    s = vdot_s32(s, p2, y.2);
-                    s = vdot_s32(s, p3, y.3);
-                    sumi += *d.get_unchecked(b * 2 + k) * vaddv_s32(s) as f32;
-                }
-                acc += scale(core::slice::from_raw_parts(blk, 2)) * sumi;
+                // bytes 0..8 hold the first 32 weights, 8..16 the next 32;
+                // weight 4j+p of a half is plane p of byte j
+                let x = vld1q_u8(blk.add(2));
+                let p0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(x, m3)), one);
+                let p1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(x, 2), m3)), one);
+                let p2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(x, 4), m3)), one);
+                let p3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(x, 6)), one);
+                // y deinterleaved: lane j of vector p is y[4j + p], over both halves
+                let y = vld4q_s8(q.as_ptr().add(b * 64));
+                let mut s = vdotq_s32(vdupq_n_s32(0), p0, y.0);
+                s = vdotq_s32(s, p1, y.1);
+                s = vdotq_s32(s, p2, y.2);
+                s = vdotq_s32(s, p3, y.3);
+                // lanes 0, 1 belong to the first half, 2, 3 to the second
+                let dx = h2f(blk);
+                let (d0, d1) = (*d.get_unchecked(b * 2) * dx, *d.get_unchecked(b * 2 + 1) * dx);
+                let sc = vcombine_f32(vdup_n_f32(d0), vdup_n_f32(d1));
+                acc = vmlaq_f32(acc, vcvtq_f32_s32(s), sc);
             }
-            acc
+            vaddvq_f32(acc)
         }
     }
 }

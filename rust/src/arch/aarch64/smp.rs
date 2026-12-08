@@ -199,15 +199,20 @@ pub fn cores() -> usize {
 type Job<'a> = &'a (dyn Fn(usize) + Sync);
 
 fn work() {
-    ACTIVE.fetch_add(1, Ordering::AcqRel);
+    // SeqCst, as `run`'s COUNT store and ACTIVE load: either this core sees
+    // COUNT cleared or `run` sees it active (Release/Acquire alone would let
+    // a late core take numbers of the next job with this job's count)
+    ACTIVE.fetch_add(1, Ordering::SeqCst);
     work_inner();
     ACTIVE.fetch_sub(1, Ordering::AcqRel);
 }
 
 fn work_inner() {
-    let n = COUNT.load(Ordering::Acquire);
+    let n = COUNT.load(Ordering::SeqCst);
     let (d, v) = (JOB_DATA.load(Ordering::Acquire), JOB_VTABLE.load(Ordering::Acquire));
-    if d == 0 {
+    // a late core sees no job (COUNT cleared): it must not take a number,
+    // which would be one of the next job's
+    if n == 0 || d == 0 {
         return;
     }
     // SAFETY: `run` keeps the job alive until every number is done
@@ -259,8 +264,8 @@ pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
         core::hint::spin_loop();
     }
     // a late core sees no numbers left; one already inside is waited for
-    COUNT.store(0, Ordering::Release);
-    while ACTIVE.load(Ordering::Acquire) != 0 {
+    COUNT.store(0, Ordering::SeqCst);
+    while ACTIVE.load(Ordering::SeqCst) != 0 {
         core::hint::spin_loop();
     }
 }
