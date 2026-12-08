@@ -89,12 +89,13 @@ fn cmd_info() {
     } else {
         kprint!("display: text\n");
     }
-    let sound = if sound::available() {
-        "AC'97, 48 kHz stereo"
-    } else {
-        "no sound card (start QEMU with -device AC97)"
+    let sound = match (sound::card(), sound::available()) {
+        (Some(card), true) => String::from(card),
+        (None, true) => String::from("no sound card here; played where the screen is mirrored"),
+        (None, false) if cfg!(target_arch = "x86_64") => String::from("no sound card (start QEMU with -device AC97)"),
+        _ => String::from("no sound driver for this machine yet; /mirror plays it on the computer"),
     };
-    kprint!("sound  : {sound}\n");
+    kprint!("sound  : {sound}{}\n", if sound::card().is_some() && sound::available() && crate::mirror::on() { ", and where the screen is mirrored" } else { "" });
     let get = |key| lossy(&agent::setting(key));
     kprint!("llm    : http://{}{}  model={}\n", get("llm"), get("path"), get("model"));
 }
