@@ -96,6 +96,12 @@ impl Act {
             *self = Act::new(x.len());
         }
         self.f.copy_from_slice(x);
+        #[cfg(target_arch = "aarch64")]
+        if x.len() % 32 == 0 {
+            // SAFETY: NEON is always there; the lengths are checked above
+            unsafe { neon::quantize(x, &mut self.d, &mut self.q) };
+            return;
+        }
         for (i, blk) in x.chunks(32).enumerate() {
             let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let d = amax / 127.0;
@@ -162,6 +168,29 @@ impl<'a> Mat<'a> {
                 }
             }
             Kind::Q2_0 => dequant_q2_0(row, out),
+            Kind::Q2S => {
+                for (b, blk) in row.chunks_exact(18).enumerate() {
+                    let d = scale(blk);
+                    for j in 0..64 {
+                        let q = (blk[2 + j / 4] >> ((j % 4) * 2)) & 3;
+                        out[b * 64 + j] = (2 * q as i32 - 3) as f32 * d;
+                    }
+                }
+            }
+            Kind::Q4_K => {
+                for (b, blk) in row.chunks_exact(144).enumerate() {
+                    let (d, dmin) = (scale(blk), scale(&blk[2..]));
+                    for j in 0..8 {
+                        let (sc, m) = k4_scale(&blk[4..16], j);
+                        let (ds, dm) = (d * sc as f32, dmin * m as f32);
+                        let qs = &blk[16 + (j / 2) * 32..16 + (j / 2) * 32 + 32];
+                        for i in 0..32 {
+                            let q = if j % 2 == 0 { qs[i] & 15 } else { qs[i] >> 4 };
+                            out[b * 256 + j * 32 + i] = ds * q as f32 - dm;
+                        }
+                    }
+                }
+            }
             Kind::Q8_0 => {
                 for (b, blk) in row.chunks_exact(34).enumerate() {
                     let d = scale(blk);
@@ -179,6 +208,74 @@ impl<'a> Mat<'a> {
             *o = dot(self.kind, self.row(r0 + i), x);
         }
     }
+}
+
+/// Scale and minimum (6 bits each) of part `j` of a Q4_K block.
+#[inline]
+fn k4_scale(s: &[u8], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (s[j] & 63, s[j + 4] & 63)
+    } else {
+        ((s[j + 4] & 15) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+    }
+}
+
+/// A Q4_K row times the vector: per part of 32,
+/// act scale * (d * sc * sum(q y) - dmin * m * sum(y)).
+fn dot_q4_k(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
+    let mut s = 0.0f32;
+    for (b, blk) in row.chunks_exact(144).enumerate() {
+        let (dd, dmin) = (scale(blk), scale(&blk[2..]));
+        let mut sums = [(0i32, 0i32); 8];
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the block is 144 bytes, and q holds 256 values for it
+        unsafe {
+            neon::sums_q4_k(&blk[16..144], &q[b * 256..b * 256 + 256], &mut sums)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        for j in 0..8 {
+            let qs = &blk[16 + (j / 2) * 32..16 + (j / 2) * 32 + 32];
+            let y = &q[b * 256 + j * 32..b * 256 + j * 32 + 32];
+            for i in 0..32 {
+                let w = if j % 2 == 0 { qs[i] & 15 } else { qs[i] >> 4 };
+                sums[j].0 += w as i32 * y[i] as i32;
+                sums[j].1 += y[i] as i32;
+            }
+        }
+        let mut part = 0.0f32;
+        for j in 0..8 {
+            let (sc, m) = k4_scale(&blk[4..16], j);
+            part += d[b * 8 + j] * (dd * sc as f32 * sums[j].0 as f32 - dmin * m as f32 * sums[j].1 as f32);
+        }
+        s += part;
+    }
+    s
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn dot_q2s(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
+    let mut s = 0.0f32;
+    for (b, blk) in row.chunks_exact(18).enumerate() {
+        let d0 = scale(blk);
+        for k in 0..2 {
+            let y = &q[(b * 2 + k) * 32..(b * 2 + k) * 32 + 32];
+            let mut si = 0i32;
+            for bb in 0..8 {
+                let byte = blk[2 + k * 8 + bb];
+                for p in 0..4 {
+                    si += (2 * ((byte >> (2 * p)) & 3) as i32 - 3) * y[bb * 4 + p] as i32;
+                }
+            }
+            s += d0 * d[b * 2 + k] * si as f32;
+        }
+    }
+    s
+}
+
+#[cfg(target_arch = "aarch64")]
+fn dot_q2s(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
+    // SAFETY: as for dot_q2_0
+    unsafe { neon::dot_q2::<true>(row, d, q) }
 }
 
 pub fn dequant_q2_0(row: &[u8], out: &mut [f32]) {
@@ -210,6 +307,8 @@ pub fn dot(kind: Kind, row: &[u8], x: &Act) -> f32 {
         }
         Kind::Q4_0 => dot_q4_0(row, &x.d, &x.q),
         Kind::Q2_0 => dot_q2_0(row, &x.d, &x.q),
+        Kind::Q2S => dot_q2s(row, &x.d, &x.q),
+        Kind::Q4_K => dot_q4_k(row, &x.d, &x.q),
         _ => {
             let mut s = 0.0f32;
             let m = Mat { kind, data: row, cols: x.f.len(), rows: 1 };
@@ -226,6 +325,18 @@ pub fn dot(kind: Kind, row: &[u8], x: &Act) -> f32 {
 /// Sum of a[i] * b[i], in eight running sums (which the compiler makes
 /// vector instructions of).
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always there; n is within both
+        return unsafe { neon::dot_f32(&a[..n], &b[..n]) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    dot_f32_plain(&a[..n], &b[..n])
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn dot_f32_plain(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let mut acc = [0.0f32; 8];
     let (a8, b8) = (a[..n].chunks_exact(8), b[..n].chunks_exact(8));
@@ -289,7 +400,7 @@ fn dot_q4_0(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 fn dot_q2_0(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
     // SAFETY: as above
-    unsafe { neon::dot_q2_0(row, d, q) }
+    unsafe { neon::dot_q2::<false>(row, d, q) }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -310,6 +421,67 @@ mod neon {
     #[inline(always)]
     unsafe fn lds(p: *const i8) -> int8x16_t {
         unsafe { vreinterpretq_s8_u8(ld(p as *const u8)) }
+    }
+
+    /// Sum of a[i] * b[i] (as long as the shorter): four vectors of
+    /// running sums.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len().min(b.len());
+        // SAFETY: every load is below n
+        unsafe {
+            let (pa, pb) = (a.as_ptr(), b.as_ptr());
+            let mut acc = [vdupq_n_f32(0.0); 4];
+            let mut i = 0;
+            while i + 16 <= n {
+                for k in 0..4 {
+                    acc[k] = vfmaq_f32(acc[k], vld1q_f32(pa.add(i + 4 * k)), vld1q_f32(pb.add(i + 4 * k)));
+                }
+                i += 16;
+            }
+            while i + 4 <= n {
+                acc[0] = vfmaq_f32(acc[0], vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+                i += 4;
+            }
+            let mut s = vaddvq_f32(vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3])));
+            while i < n {
+                s += *pa.add(i) * *pb.add(i);
+                i += 1;
+            }
+            s
+        }
+    }
+
+    /// Q8_0 blocks of `x` (a multiple of 32 long): scales to `d`, values
+    /// to `q`, rounded as roundf does (halves away from zero).
+    #[target_feature(enable = "neon")]
+    pub unsafe fn quantize(x: &[f32], d: &mut [f32], q: &mut [i8]) {
+        let blocks = x.len() / 32;
+        assert!(d.len() >= blocks && q.len() >= blocks * 32);
+        // SAFETY: the assert keeps every access inside the slices
+        unsafe {
+            let (xp, qp) = (x.as_ptr(), q.as_mut_ptr());
+            for b in 0..blocks {
+                let p = xp.add(b * 32);
+                let mut v = [vdupq_n_f32(0.0); 8];
+                let mut m = vdupq_n_f32(0.0);
+                for k in 0..8 {
+                    v[k] = vld1q_f32(p.add(k * 4));
+                    m = vmaxq_f32(m, vabsq_f32(v[k]));
+                }
+                let scale = vmaxvq_f32(m) / 127.0;
+                let id = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+                *d.get_unchecked_mut(b) = super::f16_to_f32(super::f32_to_f16(scale));
+                let mut w = [vdup_n_s16(0); 8];
+                for k in 0..8 {
+                    w[k] = vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(v[k], id)));
+                }
+                for k in 0..4 {
+                    let bytes = vqmovn_s16(vcombine_s16(w[k * 2], w[k * 2 + 1]));
+                    core::ptr::copy_nonoverlapping(&bytes as *const int8x8_t as *const i8, qp.add(b * 32 + k * 8), 8);
+                }
+            }
+        }
     }
 
     /// f16 to f32 in one instruction
@@ -363,24 +535,53 @@ mod neon {
         }
     }
 
+    /// For each of the 8 parts of a Q4_K block: (sum of q * y, sum of y).
     #[target_feature(enable = "neon,dotprod")]
-    pub unsafe fn dot_q2_0(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
+    pub unsafe fn sums_q4_k(qs: &[u8], y: &[i8], out: &mut [(i32, i32); 8]) {
+        assert!(qs.len() >= 128 && y.len() >= 256);
+        // SAFETY: the assert keeps every load inside the slices
+        unsafe {
+            let m = vdupq_n_u8(15);
+            let one = vdupq_n_s8(1);
+            let z = vdupq_n_s32(0);
+            for p in 0..4 {
+                let (a, b) = (ld(qs.as_ptr().add(p * 32)), ld(qs.as_ptr().add(p * 32 + 16)));
+                let ylo = (lds(y.as_ptr().add(p * 64)), lds(y.as_ptr().add(p * 64 + 16)));
+                let yhi = (lds(y.as_ptr().add(p * 64 + 32)), lds(y.as_ptr().add(p * 64 + 48)));
+                let lo = vdotq_s32(vdotq_s32(z, vreinterpretq_s8_u8(vandq_u8(a, m)), ylo.0), vreinterpretq_s8_u8(vandq_u8(b, m)), ylo.1);
+                let hi = vdotq_s32(vdotq_s32(z, vreinterpretq_s8_u8(vshrq_n_u8(a, 4)), yhi.0), vreinterpretq_s8_u8(vshrq_n_u8(b, 4)), yhi.1);
+                let slo = vdotq_s32(vdotq_s32(z, one, ylo.0), one, ylo.1);
+                let shi = vdotq_s32(vdotq_s32(z, one, yhi.0), one, yhi.1);
+                out[p * 2] = (vaddvq_s32(lo), vaddvq_s32(slo));
+                out[p * 2 + 1] = (vaddvq_s32(hi), vaddvq_s32(shi));
+            }
+        }
+    }
+
+    /// Q2_0 row times the vector; SYM: the levels are 2q - 3, not q - 1.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q2<const SYM: bool>(row: &[u8], d: &[f32], q: &[i8]) -> f32 {
         let n = row.len() / 18;
         assert!(q.len() >= n * 64 && d.len() >= n * 2);
         // SAFETY: the assert keeps every load inside the slices
         unsafe {
             let m3 = vdupq_n_u8(3);
             let one = vdupq_n_s8(1);
+            let three = vdupq_n_s8(3);
             let mut acc = vdupq_n_f32(0.0);
             for b in 0..n {
                 let blk = row.as_ptr().add(b * 18);
                 // bytes 0..8 hold the first 32 weights, 8..16 the next 32;
                 // weight 4j+p of a half is plane p of byte j
                 let x = ld(blk.add(2));
-                let p0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(x, m3)), one);
-                let p1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(x, 2), m3)), one);
-                let p2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(x, 4), m3)), one);
-                let p3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(x, 6)), one);
+                let lev = |v: uint8x16_t| {
+                    let v = vreinterpretq_s8_u8(v);
+                    if SYM { vsubq_s8(vshlq_n_s8(v, 1), three) } else { vsubq_s8(v, one) }
+                };
+                let p0 = lev(vandq_u8(x, m3));
+                let p1 = lev(vandq_u8(vshrq_n_u8(x, 2), m3));
+                let p2 = lev(vandq_u8(vshrq_n_u8(x, 4), m3));
+                let p3 = lev(vshrq_n_u8(x, 6));
                 // y deinterleaved: lane j of vector p is y[4j + p], over both halves
                 let y = vld4q_s8(q.as_ptr().add(b * 64));
                 let mut s = vdotq_s32(vdupq_n_s32(0), p0, y.0);

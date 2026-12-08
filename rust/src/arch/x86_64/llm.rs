@@ -13,6 +13,12 @@ pub fn available() -> bool {
 /// How the agent's requests get out, for the start-up line.
 pub const VIA: &str = "";
 
+/// What the model should know about this machine, added to the agent's
+/// instructions.
+pub fn about() -> &'static str {
+    ""
+}
+
 /// Sends a chat request; None if this machine has no such channel.
 pub fn post(_request: &[u8], _timeout_ms: u64, _wait: &dyn Fn()) -> Option<Result<(i32, Vec<u8>), String>> {
     None

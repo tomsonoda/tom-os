@@ -49,6 +49,10 @@ pub enum Kind {
     Q4_0,
     Q8_0,
     Q2_0,
+    /// Q2_0 whose four levels are -3, -1, 1, 3 times the scale (a model
+    /// says so in its header; the tensor type in the file is Q2_0)
+    Q2S,
+    Q4_K,
     Other(u32),
 }
 
@@ -59,6 +63,7 @@ impl Kind {
             1 => Kind::F16,
             2 => Kind::Q4_0,
             8 => Kind::Q8_0,
+            12 => Kind::Q4_K,
             42 => Kind::Q2_0,
             t => Kind::Other(t),
         }
@@ -70,7 +75,8 @@ impl Kind {
             Kind::F16 => (1, 2),
             Kind::Q4_0 => (32, 18),
             Kind::Q8_0 => (32, 34),
-            Kind::Q2_0 => (64, 18),
+            Kind::Q2_0 | Kind::Q2S => (64, 18),
+            Kind::Q4_K => (256, 144),
             Kind::Other(_) => (1, 0),
         }
     }

@@ -45,6 +45,12 @@ pub fn time_ms() -> u64 {
     (ticks as u128 * 1000 / TICKS_PER_SECOND.load(Ordering::Relaxed) as u128) as u64
 }
 
+/// Microseconds since start-up.
+pub fn time_us() -> u64 {
+    let ticks = counter().wrapping_sub(TICKS_AT_BOOT.load(Ordering::Relaxed));
+    (ticks as u128 * 1_000_000 / TICKS_PER_SECOND.load(Ordering::Relaxed) as u128) as u64
+}
+
 /// Sleeps until something happens, 1 ms at the latest.
 ///
 /// Interrupts stay masked: a pending one wakes the CPU from WFI without

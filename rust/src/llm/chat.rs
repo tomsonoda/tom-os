@@ -58,7 +58,15 @@ const TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exac
 /// The prompt for a chat request, up to the start of the answer.
 pub fn render(req: &Json) -> Vec<u8> {
     let mut p = Vec::with_capacity(16 * 1024);
-    p.extend_from_slice(b"<|im_start|>system\nReasoning effort is set to off.");
+    // how much the model thinks before it answers: "reasoning_effort" of
+    // the request (off, low, high, xhigh), off if it says nothing
+    let effort = match req.get("reasoning_effort").and_then(Json::as_str) {
+        Some(e) if matches!(e, b"low" | b"high" | b"xhigh") => e,
+        _ => b"off",
+    };
+    p.extend_from_slice(b"<|im_start|>system\nReasoning effort is set to ");
+    p.extend_from_slice(effort);
+    p.push(b'.');
     let tools = req.get("tools").map_or(&[][..], Json::items);
     if !tools.is_empty() {
         p.extend_from_slice(b"\n\n");
@@ -117,7 +125,10 @@ pub fn render(req: &Json) -> Vec<u8> {
             }
         }
     }
-    p.extend_from_slice(b"<|im_start|>assistant\n<think></think>");
+    p.extend_from_slice(b"<|im_start|>assistant\n<think>");
+    if effort == b"off" {
+        p.extend_from_slice(b"</think>");
+    }
     p
 }
 
@@ -181,6 +192,13 @@ pub fn reply(text: &[u8], req: &Json) -> Vec<u8> {
             pa = vend + 12;
         }
         args.push(b'}');
+        // some models write the arguments as JSON instead
+        if n == 0 {
+            if let Some(j) = json::parse(trim(&text[ne + 1..end])).filter(|j| j.is_object()) {
+                args.clear();
+                dumps(&mut args, &j);
+            }
+        }
         calls.push((name, args));
         at = end;
     }

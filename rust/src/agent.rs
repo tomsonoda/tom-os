@@ -120,7 +120,7 @@ fn build_request(conv: &[Message], model: &[u8]) -> Vec<u8> {
     } else {
         "\n\nGraphical mode is OFF (text mode): gfx is not available."
     };
-    json::field(&mut b, "content", format!("{SYSTEM_PROMPT}{mode}").as_bytes());
+    json::field(&mut b, "content", format!("{SYSTEM_PROMPT}{mode}{}", llm::about()).as_bytes());
     b.push(b'}');
     for m in conv {
         b.extend_from_slice(b",{");

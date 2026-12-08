@@ -85,7 +85,7 @@ pub struct Ufs {
 static STARTED: KCell<Option<Result<Ufs, String>>> = KCell::new(None);
 
 /// Is this the phone whose storage this is?
-fn this_phone() -> bool {
+pub fn this_phone() -> bool {
     fdt::tree().is_some_and(|t| t.compatible("qcom,ufshc").is_some() && t.compatible("qcom,volcano-pinctrl").is_some())
 }
 
@@ -375,6 +375,7 @@ impl Disk for Part {
 
 /// Android's "userdata" partition, to read a language model from: where it
 /// starts on logical unit 0 and how long it is, in blocks. Only read.
+#[derive(Clone, Copy)]
 pub struct Userdata {
     start: u64,
     blocks: u64,

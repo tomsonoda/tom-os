@@ -138,6 +138,9 @@ fn main() {
         }
         return;
     }
+    if args[2] == "chat" {
+        return chat(path, &args);
+    }
     let tokens: Vec<u32> = args[2].split(',').map(|t| t.trim().parse().unwrap()).collect();
     let n_gen: usize = args.get(3).map(|v| v.parse().unwrap()).unwrap_or(8);
     let threads: usize = args.get(4).map(|v| v.parse().unwrap()).unwrap_or(8);
@@ -204,4 +207,106 @@ fn main() {
     println!("gen {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
     let tk = llm::tokenizer::Tokenizer::new(&h).unwrap();
     println!("text {}", String::from_utf8_lossy(&tk.decode(&out)));
+}
+
+/// llm_run MODEL chat REQUEST.json [most tokens] [threads]: answers a chat
+/// request as the phone does, and prints the reply (JSON) and the speed.
+fn chat(path: &str, args: &[String]) {
+    let request = std::fs::read(&args[3]).unwrap();
+    let most: usize = args.get(4).map(|v| v.parse().unwrap()).unwrap_or(4096);
+    let threads: usize = args.get(5).map(|v| v.parse().unwrap()).unwrap_or(8);
+    let mut f = File::open(path).unwrap();
+    let mut head = vec![0u8; 16 << 20];
+    f.read_exact(&mut head).unwrap();
+    let h = llm::gguf::parse(&head).unwrap();
+    let ple = h.tensor("per_layer_token_embd.weight").map(|t| t.offset).unwrap_or(u64::MAX);
+    let trunk = h.tensors.iter().filter(|t| t.offset < ple).map(|t| t.offset + t.bytes() as u64).max().unwrap();
+    let mut data = vec![0u8; trunk as usize];
+    f.read_exact_at(&mut data, 0).unwrap();
+    let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+    // LLM_CACHE_MB: as on the phone, the routed experts are read from the
+    // file when needed, and this much memory keeps them
+    let cache_mb: Option<usize> = std::env::var("LLM_CACHE_MB").ok().map(|v| v.parse().unwrap());
+    let mut m = match cache_mb {
+        None => Model::new(&h, data).unwrap(),
+        Some(_) => Model::with(&h, &|t| (!t.name.contains("_exps.")).then(|| &data[t.offset as usize..t.offset as usize + t.bytes()])).unwrap(),
+    };
+    if let Some(mb) = cache_mb {
+        let mem: &'static mut [u8] = Box::leak(vec![0u8; mb << 20].into_boxed_slice());
+        let f2 = File::open(path).unwrap();
+        let read = move |off: u64, to: *mut u8, n: usize| -> Result<(), String> {
+            // SAFETY: the cache's own memory
+            f2.read_exact_at(unsafe { std::slice::from_raw_parts_mut(to, n) }, off).map_err(|e| e.to_string())
+        };
+        let c = llm::experts::Cache::new(&h, m.cfg.n_layer, m.cfg.n_expert, &[(mem.as_ptr() as usize, mem.len())], 4096, read).unwrap();
+        eprintln!("experts from the file; room for {} of {}", c.places(), m.cfg.n_layer * m.cfg.n_expert);
+        m.experts = Some(Box::new(c));
+    }
+    let tk = llm::tokenizer::Tokenizer::new(&h).unwrap();
+    let pool = Threads::new(threads);
+    let (ple_off, row_bytes, _) = m.ple_table.unwrap();
+    let mut ple_row = |row: u64, out: &mut [u8]| {
+        f.read_exact_at(out, ple_off + row * row_bytes as u64).unwrap();
+    };
+    let req = json::parse(&request).expect("the request is not JSON");
+    let ids = tk.encode(&llm::chat::render(&req));
+    if let Ok(to) = std::env::var("LLM_IDS") {
+        std::fs::write(format!("{to}.txt"), llm::chat::render(&req)).unwrap();
+        // only the prompt's token numbers, for other tools
+        std::fs::write(to, ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")).unwrap();
+        return;
+    }
+    let t0 = Instant::now();
+    for (i, part) in ids.chunks(256).enumerate() {
+        m.feed(part, &mut ple_row, (i + 1) * 256 >= ids.len(), &pool).unwrap();
+    }
+    let dt = t0.elapsed().as_secs_f32();
+    eprintln!("prompt: {} tokens in {:.1} s ({:.1} tok/s)", ids.len(), dt, ids.len() as f32 / dt);
+    let end = [248046u32, tk.eos];
+    // LLM_SAMPLE: ways to choose, each "temperature,top_k,top_p,presence,repeat,window,seed",
+    // separated by ';' (each starts from the state after the prompt)
+    use llm::sample::{Sampler, Sampling};
+    let ways: Vec<(Sampling, u64)> = match std::env::var("LLM_SAMPLE") {
+        Ok(v) => v
+            .split(';')
+            .map(|w| {
+                let n: Vec<f32> = w.split(',').map(|x| x.trim().parse().unwrap()).collect();
+                (Sampling { temperature: n[0], top_k: n[1] as usize, top_p: n[2], presence: n[3], repeat: n[4], window: n[5] as usize }, n[6] as u64)
+            })
+            .collect(),
+        Err(_) => vec![(Sampling::GREEDY, 1)],
+    };
+    let saved = (m.save(), m.logits.clone());
+    for (k, &(how, seed)) in ways.iter().enumerate() {
+        m.restore(&saved.0);
+        m.logits.copy_from_slice(&saved.1);
+        let mut sampler = Sampler::new(how, seed);
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        // LLM_DRAFT: with guesses checked several at a time (the result must be the same)
+        let draft = std::env::var("LLM_DRAFT").is_ok();
+        let mut writer = llm::draft::Writer::new();
+        let mut seen = ids.clone();
+        let stop = |t: u32| end.contains(&t);
+        let mut next = sampler.next(&m.logits, &out);
+        while !stop(next) && out.len() < most {
+            if draft {
+                let room = most - out.len();
+                next = writer.step(&mut m, &mut sampler, &mut seen, &mut out, next, room, &stop, &mut ple_row, &pool).unwrap();
+            } else {
+                out.push(next);
+                m.step(next, &mut ple_row, true, &pool).unwrap();
+                next = sampler.next(&m.logits, &out);
+            }
+        }
+        let dt = t0.elapsed().as_secs_f32();
+        eprintln!("\n{how:?}: generated {} tokens in {:.1} s ({:.1} tok/s); guessed {}, right {}", out.len(), dt, out.len() as f32 / dt, writer.guessed, writer.right);
+        if let Some(e) = &m.experts {
+            let (hit, miss) = e.counts();
+            eprintln!("experts: {hit} in memory, {miss} read");
+        }
+        let text = tk.decode(&out);
+        println!("=== {k} {how:?} seed {seed}\n--- raw\n{}", String::from_utf8_lossy(&text));
+        println!("--- reply\n{}", String::from_utf8_lossy(&llm::chat::reply(&text, &req)));
+    }
 }

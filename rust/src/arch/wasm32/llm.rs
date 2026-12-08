@@ -17,6 +17,12 @@ pub fn available() -> bool {
 /// How the agent's requests get out, for the start-up line.
 pub const VIA: &str = "through the browser";
 
+/// What the model should know about this machine, added to the agent's
+/// instructions.
+pub fn about() -> &'static str {
+    ""
+}
+
 /// Sends a chat request and waits for the answer: (HTTP status, body).
 /// `wait` is called while waiting (progress display).
 pub fn post(request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Option<Result<(i32, Vec<u8>), String>> {

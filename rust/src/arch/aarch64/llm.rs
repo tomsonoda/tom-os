@@ -20,6 +20,9 @@ use alloc::vec::Vec;
 
 use super::{boot, smp, ufs};
 use crate::llm::qwen4::{Model, Pool, Saved};
+use crate::llm::draft::Writer;
+use crate::llm::experts::Cache;
+use crate::llm::sample::{Sampler, Sampling};
 use crate::llm::tokenizer::Tokenizer;
 use crate::llm::{chat, gguf};
 use crate::rt::KCell;
@@ -28,10 +31,21 @@ use crate::{agent, console, cpu, json, kprint, net};
 /// How the agent's requests get here, for the start-up line.
 pub const VIA: &str = "on the phone";
 
+/// What the model should know about this machine, added to the agent's
+/// instructions.
+pub fn about() -> &'static str {
+    if ufs::this_phone() {
+        "\n\nThis machine is a phone: a touch screen and no keyboard. Apps must be controlled with gfx.mouse() only (a finger on the screen is the left button, at x, y); never use gfx.key or tomos.getkey for controls. For example a paddle follows the finger's x. Every frame: update, gfx.clear, draw everything, gfx.flip(); keep looping forever (the system lets the user close the app)."
+    } else {
+        ""
+    }
+}
+
 /// how much of the file is read to find the header (names, the vocabulary)
 const HEAD: usize = 16 << 20;
 /// the end of an answer
 const IM_END: u32 = 248046;
+const IM_START: u32 = 248045;
 /// tokens fed at once while reading a prompt
 const CHUNK: usize = 256;
 /// the longest answer
@@ -101,23 +115,34 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
     // the weights other than the table, placed in the spare memory: the
     // largest first, each where it fits; each is read in whole blocks, so
     // it gets the blocks around it too
-    let mut tensors: Vec<&gguf::Tensor> = h.tensors.iter().filter(|t| t.offset < ple).collect();
-    tensors.sort_by_key(|t| core::cmp::Reverse(t.bytes()));
     const B: u64 = 4096;
-    let mut free: Vec<(usize, usize)> = boot::spare().to_vec(); // (next address, end)
-    for f in free.iter_mut() {
-        f.1 += f.0;
-    }
-    // (file start, file end, address): one per tensor
-    let mut stretches: Vec<(u64, u64, usize)> = Vec::new();
-    for t in &tensors {
-        let from = t.offset & !(B - 1);
-        let end = (t.offset + t.bytes() as u64).next_multiple_of(B);
-        let need = (end - from) as usize;
-        let f = free.iter_mut().find(|f| f.1 - f.0 >= need).ok_or(String::from("not enough memory for the model"))?;
-        stretches.push((from, end, f.0));
-        f.0 += need;
-    }
+    // (file start, file end, address) of each tensor, and what is left
+    // of the memory: (next address, end)
+    type Laid = (Vec<(u64, u64, usize)>, Vec<(usize, usize)>);
+    let lay = |with_experts: bool| -> Option<Laid> {
+        let mut tensors: Vec<&gguf::Tensor> = h.tensors.iter().filter(|t| t.offset < ple && (with_experts || !t.name.contains("_exps."))).collect();
+        tensors.sort_by_key(|t| core::cmp::Reverse(t.bytes()));
+        let mut free: Vec<(usize, usize)> = boot::spare().to_vec();
+        for f in free.iter_mut() {
+            f.1 += f.0;
+        }
+        let mut stretches = Vec::new();
+        for t in &tensors {
+            let from = t.offset & !(B - 1);
+            let end = (t.offset + t.bytes() as u64).next_multiple_of(B);
+            let need = (end - from) as usize;
+            let f = free.iter_mut().find(|f| f.1 - f.0 >= need)?;
+            stretches.push((from, end, f.0));
+            f.0 += need;
+        }
+        Some((stretches, free))
+    };
+    // all of it if it fits; if not, without the routed experts, which
+    // are then read when a token needs them and kept in the rest
+    let (whole, (mut stretches, free)) = match lay(true) {
+        Some(l) => (true, l),
+        None => (false, lay(false).ok_or(String::from("not enough memory for the model"))?),
+    };
     // read in file order (the storage likes that better)
     stretches.sort_by_key(|s| s.0);
     let total: u64 = stretches.iter().map(|s| s.1 - s.0).sum();
@@ -143,7 +168,17 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
         // SAFETY: read above, and never written again
         Some(unsafe { core::slice::from_raw_parts((at + (t.offset - from) as usize) as *const u8, t.bytes()) })
     };
-    let model = Model::with(&h, &place)?;
+    let mut model = Model::with(&h, &place)?;
+    if !whole {
+        let memory: Vec<(usize, usize)> = free.iter().map(|f| (f.0, f.1 - f.0)).collect();
+        let read = move |from: u64, to: *mut u8, n: usize| -> Result<(), String> {
+            // SAFETY: the cache's own piece of the spare memory
+            unsafe { disk.read_into(from, to as usize, n, &mut |_| {}) }
+        };
+        let cache = Cache::new(&h, model.cfg.n_layer, model.cfg.n_expert, &memory, B, read)?;
+        kprint!("experts are read when needed; {} of {} fit in memory\n", cache.places(), model.cfg.n_layer * model.cfg.n_expert);
+        model.experts = Some(alloc::boxed::Box::new(cache));
+    }
     let tok = Tokenizer::new(&h).map_err(String::from)?;
     let (table, row_bytes, _) = model.ple_table.ok_or("the model has no n-gram table")?;
     let cores = smp::start() + 1;
@@ -164,6 +199,18 @@ fn little_cores_up() {
         unsafe { super::mmio::Registers::new(EPSS_DOMAIN0) }.write32(PERF_STATE, 11);
     }
 }
+
+/// How the last request went (for the debugger).
+static LAST: KCell<String> = KCell::new(String::new());
+
+pub fn last() -> String {
+    LAST.with(|l| l.clone())
+}
+
+/// How the next token is chosen unless a request says otherwise: the
+/// likeliest (this model, cut down to fit a phone, gets facts wrong when
+/// it draws among the likely ones).
+const DEFAULT: Sampling = Sampling::GREEDY;
 
 /// Should this request be answered here?
 fn here() -> bool {
@@ -265,7 +312,11 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
         }
     }
     // the end of the first system message, to keep the state after it
-    let system_end = ids.iter().position(|&t| t == IM_END).map(|i| i + 2).filter(|&i| i <= ids.len());
+    // (the first turn that is not a system message: the template puts the
+    // tools in a system message of their own before the request's)
+    let system_end = (2..ids.len().saturating_sub(1))
+        .find(|&i| ids[0] == IM_START && ids[i] == IM_START && ids[i + 1] != ids[1])
+        .filter(|&i| i > 2);
     let new = ids.len() - e.seen.len();
     if new > 64 {
         kprint!("reading {new} tokens ...\n");
@@ -303,15 +354,43 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
     };
     let mut out = Vec::new();
     let t0 = cpu::time_ms();
-    loop {
-        let l = &e.model.logits;
-        let next = (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32;
-        if next == IM_END || next == e.tok.eos || out.len() >= most {
-            break;
-        }
-        out.push(next);
-        smp::on_fast(|| e.model.step(next, &mut row, true, &pool))?;
-        e.seen.push(next);
+    // as the request says, or as suits this model (which repeats itself
+    // when it always takes the likeliest token)
+    let number = |name: &str, or: f32| match req.get(name) {
+        Some(json::Json::Num(n)) => *n as f32,
+        _ => or,
+    };
+    let how = Sampling {
+        temperature: number("temperature", DEFAULT.temperature),
+        top_k: number("top_k", DEFAULT.top_k as f32) as usize,
+        top_p: number("top_p", DEFAULT.top_p),
+        presence: number("presence_penalty", DEFAULT.presence),
+        repeat: number("repeat_penalty", DEFAULT.repeat),
+        window: DEFAULT.window,
+    };
+    let mut sampler = Sampler::new(how, cpu::entropy());
+    for p in &crate::llm::qwen4::PROF {
+        p.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    // guesses at what comes next are checked several at a time, unless
+    // the request says "draft": false
+    let guessing = !matches!(req.get("draft"), Some(json::Json::Bool(false)));
+    let mut writer = Writer::new();
+    let stop = |t: u32| t == IM_END || t == e.tok.eos;
+    let mut next = sampler.next(&e.model.logits, &out);
+    while !stop(next) && out.len() < most {
+        let room = most - out.len();
+        let (model, seen) = (&mut e.model, &mut e.seen);
+        next = smp::on_fast(|| {
+            if guessing {
+                writer.step(model, &mut sampler, seen, &mut out, next, room, &stop, &mut row, &pool)
+            } else {
+                seen.push(next);
+                out.push(next);
+                model.step(next, &mut row, true, &pool)?;
+                Ok(sampler.next(&model.logits, &out))
+            }
+        })?;
         if let Some(m) = trouble.borrow_mut().take() {
             e.model.reset();
             e.seen.clear();
@@ -333,5 +412,22 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
         out.len() as u64 * 1000 / gen_ms,
         out.len() as u64 * 10000 / gen_ms % 10
     );
+    if writer.guessed > 0 {
+        kprint!("({} of {} guessed tokens were right)\n", writer.right, writer.guessed);
+    }
+    LAST.with(|l| {
+        *l = format!("{new} tokens read in {prompt_ms} ms, {} written in {gen_ms} ms, {} of {} guesses right\n", out.len(), writer.right, writer.guessed);
+        if let Some(x) = &e.model.experts {
+            let (hit, miss) = x.counts();
+            *l += &format!("experts: {hit} in memory, {miss} read\n");
+        }
+        // where the time of writing went
+        for (i, name) in crate::llm::qwen4::PROF_NAMES.iter().enumerate() {
+            let ns = crate::llm::qwen4::PROF[i].load(core::sync::atomic::Ordering::Relaxed);
+            if ns >= 1_000_000 {
+                l.push_str(&format!("  {name}: {} ms\n", ns / 1_000_000));
+            }
+        }
+    });
     Ok((200, chat::reply(&e.tok.decode(&out), &req)))
 }

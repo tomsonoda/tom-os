@@ -23,9 +23,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tomos-llm"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "tomos-rt"
 version = "0.1.0"
 dependencies = [
  "libm",
  "remedy-lua",
+ "tomos-llm",
 ]

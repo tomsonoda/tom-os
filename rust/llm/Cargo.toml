@@ -1,0 +1,17 @@
+[package]
+name = "tomos-llm"
+version = "0.1.0"
+edition = "2024"
+description = "The tom-os language model engine (rust/src/llm), built apart from the kernel"
+
+# The kernel for ARM is compiled for strict alignment (some of what it
+# touches is mapped as device registers, where an unaligned access
+# faults), and that turns every vector load of this engine into loads of
+# single words. The engine only touches ordinary memory, so it is a crate
+# of its own, compiled without that (see ../Cargo.toml).
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+libm = "0.2"

@@ -109,6 +109,17 @@ class Phone:
         data = struct.pack("<8Q", *[a & (1 << 64) - 1 for a in args])
         return struct.unpack("<4Q", self.one(3, data=data, timeout=10, tries=3))
 
+    def ask(self, request, timeout=1800):
+        """Asks the language model on the phone (request: bytes of JSON of
+        any length); returns the status and the answer."""
+        for i in range(0, len(request), 1024):
+            n = struct.unpack("<I", self.one(24, i, data=request[i:i + 1024], timeout=3))[0]
+            if n != min(i + 1024, len(request)):
+                raise Failed("the request did not arrive whole")
+        status, length = struct.unpack("<II", self.one(25, timeout=timeout, tries=1))
+        body = b"".join(self.one(26, i, 1024, timeout=3) for i in range(0, length, 1024))
+        return status, body
+
     def supply(self, name):
         return struct.unpack("<I", self.one(6, data=name.encode()))[0]
 

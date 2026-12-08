@@ -23,6 +23,8 @@ const MAX: usize = 1400;
 /// The last firmware call, answered again if asked again: the answer may
 /// have been lost, and the call must not be made twice.
 static LAST_CALL: KCell<(u32, Vec<u8>)> = KCell::new((0, Vec::new()));
+/// a long request for the language model (ops 24 to 26), and its answer
+static LONG: KCell<(Vec<u8>, Vec<u8>)> = KCell::new((Vec::new(), Vec::new()));
 
 fn enabled() -> bool {
     crate::mem::arg("debug").is_some_and(|v| v.starts_with('1'))
@@ -374,6 +376,67 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             let _ = write!(t, "total {} MiB/s", (jobs * each) as u64 / ms * 1000 >> 20);
             out.extend(t.into_bytes());
         }
+        // read bandwidth over a working set: `address` KiB for each of `len`
+        // jobs, read over and over (256 MiB each): MiB/s in all
+        23 => {
+            let Some(&(base, size)) = super::boot::spare().first() else { return Err(2) };
+            let jobs = len.clamp(1, 16);
+            let set = ((address as usize) << 10).clamp(4096, size / jobs) & !63;
+            let rounds = ((256usize << 20) / set).max(1);
+            let t0 = crate::cpu::time_us();
+            super::smp::run(jobs, &|i| {
+                let start = base + i * set;
+                for _ in 0..rounds {
+                    let mut p = start;
+                    while p < start + set {
+                        // SAFETY: reads mapped spare memory (prefetches may
+                        // run past it, harmlessly)
+                        unsafe {
+                            match width {
+                                1 => asm!("ldnp q0, q1, [{p}]", "ldnp q2, q3, [{p}, #32]", "ldnp q0, q1, [{p}, #64]", "ldnp q2, q3, [{p}, #96]", p = in(reg) p, out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(readonly, nostack)),
+                                2 => asm!("prfm pldl1strm, [{p}, #1024]", "prfm pldl1strm, [{p}, #1088]", "ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{p}]", "ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{p2}]", p = in(reg) p, p2 = in(reg) p + 64, out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(readonly, nostack)),
+                                3 => asm!("prfm pldl2keep, [{p}, #4096]", "prfm pldl2keep, [{p}, #4160]", "ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{p}]", "ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{p2}]", p = in(reg) p, p2 = in(reg) p + 64, out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(readonly, nostack)),
+                                _ => asm!("ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{p}]", "ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{p2}]", p = in(reg) p, p2 = in(reg) p + 64, out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(readonly, nostack)),
+                            }
+                        }
+                        p += 128;
+                    }
+                }
+            });
+            let us = (crate::cpu::time_us() - t0).max(1);
+            let mibs = (jobs * set * rounds) as u64 / us * 1_000_000 >> 20;
+            out.extend(alloc::format!("{jobs} x {} KiB: {mibs} MiB/s", set >> 10).into_bytes());
+        }
+        // a request too long for one message: its bytes from `address` on
+        // (address 0 starts it anew)
+        24 => LONG.with(|l| {
+            if address == 0 {
+                l.0.clear();
+            }
+            if address == l.0.len() {
+                l.0.extend_from_slice(data);
+            }
+            out.extend((l.0.len() as u32).to_le_bytes());
+        }),
+        // asks the language model with that request; the answer is kept:
+        // its status and length
+        25 => {
+            let request = LONG.with(|l| l.0.clone());
+            let (status, body) = match super::llm::ask(&request, &|| {}) {
+                Ok(r) => r,
+                Err(e) => (0, e.into_bytes()),
+            };
+            out.extend((status as u32).to_le_bytes());
+            out.extend((body.len() as u32).to_le_bytes());
+            LONG.with(|l| l.1 = body);
+        }
+        // `len` bytes of the answer from `address` on
+        26 => LONG.with(|l| {
+            let from = address.min(l.1.len());
+            out.extend_from_slice(&l.1[from..(from + len.min(MAX)).min(l.1.len())]);
+        }),
+        // how the language model's last request went
+        27 => out.extend(super::llm::last().into_bytes()),
         _ => return Err(1),
     }
     Ok(out)

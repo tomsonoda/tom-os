@@ -10,3 +10,6 @@ pub mod qwen4;
 pub mod tokenizer;
 pub mod unicode;
 pub mod chat;
+pub mod sample;
+pub mod draft;
+pub mod experts;

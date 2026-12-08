@@ -1,3 +1,5 @@
+cargo-features = ["profile-rustflags"]
+
 [package]
 name = "tomos-rt"
 version = "0.1.0"
@@ -10,8 +12,13 @@ crate-type = ["staticlib"]
 [dependencies]
 remedy-lua = { path = "../third_party/remedy-lua" }
 libm = "0.2"
+tomos-llm = { path = "llm" }
 
 [profile.release]
 panic = "abort"
 opt-level = 2
 codegen-units = 1
+
+# see llm/Cargo.toml
+[profile.release.package.tomos-llm]
+rustflags = ["-C", "target-feature=-strict-align"]
