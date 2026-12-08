@@ -116,6 +116,43 @@ impl Tree {
         });
     }
 
+    /// Calls `each` for every node right under the top-level node whose
+    /// name starts with `parent` (as the children of /reserved-memory).
+    pub fn each_child<'a>(&'a self, parent: &str, mut each: impl FnMut(&[u8], Node<'a>)) {
+        let s = self.structure;
+        let (mut at, mut depth, mut inside) = (0, 0usize, false);
+        loop {
+            let Some(token) = be32(s, at) else { return };
+            at += 4;
+            match token {
+                1 => {
+                    let Some(len) = s.get(at..).and_then(|rest| rest.iter().position(|&b| b == 0)) else { return };
+                    let name = &s[at..at + len];
+                    at = (at + len + 4) & !3;
+                    depth += 1;
+                    // the root is depth 1, its children 2, theirs 3
+                    if depth == 2 {
+                        inside = name.starts_with(parent.as_bytes());
+                    } else if depth == 3 && inside {
+                        each(name, Node { tree: self, at });
+                    }
+                }
+                2 => {
+                    depth = depth.saturating_sub(1);
+                    if depth < 2 {
+                        inside = false;
+                    }
+                }
+                3 => {
+                    let Some(len) = be32(s, at) else { return };
+                    at = (at + 8 + len + 3) & !3;
+                }
+                4 => {}
+                _ => return,
+            }
+        }
+    }
+
     /// The first node whose name starts with `prefix`.
     pub fn named(&self, prefix: &str) -> Option<Node<'_>> {
         self.find(|name, _| name.starts_with(prefix.as_bytes()))

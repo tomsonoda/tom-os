@@ -277,7 +277,7 @@ mod neon {
         let h = unsafe { (p as *const u16).read_unaligned() };
         let f: f32;
         // SAFETY: a register conversion
-        unsafe { asm!("fmov {t:h}, {h:w}", "fcvt {f:s}, {t:h}", h = in(reg) h as u32, t = out(vreg) _, f = lateout(vreg) f, options(pure, nomem, nostack)) };
+        unsafe { asm!("fmov {t:s}, {h:w}", "fcvt {f:s}, {t:h}", h = in(reg) h as u32, t = out(vreg) _, f = lateout(vreg) f, options(pure, nomem, nostack)) };
         f
     }
 

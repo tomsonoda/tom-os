@@ -147,6 +147,7 @@ struct Layer<'a> {
 }
 
 /// What one sequence has seen so far.
+#[derive(Clone)]
 struct State {
     pos: usize,
     /// the two tokens before the current one, newest first (None: none/EOS)
@@ -165,6 +166,9 @@ struct State {
     /// the PLE convolution's history: (conv - 1) * ngram inputs, oldest first
     ple_hist: Vec<f32>,
 }
+
+/// See `Model::save`.
+pub struct Saved(State);
 
 pub struct Model<'a> {
     pub cfg: Config,
@@ -190,6 +194,12 @@ impl<'a> Model<'a> {
     /// `data` holds the file from its start to at least the end of the
     /// last tensor other than the PLE table.
     pub fn new(h: &Header, data: &'a [u8]) -> Result<Model<'a>, String> {
+        Model::with(h, &|t| data.get(t.offset as usize..t.offset as usize + t.bytes()))
+    }
+
+    /// The same, with each tensor wherever `place` says (the phone keeps
+    /// them in several pieces of memory).
+    pub fn with(h: &Header, place: &dyn Fn(&super::gguf::Tensor) -> Option<&'a [u8]>) -> Result<Model<'a>, String> {
         let int = |k: &str| -> Result<usize, String> {
             h.get(&format!("qwen4exp.{}", k)).and_then(|v| v.int()).map(|v| v as usize).ok_or(format!("{} missing", k))
         };
@@ -203,12 +213,8 @@ impl<'a> Model<'a> {
         let n_layer = int("block_count")?;
         let mat = |name: &str| -> Result<Mat<'a>, String> {
             let t = h.tensor(name).ok_or(format!("tensor {} missing", name))?;
-            let start = t.offset as usize;
-            let end = start + t.bytes();
-            if end > data.len() {
-                return Err(format!("tensor {} is outside the loaded part", name));
-            }
-            Ok(Mat { kind: t.kind, data: &data[start..end], cols: t.row_len(), rows: t.rows() })
+            let data = place(t).ok_or(format!("tensor {} is outside the loaded part", name))?;
+            Ok(Mat { kind: t.kind, data, cols: t.row_len(), rows: t.rows() })
         };
         let vecf = |name: &str| -> Result<Vec<f32>, String> { Ok(floats(&mat(name)?)) };
         let recurrent: Vec<bool> = ints("attention.recurrent_layers").iter().map(|&v| v != 0).collect();
@@ -333,6 +339,16 @@ impl<'a> Model<'a> {
 
     pub fn pos(&self) -> usize {
         self.st.pos
+    }
+
+    /// A copy of what the model has seen, to go back to (the recurrent
+    /// layers cannot forget only the last tokens).
+    pub fn save(&self) -> Saved {
+        Saved(self.st.clone())
+    }
+
+    pub fn restore(&mut self, saved: &Saved) {
+        self.st = saved.0.clone();
     }
 
     /// Feeds one token; see `feed`.

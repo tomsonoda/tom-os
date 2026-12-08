@@ -80,7 +80,8 @@ pub fn set(key: &str, value: &[u8]) -> bool {
     if value.is_empty() || value.len() >= 128 {
         return false;
     }
-    if key == "llm" && parse_endpoint(&lossy(value)).is_err() {
+    // ("phone": the model on the phone itself, see arch llm)
+    if key == "llm" && value != b"phone" && parse_endpoint(&lossy(value)).is_err() {
         return false;
     }
     with_settings(|values| values[i] = value.to_vec());
@@ -179,7 +180,7 @@ fn chat(req: &[u8], timeout_ms: u64) -> Result<(i32, Vec<u8>), String> {
 
 /// Can the LLM be reached at all?
 fn connected() -> bool {
-    net::up() || llm::AVAILABLE
+    net::up() || llm::available()
 }
 
 /// Calls the model with the conversation and appends its reply.

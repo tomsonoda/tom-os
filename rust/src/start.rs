@@ -61,8 +61,8 @@ pub fn main(boot_arg: usize) -> ! {
     let memory = mem::total() >> 20;
     let network = if net::up() {
         "up"
-    } else if crate::arch::llm::AVAILABLE {
-        "through the browser"
+    } else if crate::arch::llm::available() {
+        crate::arch::llm::VIA
     } else {
         "not found"
     };

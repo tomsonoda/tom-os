@@ -123,6 +123,57 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             let key = core::array::from_fn(|i| data[i]);
             wifi::know(&data[32..], key);
         }
+        // where the device tree is, and how long (to read it with 1)
+        12 => {
+            let (at, len) = super::fdt::tree().map_or((0, 0), |t| t.extent());
+            out.extend((at as u64).to_le_bytes());
+            out.extend((len as u64).to_le_bytes());
+        }
+        // the memory: heap and spare pieces; the userdata partition
+        13 => {
+            use core::fmt::Write;
+            let mut t = alloc::string::String::new();
+            let (h, hl) = super::boot::heap();
+            let _ = writeln!(t, "heap {h:#x} {} MiB", hl >> 20);
+            for &(a, l) in super::boot::spare() {
+                let _ = writeln!(t, "spare {a:#x} {} MiB", l >> 20);
+            }
+            match super::ufs::userdata() {
+                Some(Ok(u)) => {
+                    let mut m = [0u8; 4];
+                    let r = u.read(0, &mut m);
+                    let _ = writeln!(t, "userdata {} MiB, starts {:x?} {:?}", u.len() >> 20, m, r.err());
+                }
+                Some(Err(e)) => {
+                    let _ = writeln!(t, "userdata: {e}");
+                }
+                None => t.push_str("userdata: none\n"),
+            }
+            out.extend(t.into_bytes());
+        }
+        // read `len` bytes of userdata into the largest spare piece: ms
+        14 => {
+            let (Some(&(to, size)), Some(Ok(u))) = (super::boot::spare().first(), super::ufs::userdata()) else { return Err(2) };
+            let len = len.min(size) & !4095;
+            let t0 = crate::cpu::time_ms();
+            // SAFETY: spare memory, unused while nothing has loaded a model
+            let r = unsafe { u.read_into(0, to, len, &mut |_| {}) };
+            out.extend((crate::cpu::time_ms() - t0).to_le_bytes());
+            out.extend(r.err().unwrap_or_default().into_bytes());
+        }
+        // start the other cores, and have each say who it is
+        15 => {
+            let n = super::smp::start();
+            let seen = core::sync::atomic::AtomicUsize::new(0);
+            super::smp::run(64, &|_| {
+                let id: u64;
+                // SAFETY: reads this core's number
+                unsafe { asm!("mrs {}, mpidr_el1", out(reg) id) };
+                seen.fetch_or(1 << ((id >> 8) & 0xF), core::sync::atomic::Ordering::Relaxed);
+            });
+            out.extend((n as u64).to_le_bytes());
+            out.extend((seen.into_inner() as u64).to_le_bytes());
+        }
         _ => return Err(1),
     }
     Ok(out)

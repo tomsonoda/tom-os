@@ -255,9 +255,17 @@ struct Machine {
     framebuffer: Option<Framebuffer>,
     /// the memory given to the heap: (address, size)
     heap: (usize, usize),
+    /// the rest of the free memory, mapped as the heap is: (address, size)
+    spare: [(usize, usize); 32],
+    spare_count: usize,
 }
 
-static mut MACHINE: Machine = Machine { banks: [(0, 0); 32], count: 0, framebuffer: None, heap: (0, 0) };
+static mut MACHINE: Machine =
+    Machine { banks: [(0, 0); 32], count: 0, framebuffer: None, heap: (0, 0), spare: [(0, 0); 32], spare_count: 0 };
+
+/// The most the heap gets: the rest is for big things that are placed by
+/// hand (a language model's weights), see `spare`.
+const HEAP_MOST: usize = 2 << 30;
 
 fn machine() -> &'static Machine {
     // SAFETY: written only by `info`, before anything reads it
@@ -278,6 +286,14 @@ pub fn framebuffer() -> Option<Framebuffer> {
 /// The memory given to the heap: (address, size).
 pub fn heap() -> (usize, usize) {
     machine().heap
+}
+
+/// Free memory that is not the heap's, in whole 2 MiB pieces, mapped as
+/// cached memory: (address, size), largest first. Nothing uses it unless
+/// someone takes it (only the language model, which takes it all).
+pub fn spare() -> &'static [(usize, usize)] {
+    let m = machine();
+    &m.spare[..m.spare_count]
 }
 
 /// The value of `key=...` on the command line.
@@ -310,18 +326,37 @@ fn find_framebuffer(tree: Option<&fdt::Tree>, line: &[u8]) -> Option<Framebuffer
     Some(Framebuffer { base, width, height, stride })
 }
 
-/// The largest piece of `bank` that overlaps none of `taken`.
-fn largest_free(bank: (usize, usize), taken: &[(usize, usize)]) -> (usize, usize) {
-    let mut pieces = [(0usize, 0usize); 8]; // (start, end)
-    pieces[0] = (bank.0, bank.0 + bank.1);
-    let mut n = 1;
+/// The parts of `banks` that overlap none of `taken`, adjacent banks
+/// joined, in whole `unit` pieces: (start, end), at most 32 of them.
+fn free_pieces(banks: &[(usize, usize)], taken: &[(usize, usize)], unit: usize) -> ([(usize, usize); 32], usize) {
+    const N: usize = 32;
+    let mut pieces = [(0usize, 0usize); N];
+    let mut n = 0;
+    for &(base, size) in banks {
+        if n < N && size > 0 {
+            pieces[n] = (base, base + size);
+            n += 1;
+        }
+    }
+    pieces[..n].sort_unstable();
+    // join banks that touch or overlap
+    let mut m = 0;
+    for i in 0..n {
+        if m > 0 && pieces[i].0 <= pieces[m - 1].1 {
+            pieces[m - 1].1 = pieces[m - 1].1.max(pieces[i].1);
+        } else {
+            pieces[m] = pieces[i];
+            m += 1;
+        }
+    }
+    n = m;
     for &(t0, t1) in taken.iter().filter(|t| t.0 < t.1) {
-        let mut next = [(0, 0); 8];
+        let mut next = [(0, 0); N];
         let mut m = 0;
         for &(a, b) in &pieces[..n] {
             let parts = if t1 <= a || t0 >= b { [(a, b), (0, 0)] } else { [(a, t0.max(a)), (t1.min(b), b)] };
             for (c, d) in parts {
-                if c < d && m < next.len() {
+                if c < d && m < N {
                     next[m] = (c, d);
                     m += 1;
                 }
@@ -329,7 +364,18 @@ fn largest_free(bank: (usize, usize), taken: &[(usize, usize)]) -> (usize, usize
         }
         (pieces, n) = (next, m);
     }
-    pieces[..n].iter().map(|&(a, b)| (a, b - a)).max_by_key(|p| p.1).unwrap_or((0, 0))
+    // whole pieces only, and only what the translation table covers
+    let mut m = 0;
+    for i in 0..n {
+        let (a, b) = pieces[i];
+        let (a, b) = (a.div_ceil(unit) * unit, (b & !(unit - 1)).min(512 << 30));
+        if a < b {
+            pieces[m] = (a, b);
+            m += 1;
+        }
+    }
+    pieces[..m].sort_unstable_by_key(|p| core::cmp::Reverse(p.1 - p.0));
+    (pieces, m)
 }
 
 /// Reads the device tree and sets up memory: the heap goes into the largest
@@ -374,19 +420,46 @@ pub unsafe fn info(device_tree: usize) -> Info {
         let (at, len) = t.extent();
         out(at, at + len)
     });
-    let taken = [out(kernel_start, kernel_end), fb, dt];
-    let (mut base, mut len) = banks()
-        .iter()
-        .map(|&b| largest_free(b, &taken))
-        .max_by_key(|p| p.1)
-        .unwrap_or((0, 0));
-    // whole pieces only, and only what the translation table covers
-    let start = base.div_ceil(PIECE) * PIECE;
-    let end = ((base + len) & !(PIECE - 1)).min(512 << 30);
-    (base, len) = (start, end.saturating_sub(start));
-    // SAFETY: memory, according to the boot loader
-    unsafe { mmio::map_memory(base, len) };
+    // and from what the firmware keeps for itself, where the tree says so
+    // (a phone's boot loader leaves most of that out of the banks already)
+    let mut taken = [(0usize, 0usize); 64];
+    taken[..3].copy_from_slice(&[out(kernel_start, kernel_end), fb, dt]);
+    let mut nt = 3;
+    if let Some(t) = &tree {
+        t.each_child("reserved-memory", |_, node| {
+            node.each_reg(|base, size| {
+                if size > 0 && nt < taken.len() {
+                    taken[nt] = out(base, base + size);
+                    nt += 1;
+                }
+            })
+        });
+    }
+    let (pieces, n) = free_pieces(banks(), &taken[..nt], PIECE);
+    // the heap: the start of the largest piece; the rest is spare
+    let (base, end) = if n > 0 { pieces[0] } else { (0, 0) };
+    let len = (end - base).min(HEAP_MOST);
     m.heap = (base, len);
+    let mut spare = 0;
+    let mut keep = |a: usize, b: usize| {
+        if a < b && spare < m.spare.len() {
+            m.spare[spare] = (a, b - a);
+            spare += 1;
+        }
+    };
+    keep(base + len, end);
+    for &(a, b) in &pieces[1..n.max(1)] {
+        keep(a, b);
+    }
+    m.spare[..spare].sort_unstable_by_key(|p| core::cmp::Reverse(p.1));
+    m.spare_count = spare;
+    // SAFETY: memory, according to the boot loader
+    unsafe {
+        mmio::map_memory(base, len);
+        for &(a, l) in &m.spare[..spare] {
+            mmio::map_memory(a, l);
+        }
+    }
     Info { heap_base: base, heap_len: len, command_line }
 }
 

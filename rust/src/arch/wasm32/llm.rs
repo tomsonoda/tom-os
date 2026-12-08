@@ -10,7 +10,12 @@ use super::js;
 use crate::{console, cpu, http, sched};
 
 /// True if `post` can be used even without a network card.
-pub const AVAILABLE: bool = true;
+pub fn available() -> bool {
+    true
+}
+
+/// How the agent's requests get out, for the start-up line.
+pub const VIA: &str = "through the browser";
 
 /// Sends a chat request and waits for the answer: (HTTP status, body).
 /// `wait` is called while waiting (progress display).

@@ -1,14 +1,277 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Reaching the LLM by other means than the kernel's own network stack:
-//! not on this machine.
+//! The language model on the phone itself: Qwen4-35B-A3B, read from the
+//! "userdata" partition (where `fastboot flash userdata MODEL.gguf` put
+//! it) and run on all the CPU cores (crate::llm).
+//!
+//! Used when the "llm" setting is "phone", or when there is no network and
+//! the model is there. The weights other than the hashed n-gram table
+//! (about 4.8 GB) are read into the memory the heap leaves (boot::spare)
+//! the first time; the table (5.8 GB) stays on the storage and its rows are
+//! read as tokens need them.
+//!
+//! What the model has seen stays: a request that continues the previous
+//! conversation only feeds what is new. The state after the system message
+//! (the instructions and tools, the same for every request) is kept too.
 
+use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
-/// True if `post` can be used even without a network card.
-pub const AVAILABLE: bool = false;
+use super::{boot, smp, ufs};
+use crate::llm::qwen4::{Model, Pool, Saved};
+use crate::llm::tokenizer::Tokenizer;
+use crate::llm::{chat, gguf};
+use crate::rt::KCell;
+use crate::{agent, console, cpu, json, kprint, net};
 
-/// Sends a chat request; None if this machine has no such channel.
-pub fn post(_request: &[u8], _timeout_ms: u64, _wait: &dyn Fn()) -> Option<Result<(i32, Vec<u8>), String>> {
-    None
+/// How the agent's requests get here, for the start-up line.
+pub const VIA: &str = "on the phone";
+
+/// how much of the file is read to find the header (names, the vocabulary)
+const HEAD: usize = 16 << 20;
+/// the end of an answer
+const IM_END: u32 = 248046;
+/// tokens fed at once while reading a prompt
+const CHUNK: usize = 256;
+/// the longest answer
+const MOST_TOKENS: usize = 4096;
+
+struct Cores;
+
+impl Pool for Cores {
+    fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        smp::run(n, f)
+    }
+}
+
+struct Engine {
+    disk: ufs::Userdata,
+    model: Model<'static>,
+    tok: Tokenizer,
+    /// where the n-gram table's rows are in the file, and their size
+    ple: (u64, usize),
+    /// the tokens the model has seen
+    seen: Vec<u32>,
+    /// the end of the first system message, and the state after it
+    saved: Option<(Vec<u32>, Saved)>,
+}
+
+/// Is there a model on the userdata partition? (Checked once.)
+static FOUND: KCell<Option<bool>> = KCell::new(None);
+static ENGINE: KCell<Option<Engine>> = KCell::new(None);
+
+/// The file's first bytes, if the userdata partition holds a GGUF file.
+fn head(disk: &ufs::Userdata) -> Option<Vec<u8>> {
+    let mut magic = [0u8; 4];
+    disk.read(0, &mut magic).ok()?;
+    (&magic == b"GGUF").then_some(())?;
+    // read straight into a buffer of our own, on a cache line boundary
+    let mut buf = vec![0u8; HEAD + 64];
+    let at = (buf.as_mut_ptr() as usize).next_multiple_of(64);
+    let skip = at - buf.as_ptr() as usize;
+    // SAFETY: our buffer, which nothing else uses
+    unsafe { disk.read_into(0, at, HEAD, &mut |_| {}) }.ok()?;
+    buf.drain(..skip);
+    buf.truncate(HEAD);
+    Some(buf)
+}
+
+/// True if `post` can be used even without a network card: the model is
+/// on the phone.
+pub fn available() -> bool {
+    FOUND.with(|f| {
+        *f.get_or_insert_with(|| {
+            let Some(Ok(disk)) = ufs::userdata() else { return false };
+            let mut magic = [0u8; 4];
+            disk.read(0, &mut magic).is_ok() && &magic == b"GGUF"
+        })
+    })
+}
+
+/// Reads the model into memory and starts the other cores.
+fn load(wait: &dyn Fn()) -> Result<Engine, String> {
+    let disk = match ufs::userdata() {
+        Some(r) => r?,
+        None => return Err(String::from("this machine has no model of its own")),
+    };
+    let head = head(&disk).ok_or(String::from("no model on the userdata partition (fastboot flash userdata MODEL.gguf)"))?;
+    let h = gguf::parse(&head).map_err(|e| format!("the model's header: {e}"))?;
+    let ple = h.tensor("per_layer_token_embd.weight").map_or(u64::MAX, |t| t.offset);
+    // the weights other than the table, in file order, placed in the spare
+    // memory: each piece of memory takes a stretch of the file
+    let mut tensors: Vec<&gguf::Tensor> = h.tensors.iter().filter(|t| t.offset < ple).collect();
+    tensors.sort_by_key(|t| t.offset);
+    const B: u64 = 4096;
+    // (file start, file end, address)
+    let mut stretches: Vec<(u64, u64, usize)> = Vec::new();
+    let mut next = 0;
+    for &(base, size) in boot::spare() {
+        if next >= tensors.len() {
+            break;
+        }
+        let from = tensors[next].offset & !(B - 1);
+        let mut end = from;
+        while next < tensors.len() {
+            let t = tensors[next];
+            let e = (t.offset + t.bytes() as u64).next_multiple_of(B);
+            if (e - from) as usize > size {
+                break;
+            }
+            end = end.max(e);
+            next += 1;
+        }
+        if end > from {
+            stretches.push((from, end, base));
+        }
+    }
+    if next < tensors.len() {
+        return Err(String::from("not enough memory for the model"));
+    }
+    let total: u64 = stretches.iter().map(|s| s.1 - s.0).sum();
+    kprint!("reading the model ({} MiB) ...\n", total >> 20);
+    let (start, mut done, mut shown) = (cpu::time_ms(), 0u64, 0u64);
+    for &(from, end, at) in &stretches {
+        let mut each = |n: usize| {
+            let now = (done + n as u64) * 10 / total;
+            if now > shown {
+                shown = now;
+                kprint!("  {}%\n", now * 10);
+                wait();
+            }
+        };
+        // SAFETY: spare memory, which only the model uses
+        unsafe { disk.read_into(from, at, (end - from) as usize, &mut each)? };
+        done += end - from;
+    }
+    let ms = (cpu::time_ms() - start).max(1);
+    kprint!("read in {} s ({} MiB/s)\n", ms / 1000, total * 1000 / ms >> 20);
+    let place = |t: &gguf::Tensor| -> Option<&'static [u8]> {
+        let &(from, _, at) = stretches.iter().find(|s| s.0 <= t.offset && t.offset + t.bytes() as u64 <= s.1)?;
+        // SAFETY: read above, and never written again
+        Some(unsafe { core::slice::from_raw_parts((at + (t.offset - from) as usize) as *const u8, t.bytes()) })
+    };
+    let model = Model::with(&h, &place)?;
+    let tok = Tokenizer::new(&h).map_err(String::from)?;
+    let (table, row_bytes, _) = model.ple_table.ok_or("the model has no n-gram table")?;
+    let cores = smp::start() + 1;
+    kprint!("the model is ready ({cores} cores)\n");
+    Ok(Engine { disk, model, tok, ple: (table, row_bytes), seen: Vec::new(), saved: None })
+}
+
+/// Should this request be answered here?
+fn here() -> bool {
+    agent::setting("llm") == b"phone" || (!net::up() && available())
+}
+
+/// Answers a chat request with the model on the phone; None if requests go
+/// elsewhere (see `here`).
+pub fn post(request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Option<Result<(i32, Vec<u8>), String>> {
+    if !here() {
+        return None;
+    }
+    Some(ENGINE.with(|e| {
+        if e.is_none() {
+            *e = Some(load(wait)?);
+        }
+        answer(e.as_mut().unwrap(), request, timeout_ms, wait)
+    }))
+}
+
+fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Result<(i32, Vec<u8>), String> {
+    let req = json::parse(request).ok_or("the request is not JSON")?;
+    let ids = e.tok.encode(&chat::render(&req));
+    let start = cpu::time_ms();
+    let (disk, (table, row_bytes)) = (&e.disk, e.ple);
+    let trouble = core::cell::RefCell::new(None);
+    let mut row = |r: u64, out: &mut [u8]| {
+        if let Err(m) = disk.read(table + r * row_bytes as u64, out) {
+            *trouble.borrow_mut() = Some(m);
+        }
+    };
+    let pool = Cores;
+    // what of the prompt the model has seen already
+    if e.seen.is_empty() || !ids.starts_with(&e.seen) {
+        match &e.saved {
+            Some((p, s)) if ids.starts_with(p) => {
+                e.model.restore(s);
+                e.seen = p.clone();
+            }
+            _ => {
+                e.model.reset();
+                e.seen.clear();
+                e.saved = None;
+            }
+        }
+    }
+    // the end of the first system message, to keep the state after it
+    let system_end = ids.iter().position(|&t| t == IM_END).map(|i| i + 2).filter(|&i| i <= ids.len());
+    let new = ids.len() - e.seen.len();
+    if new > 64 {
+        kprint!("reading {new} tokens ...\n");
+    }
+    let mut at = e.seen.len();
+    while at < ids.len() {
+        let mut end = (at + CHUNK).min(ids.len());
+        if let Some(s) = system_end.filter(|&s| e.saved.is_none() && at < s && s < end) {
+            end = s;
+        }
+        let last = end == ids.len();
+        e.model.feed(&ids[at..end], &mut row, last, &pool)?;
+        e.seen.extend_from_slice(&ids[at..end]);
+        at = end;
+        if e.saved.is_none() && Some(at) == system_end {
+            e.saved = Some((e.seen.clone(), e.model.save()));
+        }
+        if let Some(m) = trouble.borrow_mut().take() {
+            e.model.reset();
+            e.seen.clear();
+            return Err(format!("reading the model: {m}"));
+        }
+        wait();
+        if console::break_pending() {
+            e.model.reset();
+            e.seen.clear();
+            return Err(String::from("interrupted"));
+        }
+    }
+    let prompt_ms = cpu::time_ms() - start;
+    // greedy: the likeliest token each time
+    let most = match req.get("max_tokens") {
+        Some(json::Json::Num(n)) => (*n as usize).clamp(1, MOST_TOKENS),
+        _ => MOST_TOKENS,
+    };
+    let mut out = Vec::new();
+    let t0 = cpu::time_ms();
+    loop {
+        let l = &e.model.logits;
+        let next = (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32;
+        if next == IM_END || next == e.tok.eos || out.len() >= most {
+            break;
+        }
+        out.push(next);
+        e.model.step(next, &mut row, true, &pool)?;
+        e.seen.push(next);
+        if let Some(m) = trouble.borrow_mut().take() {
+            e.model.reset();
+            e.seen.clear();
+            return Err(format!("reading the model: {m}"));
+        }
+        wait();
+        if console::break_pending() {
+            return Err(String::from("interrupted"));
+        }
+        if cpu::time_ms() - start > timeout_ms {
+            return Err(String::from("the model did not finish in time"));
+        }
+    }
+    let gen_ms = (cpu::time_ms() - t0).max(1);
+    kprint!(
+        "({new} tokens read in {} s, {} written at {}.{} per second)\n",
+        prompt_ms / 1000,
+        out.len(),
+        out.len() as u64 * 1000 / gen_ms,
+        out.len() as u64 * 10000 / gen_ms % 10
+    );
+    Ok((200, chat::reply(&e.tok.decode(&out), &req)))
 }
