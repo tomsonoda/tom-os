@@ -49,6 +49,12 @@ pub fn early_init() {
     MAPPED.store(true, Ordering::Relaxed);
 }
 
+/// A camera hole in the top edge of the screen: (left, width) in pixels.
+/// (The Nothing Phone (3a): in the middle of its 1080 pixels.)
+pub fn cutout() -> Option<(i32, i32)> {
+    boot_screen().filter(|f| f.width == 1080 && f.height > f.width).map(|_| (474, 132))
+}
+
 /// The screen size, for a machine whose screen cannot change size.
 pub fn native_size() -> Option<(i32, i32)> {
     boot_screen().map(|f| (f.width as i32, f.height as i32))

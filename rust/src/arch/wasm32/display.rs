@@ -53,6 +53,11 @@ pub fn present(x0: usize, y0: usize, x1: usize, y1: usize) {
 /// Nothing to prepare on this machine.
 pub fn early_init() {}
 
+/// A camera hole in the top edge of the screen: (left, width) in pixels.
+pub fn cutout() -> Option<(i32, i32)> {
+    None
+}
+
 /// The screen size, for a machine whose screen cannot change size.
 pub fn native_size() -> Option<(i32, i32)> {
     None

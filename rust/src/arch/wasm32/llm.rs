@@ -17,6 +17,12 @@ pub fn available() -> bool {
 /// How the agent's requests get out, for the start-up line.
 pub const VIA: &str = "through the browser";
 
+/// What the model is doing right now, for the line shown while waiting
+/// (empty: nothing to tell).
+pub fn status() -> String {
+    String::new()
+}
+
 /// What the model should know about this machine, added to the agent's
 /// instructions.
 pub fn about() -> &'static str {

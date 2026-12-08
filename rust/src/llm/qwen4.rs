@@ -221,6 +221,77 @@ struct State {
 /// See `Model::save`.
 pub struct Saved(State);
 
+impl Saved {
+    /// As bytes, to keep in a file (for the same model only).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let s = &self.0;
+        let mut b = Vec::new();
+        let num = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+        let floats = |b: &mut Vec<u8>, v: &[f32]| {
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            // SAFETY: floats are plain bytes
+            b.extend_from_slice(unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
+        };
+        num(&mut b, s.pos as u64);
+        for p in s.prev {
+            num(&mut b, p.map_or(u64::MAX, |t| t as u64));
+        }
+        for list in [&s.k, &s.v, &s.idx_raw, &s.idx_pool, &s.s, &s.conv] {
+            num(&mut b, list.len() as u64);
+            for v in list {
+                floats(&mut b, v);
+            }
+        }
+        floats(&mut b, &s.ple_hist);
+        b
+    }
+
+    /// The reverse of `to_bytes`; None if the bytes are not whole.
+    pub fn from_bytes(b: &[u8]) -> Option<Saved> {
+        let mut at = 0;
+        let mut num = |at: &mut usize| -> Option<u64> {
+            let v = u64::from_le_bytes(b.get(*at..*at + 8)?.try_into().ok()?);
+            *at += 8;
+            Some(v)
+        };
+        let pos = num(&mut at)? as usize;
+        let mut prev = [None; 2];
+        for p in prev.iter_mut() {
+            let v = num(&mut at)?;
+            *p = (v != u64::MAX).then_some(v as u32);
+        }
+        let floats = |at: &mut usize| -> Option<Vec<f32>> {
+            let n = u64::from_le_bytes(b.get(*at..*at + 8)?.try_into().ok()?) as usize;
+            *at += 8;
+            let bytes = b.get(*at..at.checked_add(n.checked_mul(4)?)?)?;
+            *at += n * 4;
+            Some(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let mut lists: Vec<Vec<Vec<f32>>> = Vec::new();
+        for _ in 0..6 {
+            let n = num(&mut at)? as usize;
+            let mut list = Vec::new();
+            for _ in 0..n {
+                list.push(floats(&mut at)?);
+            }
+            lists.push(list);
+        }
+        let ple_hist = floats(&mut at)?;
+        let mut l = lists.into_iter();
+        Some(Saved(State {
+            pos,
+            prev,
+            k: l.next()?,
+            v: l.next()?,
+            idx_raw: l.next()?,
+            idx_pool: l.next()?,
+            s: l.next()?,
+            conv: l.next()?,
+            ple_hist,
+        }))
+    }
+}
+
 /// Where the routed experts are when the model's file does not fit in
 /// the memory (see `experts`).
 pub trait Experts {

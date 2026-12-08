@@ -36,6 +36,98 @@ struct Run {
     /// its files that are open
     open: usize,
     access: Access,
+    /// a rehearsal (see `rehearse`): nothing is shown or heard
+    rehearsal: Option<Rehearsal>,
+}
+
+#[derive(Clone, Copy)]
+struct Rehearsal {
+    /// frames shown so far
+    frames: u32,
+    /// the canvas the program asked for
+    size: (i32, i32),
+    /// ms the program has slept
+    slept: u64,
+}
+
+/// Frames a rehearsal runs for.
+const REHEARSAL_FRAMES: u32 = 300;
+
+/// The next `lua_run` on this thread is a rehearsal with this canvas.
+static REHEARSE_NEXT: KCell<Option<(i32, i32)>> = KCell::new(None);
+
+/// Runs a graphical program without showing it, for a few hundred frames
+/// in which a finger taps here and there: finds the errors a user would
+/// find in the first seconds. Time passes at 60 frames a second however
+/// long the frames take; sounds are not played. `canvas`: the largest
+/// canvas the program can get.
+pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> Result<(), String> {
+    REHEARSE_NEXT.with(|r| *r = Some(canvas));
+    let result = lua_run(name, code, access, false, 8_000).0;
+    REHEARSE_NEXT.with(|r| *r = None);
+    match result {
+        // a program that waits for something a rehearsal does not give
+        Err(e) if e == "time limit exceeded" => Ok(()),
+        r => r,
+    }
+}
+
+pub fn rehearsing() -> bool {
+    with_run(|r| r.rehearsal.is_some()) == Some(true)
+}
+
+/// gfx.mode in a rehearsal: the size the program gets.
+pub fn rehearsal_mode(size: Option<(i32, i32)>) -> (i32, i32) {
+    with_run(|r| {
+        let Some(re) = r.rehearsal.as_mut() else { return (0, 0) };
+        if let Some((w, h)) = size {
+            re.size = (w.max(64).min(re.size.0), h.max(32).min(re.size.1));
+        }
+        re.size
+    })
+    .unwrap_or((0, 0))
+}
+
+/// gfx.flip in a rehearsal; true when it has run long enough.
+pub fn rehearsal_flip() -> bool {
+    with_run(|r| {
+        let Some(re) = r.rehearsal.as_mut() else { return true };
+        re.frames += 1;
+        if re.frames >= REHEARSAL_FRAMES {
+            r.stop = Some(Stop::Exit);
+        }
+        re.frames >= REHEARSAL_FRAMES
+    }) != Some(false)
+}
+
+/// gfx.mouse in a rehearsal: a tap of three frames every six, each at
+/// another place: (x, y, down).
+pub fn rehearsal_mouse() -> (i32, i32, bool) {
+    with_run(|r| {
+        let Some(re) = r.rehearsal else { return (0, 0, false) };
+        let tap = (re.frames / 6) as i64;
+        let x = (tap * 7919 % 97) as i32 * re.size.0 / 97;
+        let y = (tap * 104729 % 89) as i32 * re.size.1 / 89;
+        (x, y, re.frames % 6 < 3)
+    })
+    .unwrap_or((0, 0, false))
+}
+
+/// tomos.sleep in a rehearsal: no waiting, but the clock moves.
+pub fn rehearsal_sleep(ms: f64) {
+    with_run(|r| {
+        if let Some(re) = r.rehearsal.as_mut() {
+            re.slept += ms.max(0.0) as u64;
+        }
+    });
+}
+
+/// The time a program sees: in a rehearsal, 60 frames a second.
+pub fn clock_ms() -> u64 {
+    match with_run(|r| r.rehearsal).flatten() {
+        Some(re) => 1_000_000 + re.frames as u64 * 1000 / 60 + re.slept,
+        None => cpu::time_ms(),
+    }
 }
 
 static RUNS: KCell<Vec<Run>> = KCell::new(Vec::new());
@@ -246,7 +338,8 @@ pub fn lua_run(name: &str, code: &[u8], access: Access, interactive: bool, timeo
     let now = cpu::time_ms();
     let deadline = if timeout_ms > 0 { now + timeout_ms } else { 0 };
     let key = NEXT_KEY.with(|k| core::mem::replace(k, *k + 1));
-    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access }));
+    let rehearsal = REHEARSE_NEXT.with(|r| r.take()).map(|size| Rehearsal { frames: 0, size, slept: 0 });
+    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access, rehearsal }));
     sched::set_data(key);
     console::clear_break();
     if !interactive {

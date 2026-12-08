@@ -112,6 +112,9 @@ fn gfx_error(e: GfxError) -> Error {
 
 /// Draws on the app's canvas.
 fn draw(f: impl FnOnce(&mut Surface)) -> R {
+    if run::rehearsing() {
+        return Ok(vec![]);
+    }
     wm::app_draw(f).map_err(gfx_error)?;
     Ok(vec![])
 }
@@ -338,6 +341,10 @@ fn register_tomos(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     let i = intr.clone();
     lua.register("tomos.sleep", move |lua, a| {
         let ms = num(lua, a, 0)?;
+        if run::rehearsing() {
+            run::rehearsal_sleep(ms);
+            return Ok(vec![]);
+        }
         if run::sleep(ms) {
             return stop(&i);
         }
@@ -363,7 +370,7 @@ fn register_tomos(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
             Line::Text(text) => Ok(vec![lua.create_string(text)?]),
         }
     })?;
-    lua.register("tomos.time_ms", |_, _| Ok(vec![Value::Int(cpu::time_ms() as i64)]))?;
+    lua.register("tomos.time_ms", |_, _| Ok(vec![Value::Int(run::clock_ms() as i64)]))?;
     lua.register("tomos.files", |lua, _| {
         let t = lua.create_table()?;
         for (n, name) in fs::list_as(&run::access()).into_iter().enumerate() {
@@ -415,6 +422,10 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         let size = if whole { None } else { Some((int(lua, a, 0)?, int(lua, a, 1)?)) };
         let title_at = if whole { 0 } else { 2 };
         let title = if matches!(a.get(title_at), Some(Value::Str(_))) { Some(bytes(lua, a, title_at)?) } else { None };
+        if run::rehearsing() {
+            let (w, h) = run::rehearsal_mode(size);
+            return Ok(vec![Value::Int(w as i64), Value::Int(h as i64)]);
+        }
         let (w, h) = wm::app_mode(size, title.as_deref()).map_err(gfx_error)?;
         Ok(vec![Value::Int(w as i64), Value::Int(h as i64)])
     })?;
@@ -460,6 +471,10 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     })?;
     let i = intr.clone();
     lua.register("gfx.flip", move |lua, a| {
+        if run::rehearsing() {
+            opt_num(lua, a, 0, 60.0)?;
+            return if run::rehearsal_flip() { stop(&i) } else { Ok(vec![]) };
+        }
         if wm::app_flip(opt_num(lua, a, 0, 60.0)?).map_err(gfx_error)? {
             return stop(&i);
         }
@@ -467,16 +482,27 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     })?;
     lua.register("gfx.key", |lua, a| {
         let name = bytes(lua, a, 0)?;
+        if run::rehearsing() {
+            return Ok(vec![Value::Bool(false)]);
+        }
         match wm::app_key(&name).map_err(gfx_error)? {
             Some(held) => Ok(vec![Value::Bool(held)]),
             None => Err(Error::runtime(format!("unknown key name '{}'", String::from_utf8_lossy(&name)))),
         }
     })?;
     lua.register("gfx.mouse", |_, _| {
+        if run::rehearsing() {
+            let (x, y, down) = run::rehearsal_mouse();
+            return Ok(vec![Value::Int(x as i64), Value::Int(y as i64), Value::Bool(down), Value::Bool(false)]);
+        }
         let (x, y, left, right) = wm::app_mouse().map_err(gfx_error)?;
         Ok(vec![Value::Int(x as i64), Value::Int(y as i64), Value::Bool(left), Value::Bool(right)])
     })?;
     lua.register("gfx.size", |_, _| {
+        if run::rehearsing() {
+            let (w, h) = run::rehearsal_mode(None);
+            return Ok(vec![Value::Int(w as i64), Value::Int(h as i64)]);
+        }
         let (w, h) = wm::app_size().map_err(gfx_error)?;
         Ok(vec![Value::Int(w as i64), Value::Int(h as i64)])
     })?;
@@ -623,6 +649,14 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
     register_os(lua, &intr)?;
     register_gfx(lua, &intr)?;
     register_sound(lua, &intr)?;
+    if run::rehearsing() {
+        // nothing is heard: the calls that make sound do nothing
+        for name in ["sound.tone", "sound.note", "sound.play", "sound.beep", "sound.wait", "sound.stop"] {
+            lua.register(name, |_, _| Ok(vec![Value::Bool(true)]))?;
+        }
+        lua.register("sound.melody", |_, _| Ok(vec![Value::Int(0)]))?;
+        lua.register("sound.playing", |_, _| Ok(vec![Value::Bool(false)]))?;
+    }
     lua.exec(PRELUDE, "=prelude")?;
     let gui = Value::Bool(wm::active());
     let tomos = lua.get_global("tomos")?;

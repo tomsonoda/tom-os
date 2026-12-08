@@ -77,6 +77,17 @@ fn run_app(name: &[u8], code: &[u8]) -> Result<(), String> {
     run::lua_run(&path, code, Access::App(name.to_vec()), true, 0).0.map_err(|e| plain(e.as_bytes()))
 }
 
+/// Tries a graphical app out of sight before it is started (see
+/// `run::rehearse`): the error it stopped with, if it did.
+pub fn rehearse(app: &[u8]) -> Option<String> {
+    let (name, code) = resolve(app)?;
+    if !wm::active() || !code.windows(4).any(|w| w == b"gfx.") {
+        return None;
+    }
+    let path = plain_line(&vault::main_of(&name));
+    run::rehearse(&path, &code, Access::App(name.to_vec()), wm::canvas_limit()).err().map(|e| plain(e.as_bytes()))
+}
+
 /// What the kernel calls the app where it can be seen.
 pub fn label(name: &[u8]) -> String {
     format!("{}{}", plain_line(name), match fs::origin(name) {

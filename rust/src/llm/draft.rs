@@ -52,6 +52,8 @@ pub struct Writer {
     /// rounds to go without guessing, after guesses that were all wrong
     rest: usize,
     fails: usize,
+    /// the share of guessed tokens that were right lately (0..1)
+    rate: f32,
     pub guessed: usize,
     pub right: usize,
 }
@@ -60,7 +62,7 @@ impl Writer {
     pub const MOST: usize = 8;
 
     pub fn new() -> Writer {
-        Writer { most: 4, rest: 0, fails: 0, guessed: 0, right: 0 }
+        Writer { most: 4, rest: 0, fails: 0, rate: 0.7, guessed: 0, right: 0 }
     }
 
     /// Feeds `next` (chosen, not yet fed), and with it a guess at what
@@ -109,6 +111,16 @@ impl Writer {
         m.accept(1 + kept, pool);
         self.guessed += guess.len();
         self.right += kept;
+        // a wrong guess costs about as much as a right one saves: where
+        // fewer than half are right (new code, not repeated text), stop
+        // for a while, then try again
+        self.rate = 0.8 * self.rate + 0.2 * kept as f32 / guess.len() as f32;
+        if self.rate < 0.5 {
+            self.rest = 48;
+            self.rate = 0.55;
+            self.most = 2;
+            return Ok(choice);
+        }
         if kept == guess.len() {
             self.most = (self.most * 2).min(Self::MOST);
             self.fails = 0;

@@ -1167,14 +1167,28 @@ impl Wm {
         } else {
             format!("{}   {}/{napps}", f.title, self.app_index(f.id).map_or(0, |i| i + 1))
         };
-        // as wide as its bytes: titles are mostly ASCII
-        text_at(s, (self.sw - title.len() as i32 * CELL_W) / 2, 4, &title, COL_BAR_TEXT);
+        // a camera hole in the middle of the bar: everything stays left of it
+        let hole = crate::arch::display::cutout().map(|(x, _)| x / self.scale.max(1));
+        let running = format!("{napps} app{} running", if napps == 1 { "" } else { "s" });
+        match hole {
+            None => {
+                // as wide as its bytes: titles are mostly ASCII
+                text_at(s, (self.sw - title.len() as i32 * CELL_W) / 2, 4, &title, COL_BAR_TEXT);
+                if !self.overview && at_home && napps > 0 {
+                    text_at(s, 8, 4, &running, COL_BAR_DIM);
+                }
+            }
+            Some(end) => {
+                let x = if !self.overview && !at_home { 30 } else { 14 };
+                let title = if at_home && !self.overview && napps > 0 { format!("{title}  ({running})") } else { title };
+                let fit = title_fitting(&title, end - x);
+                s.text(x, 4, fit, COL_BAR_TEXT, None, 1);
+            }
+        }
         if !self.overview && !at_home {
             let color = |there: Option<Id>| if there.is_some() { COL_BAR_TEXT } else { COL_BAR_DIM };
             text_at(s, 14, 4, "<", color(self.neighbour(f.id, -1)));
             text_at(s, self.sw - 22, 4, ">", color(self.neighbour(f.id, 1)));
-        } else if !self.overview && napps > 0 {
-            text_at(s, 8, 4, &format!("{napps} app{} running", if napps == 1 { "" } else { "s" }), COL_BAR_DIM);
         }
         let t = cpu::unix_time();
         text_at(s, self.sw - ARROW_W - 48, 4, &format!("{:02}:{:02}", t / 3600 % 24, t / 60 % 60), COL_BAR_DIM);
@@ -1943,6 +1957,11 @@ fn app_window(wm: &mut Wm) -> Result<&mut Window, GfxError> {
 
 /// Gives the app a canvas (the whole usable area if `size` is None) and
 /// returns its size.
+/// The largest canvas an app can get.
+pub fn canvas_limit() -> (i32, i32) {
+    WM.with(|wm| wm.canvas_max())
+}
+
 pub fn app_mode(size: Option<(i32, i32)>, title: Option<&[u8]>) -> Result<(i32, i32), GfxError> {
     WM.with(|wm| {
         let id = app_window(wm)?.id;

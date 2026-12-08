@@ -325,6 +325,12 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
             Some(p) => {
                 let others = apps::named(p).is_some_and(|name| fs::received(&name));
                 note(&format!("  [launch_app] {shown}"));
+                // out of sight first: what fails there need not be shown
+                if let Some(e) = apps::rehearse(p) {
+                    kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
+                    let text = format!("the app was not started: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the program with write_file, then call launch_app again.").into_bytes();
+                    return if others { from_others(text) } else { text };
+                }
                 match apps::launch(p) {
                     Ok(Started::Finished) => b"the app ran and exited normally".to_vec(),
                     Ok(Started::Running) => b"the app started without errors and is running in its own window".to_vec(),
@@ -423,8 +429,13 @@ fn show_waiting() {
         http::Phase::Receiving => "thinking, reply started",
         other => other.text(),
     };
-    let secs = (cpu::time_ms() - WAIT_START.load(Ordering::Relaxed)) / 1000;
-    kprint!("{}\r\x1b[2m({what}... {secs} s, Ctrl-C to cancel)\x1b[0m\x1b[K{}", ui::STATUS, ui::END);
+    let ms = cpu::time_ms() - WAIT_START.load(Ordering::Relaxed);
+    let secs = ms / 1000;
+    // a mark that turns, so that the line moves even when nothing else does
+    let turn = ['|', '/', '-', '\\'][(ms / 250 % 4) as usize];
+    let doing = llm::status();
+    let what = if doing.is_empty() { what } else { &doing };
+    kprint!("{}\r\x1b[2m{turn} ({what}... {secs} s, Ctrl-C to cancel)\x1b[0m\x1b[K{}", ui::STATUS, ui::END);
 }
 
 fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {

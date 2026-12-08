@@ -349,7 +349,8 @@ impl Disk for Part {
         })
     }
 
-    /// The only function that writes to the device.
+    /// Writes to our part. (The only other function that writes to the
+    /// device is `Userdata::write`.)
     fn write(&mut self, at: usize, data: &[u8]) -> Result<(), String> {
         let blocks = data.len() / BLOCK;
         let inside = at.checked_add(blocks).is_some_and(|end| end <= COUNT as usize);
@@ -433,6 +434,25 @@ impl Userdata {
             skip = 0;
         }
         Ok(())
+    }
+
+    /// Writes whole blocks at `offset` (a block boundary). The partition
+    /// holds a model's file from its start, and nothing else of value:
+    /// the caller writes behind the file.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), String> {
+        if data.len() % BLOCK != 0 {
+            return Err(String::from("not whole blocks"));
+        }
+        let first = self.check(offset, data.len())?;
+        controller(|u| {
+            for (i, piece) in data.chunks(MOST * BLOCK).enumerate() {
+                let a = (first + (i * MOST) as u32).to_be_bytes();
+                u.put(DATA, piece);
+                let n = (piece.len() / BLOCK) as u8;
+                u.request(0, &[0x2A, 8, a[0], a[1], a[2], a[3], 0, 0, n, 0], Way::Out, piece.len())?;
+            }
+            u.request(0, &[0x35], Way::None, 0)
+        })
     }
 
     /// Reads `len` bytes (whole blocks) from `offset` (a block boundary)

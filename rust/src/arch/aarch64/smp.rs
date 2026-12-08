@@ -309,10 +309,18 @@ pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
     }
 }
 
+static LAST_IDLE: AtomicU64 = AtomicU64::new(0);
+
 /// Runs `f` on the fastest core (a phone's first core is one of its slow
 /// ones); meanwhile this core does the jobs `run` hands out, as the others.
 /// `f` itself on this core if there is no faster one.
 pub fn on_fast<R>(f: impl FnOnce() -> R) -> R {
+    on_fast_while(f, &|| {})
+}
+
+/// The same; `idle` is called on this core about ten times a second
+/// meanwhile (to show that time is passing).
+pub fn on_fast_while<R>(f: impl FnOnce() -> R, idle: &dyn Fn()) -> R {
     struct Once<F, R>(UnsafeCell<Option<F>>, UnsafeCell<Option<R>>);
     // SAFETY: only one core touches it at a time: the fast one while this
     // one waits for ALONE_DONE
@@ -339,13 +347,24 @@ pub fn on_fast<R>(f: impl FnOnce() -> R) -> R {
         // SAFETY: wakes cores waiting in wfe
         unsafe { asm!("dsb ish", "sev", options(nomem, nostack)) };
         let mut seen = GENERATION.load(Ordering::Acquire);
+        let mut spins = 0u32;
         while !ALONE_DONE.load(Ordering::Acquire) {
             let g = GENERATION.load(Ordering::Acquire);
             if g != seen {
                 seen = g;
                 work();
+                spins = u32::MAX;
             } else {
                 core::hint::spin_loop();
+                spins = spins.saturating_add(1);
+            }
+            if spins >= 4096 {
+                spins = 0;
+                let now = super::cpu::time_ms();
+                if now - LAST_IDLE.load(Ordering::Relaxed) >= 100 {
+                    LAST_IDLE.store(now, Ordering::Relaxed);
+                    idle();
+                }
             }
         }
     }
