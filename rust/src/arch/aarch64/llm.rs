@@ -98,36 +98,28 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
     let head = head(&disk).ok_or(String::from("no model on the userdata partition (fastboot flash userdata MODEL.gguf)"))?;
     let h = gguf::parse(&head).map_err(|e| format!("the model's header: {e}"))?;
     let ple = h.tensor("per_layer_token_embd.weight").map_or(u64::MAX, |t| t.offset);
-    // the weights other than the table, in file order, placed in the spare
-    // memory: each piece of memory takes a stretch of the file
+    // the weights other than the table, placed in the spare memory: the
+    // largest first, each where it fits; each is read in whole blocks, so
+    // it gets the blocks around it too
     let mut tensors: Vec<&gguf::Tensor> = h.tensors.iter().filter(|t| t.offset < ple).collect();
-    tensors.sort_by_key(|t| t.offset);
+    tensors.sort_by_key(|t| core::cmp::Reverse(t.bytes()));
     const B: u64 = 4096;
-    // (file start, file end, address)
+    let mut free: Vec<(usize, usize)> = boot::spare().to_vec(); // (next address, end)
+    for f in free.iter_mut() {
+        f.1 += f.0;
+    }
+    // (file start, file end, address): one per tensor
     let mut stretches: Vec<(u64, u64, usize)> = Vec::new();
-    let mut next = 0;
-    for &(base, size) in boot::spare() {
-        if next >= tensors.len() {
-            break;
-        }
-        let from = tensors[next].offset & !(B - 1);
-        let mut end = from;
-        while next < tensors.len() {
-            let t = tensors[next];
-            let e = (t.offset + t.bytes() as u64).next_multiple_of(B);
-            if (e - from) as usize > size {
-                break;
-            }
-            end = end.max(e);
-            next += 1;
-        }
-        if end > from {
-            stretches.push((from, end, base));
-        }
+    for t in &tensors {
+        let from = t.offset & !(B - 1);
+        let end = (t.offset + t.bytes() as u64).next_multiple_of(B);
+        let need = (end - from) as usize;
+        let f = free.iter_mut().find(|f| f.1 - f.0 >= need).ok_or(String::from("not enough memory for the model"))?;
+        stretches.push((from, end, f.0));
+        f.0 += need;
     }
-    if next < tensors.len() {
-        return Err(String::from("not enough memory for the model"));
-    }
+    // read in file order (the storage likes that better)
+    stretches.sort_by_key(|s| s.0);
     let total: u64 = stretches.iter().map(|s| s.1 - s.0).sum();
     kprint!("reading the model ({} MiB) ...\n", total >> 20);
     let (start, mut done, mut shown) = (cpu::time_ms(), 0u64, 0u64);
@@ -170,12 +162,57 @@ pub fn post(request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Option<Result<(
     if !here() {
         return None;
     }
-    Some(ENGINE.with(|e| {
+    Some(ask_within(request, timeout_ms, wait))
+}
+
+/// Feeds token numbers from the start (all at once, or one by one with
+/// `step`) and tells the five likeliest next tokens and how long it took
+/// (the debugger's way to compare with other engines).
+pub fn probe(ids: &[u32], step: bool, wait: &dyn Fn()) -> Result<String, String> {
+    ENGINE.with(|e| {
+        if e.is_none() {
+            *e = Some(load(wait)?);
+        }
+        let e = e.as_mut().unwrap();
+        let (disk, (table, row_bytes)) = (&e.disk, e.ple);
+        let mut row = |r: u64, out: &mut [u8]| {
+            let _ = disk.read(table + r * row_bytes as u64, out);
+        };
+        e.model.reset();
+        e.seen.clear();
+        let t0 = cpu::time_ms();
+        if step {
+            for (i, &t) in ids.iter().enumerate() {
+                e.model.step(t, &mut row, i + 1 == ids.len(), &Cores)?;
+            }
+        } else {
+            e.model.feed(ids, &mut row, true, &Cores)?;
+        }
+        let ms = cpu::time_ms() - t0;
+        let l = &e.model.logits;
+        let mut idx: Vec<usize> = (0..l.len()).collect();
+        idx.sort_unstable_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(core::cmp::Ordering::Equal));
+        let mut out = format!("{ms} ms, {} cores:", smp::cores());
+        for &i in &idx[..5] {
+            out.push_str(&format!(" {}:{:.3}", i, l[i]));
+        }
+        Ok(out)
+    })
+}
+
+/// Answers a chat request with the model on the phone, whatever the
+/// settings say (the debugger's way in).
+pub fn ask(request: &[u8], wait: &dyn Fn()) -> Result<(i32, Vec<u8>), String> {
+    ask_within(request, 3_600_000, wait)
+}
+
+fn ask_within(request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Result<(i32, Vec<u8>), String> {
+    ENGINE.with(|e| {
         if e.is_none() {
             *e = Some(load(wait)?);
         }
         answer(e.as_mut().unwrap(), request, timeout_ms, wait)
-    }))
+    })
 }
 
 fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Result<(i32, Vec<u8>), String> {

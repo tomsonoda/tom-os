@@ -195,6 +195,12 @@ fn main() {
     }
     let dt = t0.elapsed().as_secs_f32();
     eprintln!("generated {} tokens in {:.2} s ({:.2} tok/s)", n_gen, dt, n_gen as f32 / dt);
+    for (i, n) in llm::qwen4::PROF_NAMES.iter().enumerate() {
+        let ns = llm::qwen4::PROF[i].load(Ordering::Relaxed);
+        if ns > 0 {
+            eprintln!("  {:<10} {:>8.3} s", n, ns as f64 / 1e9);
+        }
+    }
     println!("gen {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
     let tk = llm::tokenizer::Tokenizer::new(&h).unwrap();
     println!("text {}", String::from_utf8_lossy(&tk.decode(&out)));

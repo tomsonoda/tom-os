@@ -26,6 +26,24 @@ use alloc::vec::Vec;
 
 pub const MAX_CONTEXT: usize = 32768;
 
+/// Time spent, by part (only measured on the computer the engine is tried on).
+#[cfg(host)]
+pub static PROF: [core::sync::atomic::AtomicU64; 12] = [const { core::sync::atomic::AtomicU64::new(0) }; 12];
+#[cfg(host)]
+pub const PROF_NAMES: [&str; 12] = ["mm F32", "mm Q4_0", "mm Q2_0", "mm other", "hc_mix", "attention", "deltanet", "moe", "ple", "output", "acts", "embed"];
+#[cfg(host)]
+fn timed<R>(i: usize, f: impl FnOnce() -> R) -> R {
+    let t = std::time::Instant::now();
+    let r = f();
+    PROF[i].fetch_add(t.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
+    r
+}
+#[cfg(not(host))]
+#[inline(always)]
+fn timed<R>(_: usize, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// For checking the engine against llama.cpp: called with names like
 /// llama.cpp's and the last token's values.
 pub static mut TRACE: Option<fn(&str, &[f32])> = None;
@@ -392,23 +410,23 @@ impl<'a> Model<'a> {
                 if ple_emb.is_none() {
                     ple_emb = Some(self.ple_embeddings(tokens, ple_row)?);
                 }
-                ple_apply(c, p, ple_emb.as_ref().unwrap(), &mut res, &mut self.st.ple_hist, pool);
+                timed(8, || ple_apply(c, p, ple_emb.as_ref().unwrap(), &mut res, &mut self.st.ple_hist, pool));
             }
-            let (mix, inject) = hc_mix(c, &layer.hc_attn, &res, pool);
+            let (mix, inject) = timed(4, || hc_mix(c, &layer.hc_attn, &res, pool));
             trace(&|| format!("hc_mixed-{}", il), &mix[(nb - 1) * n..]);
             let out = if let Some(a) = &layer.attn {
-                let o = attention(c, a, &mix, &mut self.st, ai, pool);
+                let o = timed(5, || attention(c, a, &mix, &mut self.st, ai, pool));
                 ai += 1;
                 o
             } else {
-                let o = deltanet(c, layer.delta.as_ref().unwrap(), &mix, &mut self.st, di, pool);
+                let o = timed(6, || deltanet(c, layer.delta.as_ref().unwrap(), &mix, &mut self.st, di, pool));
                 di += 1;
                 o
             };
             trace(&|| format!("mixer_out-{}", il), &out[(nb - 1) * n..]);
             hc_combine(c, &mut res, &out, &inject);
-            let (mix, inject) = hc_mix(c, &layer.hc_ffn, &res, pool);
-            let out = moe(c, layer, &mix, pool);
+            let (mix, inject) = timed(4, || hc_mix(c, &layer.hc_ffn, &res, pool));
+            let out = timed(7, || moe(c, layer, &mix, pool));
             trace(&|| format!("ffn_out-{}", il), &out[(nb - 1) * n..]);
             hc_combine(c, &mut res, &out, &inject);
             trace(&|| format!("l_last-{}", il), &res[(nb - 1) * hc * n..]);
@@ -418,7 +436,7 @@ impl<'a> Model<'a> {
             let (mix, _) = hc_mix(c, &self.head, last, pool);
             trace(&|| String::from("result_norm"), &mix);
             let a = acts(&mix, n);
-            matmul(pool, &self.output, &a, &mut self.logits);
+            timed(9, || matmul(pool, &self.output, &a, &mut self.logits));
         }
         for &t in tokens {
             self.st.prev = [Some(t), self.st.prev[0]];
@@ -502,7 +520,13 @@ fn matmul(pool: &dyn Pool, m: &Mat, xs: &[Act], out: &mut [f32]) {
     const CHUNK: usize = 32;
     let jobs = rows.div_ceil(CHUNK);
     let o = Out(out.as_mut_ptr());
-    pool.run(jobs, &|j| {
+    let k = match m.kind {
+        Kind::F32 => 0,
+        Kind::Q4_0 => 1,
+        Kind::Q2_0 => 2,
+        _ => 3,
+    };
+    timed(k, || pool.run(jobs, &|j| {
         let o = o;
         let r0 = j * CHUNK;
         for r in r0..(r0 + CHUNK).min(rows) {
@@ -512,7 +536,7 @@ fn matmul(pool: &dyn Pool, m: &Mat, xs: &[Act], out: &mut [f32]) {
                 unsafe { *o.0.add(b * rows + r) = super::quant::dot(m.kind, row, x) };
             }
         }
-    });
+    }));
 }
 
 /// Mixes each token's streams into one vector: (mixed [nb][n], injection

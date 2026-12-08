@@ -3,30 +3,30 @@
 //! std when the engine is tried on the computer it is built on.
 #![allow(unexpected_cfgs)]
 
-#[cfg(not(host))]
+#[cfg(any(not(host), host_libm))]
 pub use libm::{cosf, expf, logf, powf, sinf, sqrtf};
 
-#[cfg(host)]
+#[cfg(all(host, not(host_libm)))]
 pub fn expf(x: f32) -> f32 {
     x.exp()
 }
-#[cfg(host)]
+#[cfg(all(host, not(host_libm)))]
 pub fn sqrtf(x: f32) -> f32 {
     x.sqrt()
 }
-#[cfg(host)]
+#[cfg(all(host, not(host_libm)))]
 pub fn powf(x: f32, y: f32) -> f32 {
     x.powf(y)
 }
-#[cfg(host)]
+#[cfg(all(host, not(host_libm)))]
 pub fn sinf(x: f32) -> f32 {
     x.sin()
 }
-#[cfg(host)]
+#[cfg(all(host, not(host_libm)))]
 pub fn cosf(x: f32) -> f32 {
     x.cos()
 }
-#[cfg(host)]
+#[cfg(all(host, not(host_libm)))]
 pub fn logf(x: f32) -> f32 {
     x.ln()
 }

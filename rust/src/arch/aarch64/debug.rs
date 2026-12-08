@@ -174,6 +174,99 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             out.extend((n as u64).to_le_bytes());
             out.extend((seen.into_inner() as u64).to_le_bytes());
         }
+        // a chat request to the model on the phone: its answer (the
+        // status, then the body)
+        16 => match super::llm::ask(data, &|| {}) {
+            Ok((status, body)) => {
+                out.extend((status as u32).to_le_bytes());
+                out.extend(body);
+            }
+            Err(e) => {
+                out.extend(0u32.to_le_bytes());
+                out.extend(e.into_bytes());
+            }
+        },
+        // token numbers (comma-separated; len 1: one by one): the five
+        // likeliest next tokens
+        17 => {
+            let ids: Vec<u32> = data.split(|&b| b == b',').filter_map(|t| core::str::from_utf8(t).ok()?.trim().parse().ok()).collect();
+            let r = super::llm::probe(&ids, len == 1, &|| {});
+            out.extend(r.unwrap_or_else(|e| e).into_bytes());
+        }
+        // timings: memory read by one core and by all, the pool's cost, a
+        // small read of userdata
+        18 => {
+            use core::fmt::Write;
+            let mut t = alloc::string::String::new();
+            let Some(&(base, size)) = super::boot::spare().first() else { return Err(2) };
+            let len = size.min(512 << 20);
+            let sum = |a: usize, n: usize| -> u64 {
+                let mut s = 0u64;
+                let mut p = a;
+                while p < a + n {
+                    // SAFETY: mapped spare memory
+                    unsafe { s = s.wrapping_add((p as *const u64).read_volatile()) };
+                    p += 64;
+                }
+                s
+            };
+            let t0 = crate::cpu::time_ms();
+            let s1 = sum(base, len);
+            let ms = (crate::cpu::time_ms() - t0).max(1);
+            let _ = writeln!(t, "one core: {} MiB in {ms} ms = {} MiB/s ({s1:x})", len >> 20, (len >> 20) as u64 * 1000 / ms);
+            let parts = 64;
+            let t0 = crate::cpu::time_ms();
+            super::smp::run(parts, &|i| {
+                core::hint::black_box(sum(base + i * len / parts, len / parts));
+            });
+            let ms = (crate::cpu::time_ms() - t0).max(1);
+            let _ = writeln!(t, "{} cores: {} MiB in {ms} ms = {} MiB/s", super::smp::cores(), len >> 20, (len >> 20) as u64 * 1000 / ms);
+            let t0 = crate::cpu::time_ms();
+            for _ in 0..1000 {
+                super::smp::run(16, &|_| {});
+            }
+            let _ = writeln!(t, "1000 empty runs: {} ms", crate::cpu::time_ms() - t0);
+            if let Some(Ok(u)) = super::ufs::userdata() {
+                let mut b = [0u8; 36];
+                let t0 = crate::cpu::time_ms();
+                for i in 0..100u64 {
+                    let _ = u.read(6_000_000_000 + i * 7_777_777, &mut b);
+                }
+                let _ = writeln!(t, "100 small reads: {} ms", crate::cpu::time_ms() - t0);
+            }
+            out.extend(t.into_bytes());
+        }
+        // the same loop on every core: (core, microseconds) for each job
+        19 => {
+            use core::fmt::Write;
+            use core::sync::atomic::{AtomicU64, Ordering};
+            let rec: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+            super::smp::run(32, &|i| {
+                let id: u64;
+                let (t0, t1, f): (u64, u64, u64);
+                // SAFETY: reads registers
+                unsafe {
+                    asm!("mrs {}, mpidr_el1", out(reg) id);
+                    asm!("isb", "mrs {}, cntvct_el0", out(reg) t0);
+                }
+                let mut x = 1u64;
+                for k in 0..20_000_000u64 {
+                    x = core::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(k));
+                }
+                unsafe {
+                    asm!("isb", "mrs {}, cntvct_el0", out(reg) t1);
+                    asm!("mrs {}, cntfrq_el0", out(reg) f);
+                }
+                let us = (t1 - t0) * 1_000_000 / f.max(1);
+                rec[i].store((id >> 8 & 0xF) << 32 | us, Ordering::Relaxed);
+            });
+            let mut t = alloc::string::String::new();
+            for r in &rec {
+                let v = r.load(Ordering::Relaxed);
+                let _ = write!(t, "{}:{} ", v >> 32, v & 0xFFFF_FFFF);
+            }
+            out.extend(t.into_bytes());
+        }
         _ => return Err(1),
     }
     Ok(out)
