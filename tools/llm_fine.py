@@ -9,7 +9,11 @@ model (for example ggml-org's Q4_K, whose experts are all Q4_K).
 
 LIST: lines of "layer expert [anything]", most used first (what
 `LLM_USES=file llm_run ... chat` writes). All experts must be of one type.
-OUT gets "TOMFINE1", then the experts in LIST's order."""
+OUT gets "TOMFINE1", then the experts in LIST's order.
+
+tools/llm_fine_2000.txt is the list the phone uses: the 2000 most used
+experts while four different apps were written (a breakout, a calculator
+and two others)."""
 import struct
 import sys
 
