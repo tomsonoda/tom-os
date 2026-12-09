@@ -42,17 +42,17 @@ const WLAN_SERVICE: u32 = 69;
 const CONTROL: u32 = 0xFFFF_FFFE;
 const PORT: u32 = 0x4001;
 
-fn memory(at: usize) -> Registers {
+pub(crate) fn memory(at: usize) -> Registers {
     // SAFETY: memory or registers of the chip's that this driver shares
     unsafe { Registers::new(at) }
 }
 
 /// Interrupts another processor.
-fn kick(client: u32, signal: u32) {
+pub(crate) fn kick(client: u32, signal: u32) {
     memory(INTERRUPTS).write32(0xC, client << 16 | signal);
 }
 
-fn write_bytes(at: usize, data: &[u8]) {
+pub(crate) fn write_bytes(at: usize, data: &[u8]) {
     let m = memory(at);
     for (i, c) in data.chunks(4).enumerate() {
         let mut w = [0; 4];
@@ -61,7 +61,7 @@ fn write_bytes(at: usize, data: &[u8]) {
     }
 }
 
-fn read_bytes(at: usize, len: usize) -> Vec<u8> {
+pub(crate) fn read_bytes(at: usize, len: usize) -> Vec<u8> {
     let m = memory(at);
     let mut out = Vec::with_capacity(len + 4);
     for i in (0..len).step_by(4) {
@@ -97,7 +97,7 @@ fn partition(host: Option<u32>) -> Option<(usize, usize)> {
 }
 
 /// An item's address and length.
-fn item(host: Option<u32>, number: u32) -> Option<(usize, usize)> {
+pub(crate) fn item(host: Option<u32>, number: u32) -> Option<(usize, usize)> {
     let (base, line) = partition(host)?;
     let p = memory(base);
     let (size, end, cached) = (p.read32(8) as usize, p.read32(12) as usize, p.read32(16) as usize);
@@ -177,7 +177,7 @@ pub fn crash() -> Option<String> {
 // ------------------------------------------------------------- its start
 
 /// Tells the power processor something.
-fn tell_power(text: &str) -> bool {
+pub(crate) fn tell_power(text: &str) -> bool {
     const UP: u32 = 0xFFFF;
     let m = memory(POWER_MAILBOX);
     if m.read32(0) != 0x4D41_494C || m.read32(4) != 1 {

@@ -133,6 +133,10 @@ struct Window {
     back: Vec<u32>,
     /// false: shows the tty's terminal, true: shows the canvas
     canvas: bool,
+    /// the app has asked about keys: it gets the on-screen keyboard
+    asks_keys: bool,
+    /// it asks where the pointer (a finger) is: it can do without keys
+    asks_mouse: bool,
     tty: TtyId,
     /// the thread stopped when the window is closed; 0 = not closable
     owner: ThreadId,
@@ -147,6 +151,8 @@ struct Window {
     mb: i32,
     /// buttons pressed since the app last looked (short clicks)
     mb_latch: i32,
+    /// where the left button went down and the app has not asked yet (gfx.tap)
+    taps: Vec<(i32, i32)>,
     last_flip: u64,
 }
 
@@ -415,6 +421,8 @@ struct Wm {
     /// presses (scancode, down) it has made and not yet passed on, whether
     /// the pointer went down on it, and the key shown as pressed
     osk: bool,
+    osk_was: bool,
+    volume_was: Option<(usize, usize)>,
     osk_layer: i32,
     osk_out: Vec<(u8, bool, bool)>,
     /// the releases of the key the finger is on, passed on when it is lifted
@@ -498,6 +506,8 @@ static WM: KCell<Wm> = KCell::new(Wm {
     active: false,
     layout: LAYOUT_FULL,
     osk: false,
+    osk_was: false,
+    volume_was: None,
     osk_layer: 0,
     osk_out: Vec::new(),
     osk_up: Vec::new(),
@@ -623,8 +633,11 @@ impl Wm {
         self.sh - STATUS_H - BAR_H - if self.osk_shown() { OSK_H } else { 0 }
     }
 
+    /// Not under an app that draws and goes by the pointer, or never asks
+    /// about keys (a game for fingers): it gets the room.
     fn osk_shown(&self) -> bool {
-        self.osk && self.layout == LAYOUT_FULL
+        let unused = self.focused().and_then(|id| self.win(id)).is_some_and(|w| w.canvas && (w.asks_mouse || !w.asks_keys));
+        self.osk && self.layout == LAYOUT_FULL && !unused
     }
 
     fn osk_y(&self) -> i32 {
@@ -702,8 +715,10 @@ impl Wm {
     }
 
     /// The largest canvas an app can use.
+    /// (Without the on-screen keyboard, which goes away for an app that
+    /// draws, until it asks about keys.)
     fn canvas_max(&self) -> (i32, i32) {
-        if self.layout == LAYOUT_FULL { (self.sw, self.area_h()) } else { (self.sw - 4, self.sh - TITLE_H - 8) }
+        if self.layout == LAYOUT_FULL { (self.sw, self.sh - STATUS_H - BAR_H) } else { (self.sw - 4, self.sh - TITLE_H - 8) }
     }
 
     fn damage(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -909,6 +924,8 @@ impl Wm {
             front,
             back: Vec::new(),
             canvas: false,
+            asks_keys: false,
+            asks_mouse: false,
             tty,
             owner,
             keys: [false; 256],
@@ -917,6 +934,7 @@ impl Wm {
             my: 0,
             mb: 0,
             mb_latch: 0,
+            taps: Vec::new(),
             last_flip: 0,
         });
         self.zorder.push(id);
@@ -1160,6 +1178,15 @@ impl Wm {
         s.fill(0, STATUS_H - 1, self.sw, 1, COL_BAR_LINE);
         let Some(f) = self.focused().and_then(|id| self.win(id)) else { return };
         let at_home = Some(f.id) == self.home;
+        if let Some((level, most)) = crate::arch::sound::volume_shown() {
+            // the volume buttons were pressed: the level, for a moment
+            s.text(14, 4, b"vol", COL_BAR_TEXT, None, 1);
+            for i in 0..most as i32 {
+                let on = i < level as i32;
+                s.fill(46 + 7 * i, if on { 5 } else { 11 }, 5, if on { 14 } else { 2 }, if on { COL_ACCENT } else { COL_BAR_DIM });
+            }
+            return;
+        }
         let title = if self.overview {
             format!("Running apps ({napps})")
         } else if at_home {
@@ -1266,7 +1293,7 @@ impl Wm {
         (0..self.app_count())
             .find(|&i| {
                 let cx = self.card_x(i);
-                x >= cx && x < cx + cw && y >= cy - 22 && y < cy + ch
+                x >= cx && x < cx + cw + 16 && y >= cy - 34 && y < cy + ch
             })
             .unwrap_or(-1)
     }
@@ -1275,7 +1302,8 @@ impl Wm {
         let (cw, _, _, cy) = self.card_geometry();
         let cx = self.card_x(i);
         let closable = self.app_at(i).and_then(|id| self.win(id)).is_some_and(|w| w.owner != 0);
-        closable && x >= cx + cw - 20 && x < cx + cw && y >= cy - 22 && y < cy - 2
+        // (a finger is wide: the corner of the card around the mark)
+        closable && x >= cx + cw - 56 && x < cx + cw + 16 && y >= cy - 34 && y < cy + 40
     }
 
     fn draw_overview(&self, s: &mut Surface) {
@@ -1289,10 +1317,6 @@ impl Wm {
                 continue;
             }
             s.text(cx, y - 20, title_fitting(&w.title, cw - 24), COL_BAR_TEXT, None, 1);
-            if w.owner != 0 {
-                s.fill(cx + cw - 18, y - 20, 16, 16, COL_CLOSE);
-                s.glyph(cx + cw - 14, y - 20, b'x', COL_TITLE_TEXT, None, 1);
-            }
             let frame = if Some(w.id) == self.ov_return { COL_PILL } else { COL_BAR_DIM };
             s.fill(cx - 2, y - 2, cw + 4, ch + 4, frame);
             s.fill(cx, y, cw, ch, COL_APP_BG);
@@ -1300,6 +1324,15 @@ impl Wm {
             let (vx, vy, vw, vh, _) = self.view_rect(w);
             let (sw, ah) = (self.sw.max(1), self.area_h().max(1));
             s.blit_resize(cx + vx * cw / sw, y + (vy - self.area_y()) * ch / ah, vw * cw / sw, vh * ch / ah, &w.front, w.w);
+            if w.owner != 0 {
+                // the mark that closes it, on the card's corner
+                let (mx, my) = (cx + cw - 6, y + 6);
+                s.circle(mx, my, 15, COL_CLOSE, true);
+                for d in -1..=1 {
+                    s.line(mx - 6 + d, my - 6, mx + 6 + d, my + 6, COL_TITLE_TEXT);
+                    s.line(mx - 6 + d, my + 6, mx + 6 + d, my - 6, COL_TITLE_TEXT);
+                }
+            }
         }
     }
 
@@ -1392,6 +1425,19 @@ impl Wm {
 
     /// Called from the scheduler's tick: redraws what changed.
     fn tick(&mut self) {
+        // the volume is shown, or no longer
+        let volume = crate::arch::sound::volume_shown();
+        if volume != self.volume_was {
+            self.volume_was = volume;
+            let sw = self.sw;
+            self.damage(0, 0, sw, STATUS_H);
+        }
+        // the on-screen keyboard has come or gone
+        if self.osk_shown() != self.osk_was {
+            self.osk_was = !self.osk_was;
+            let (sw, sh) = (self.sw, self.sh);
+            self.damage(0, 0, sw, sh);
+        }
         for id in self.zorder.clone() {
             if self.win(id).is_none_or(|w| w.canvas) {
                 continue;
@@ -1614,6 +1660,9 @@ impl Wm {
         if let Some(w) = self.win_mut(id) {
             (w.mx, w.my, w.mb) = (mx, my, buttons);
             w.mb_latch |= pressed;
+            if pressed & 1 != 0 && w.taps.len() < 16 {
+                w.taps.push((mx, my));
+            }
         }
     }
 
@@ -1661,7 +1710,8 @@ impl Wm {
         }
         if buttons & 1 != 0 {
             let (dx, dy) = (self.mouse_x - self.press_x, self.mouse_y - self.press_y);
-            if !self.ov_dragging && (dx.abs() > 6 || dy.abs() > 6) {
+            // (a finger is not as steady as a mouse)
+            if !self.ov_dragging && (dx.abs() > TAP || dy.abs() > TAP) {
                 self.ov_dragging = true;
             }
             if self.ov_dragging && self.ov_press_card != -2 {
@@ -1689,7 +1739,8 @@ impl Wm {
             let half = (cw + gap) / 2;
             let moved = -(self.ov_scroll + if self.ov_scroll > 0 { half } else { -half }) / (cw + gap);
             self.ov_sel = (self.ov_sel + moved).min(self.app_count() - 1).max(0);
-        } else if app.is_some() && self.on_close_box(card, self.mouse_x, self.mouse_y) {
+        } else if app.is_some() && self.on_close_box(card, self.press_x, self.press_y) {
+            // (where the finger came down: it may have slid a little)
             kill(owner);
         } else {
             self.leave_overview(app);
@@ -2036,6 +2087,7 @@ const KEY_NAMES: [(&str, usize); 48] = [
 pub fn app_key(name: &[u8]) -> Result<Option<bool>, GfxError> {
     WM.with(|wm| {
         let w = app_window(wm)?;
+        w.asks_keys = true;
         let Some(&(_, code)) = KEY_NAMES.iter().find(|k| k.0.as_bytes() == name) else { return Ok(None) };
         let also = match code {
             0x2A => 0x36, // either shift
@@ -2054,9 +2106,25 @@ pub fn app_key(name: &[u8]) -> Result<Option<bool>, GfxError> {
 pub fn app_mouse() -> Result<(i32, i32, bool, bool), GfxError> {
     WM.with(|wm| {
         let w = app_window(wm)?;
+        w.asks_mouse = true;
         let b = w.mb | core::mem::take(&mut w.mb_latch);
         Ok((w.mx, w.my, b & 1 != 0, b & 2 != 0))
     })
+}
+
+/// The oldest press of the left button (a finger) the app has not been
+/// told of yet: where it was.
+pub fn app_tap() -> Result<Option<(i32, i32)>, GfxError> {
+    WM.with(|wm| {
+        let w = app_window(wm)?;
+        w.asks_mouse = true;
+        Ok(if w.taps.is_empty() { None } else { Some(w.taps.remove(0)) })
+    })
+}
+
+/// The app reads keys: it gets the on-screen keyboard.
+pub fn app_asks_keys() {
+    WM.with(|wm| _ = app_window(wm).map(|w| w.asks_keys = true));
 }
 
 pub fn app_size() -> Result<(i32, i32), GfxError> {

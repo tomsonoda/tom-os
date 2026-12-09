@@ -118,6 +118,8 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
         }
         // text for the shell
         9 => crate::console::type_text(data),
+        // what the sound driver has done
+        28 => out.extend(super::audio::log().into_bytes()),
         // what the Wi-Fi driver has done
         10 => out.extend(wifi::log().into_bytes()),
         // the key of a Wi-Fi network, and its name

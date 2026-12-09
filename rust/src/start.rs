@@ -78,5 +78,7 @@ pub fn main(boot_arg: usize) -> ! {
     }
     crate::random::init();
     crate::arch::wifi_start();
+    crate::arch::sound::start();
+    crate::arch::llm::warm();
     shell::run()
 }

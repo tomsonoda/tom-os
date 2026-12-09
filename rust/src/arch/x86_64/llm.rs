@@ -15,6 +15,14 @@ pub const VIA: &str = "";
 
 /// What the model is doing right now, for the line shown while waiting
 /// (empty: nothing to tell).
+/// (Nothing to read in ahead here.)
+pub fn warm() {}
+
+/// Whether the conversation is close to what the model can remember.
+pub fn full() -> bool {
+    false
+}
+
 pub fn status() -> String {
     String::new()
 }

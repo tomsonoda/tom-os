@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""An app's program is tried out of sight when the LLM writes it, and what
+is wrong with it goes back to the LLM: a program that ends by itself, and
+shapes that stay over an edge of the canvas. (tests/rehearsal/*.lua)
+
+    make && python3 tests/rehearsal_test.py
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import mock_llm  # noqa: E402
+import boot_test  # noqa: E402
+
+PROMPT = boot_test.PROMPT
+FINE = "found no error"
+
+
+def main():
+    _, port = mock_llm.start()
+    vm = boot_test.VM(port, gui=True)
+    steps = 0
+
+    def step(name, fn):
+        nonlocal steps
+        fn()
+        steps += 1
+        print("ok %2d - %s" % (steps, name))
+
+    def tried(which, *needles):
+        vm.send("rehearse %s\n" % which)
+        vm.expect("result: wrote", 60)
+        for n in needles:
+            vm.expect(n, 30)
+        vm.expect(PROMPT)
+
+    try:
+        vm.expect("network up", 90)
+        vm.expect(PROMPT)
+        step("a program that keeps drawing passes", lambda: tried("good", FINE))
+        step("one that ends by itself is sent back", lambda: tried("ends", "does not work yet", "ended by itself"))
+        step("bricks over the right edge are sent back",
+             lambda: tried("wide", "does not work yet", "a rectangle drawn at x =", "the canvas goes only from 0 to"))
+        step("a row above the top is sent back",
+             lambda: tried("high", "does not work yet", "a rectangle drawn at y = -", "y grows downwards"))
+        step("a quit button that a tap finds is no fault", lambda: tried("quit", FINE))
+        step("a ball that falls out and comes back is no fault", lambda: tried("falls", FINE))
+        print("all %d steps passed" % steps)
+    finally:
+        vm.proc.kill()
+
+
+if __name__ == "__main__":
+    main()

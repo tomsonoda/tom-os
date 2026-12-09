@@ -242,12 +242,70 @@ fn chat(path: &str, args: &[String]) {
         eprintln!("experts from the file; room for {} of {}", c.places(), m.cfg.n_layer * m.cfg.n_expert);
         m.experts = Some(Box::new(c));
     }
+    // LLM_FINE: files (separated by ',') with a finer copy of the routed
+    // experts; LLM_FINE_SET: which experts use it, "all" (default) or a
+    // file of "layer expert" lines
+    if let Ok(files) = std::env::var("LLM_FINE") {
+        let mut fine_data: std::collections::HashMap<String, (llm::gguf::Kind, &'static [u8])> = Default::default();
+        for file in files.split(',') {
+            let f2 = File::open(file).unwrap();
+            let mut head2 = vec![0u8; 16 << 20];
+            f2.read_exact_at(&mut head2, 0).unwrap();
+            let h2 = llm::gguf::parse(&head2).unwrap();
+            for t in h2.tensors.iter().filter(|t| t.name.contains("_exps.")) {
+                let mut d = vec![0u8; t.bytes()];
+                f2.read_exact_at(&mut d, t.offset).unwrap();
+                fine_data.insert(t.name.clone(), (t.kind, &*Box::leak(d.into_boxed_slice())));
+            }
+        }
+        let ne = m.cfg.n_expert;
+        let chosen: Vec<(usize, usize)> = match std::env::var("LLM_FINE_SET") {
+            Ok(list) if list != "all" => std::fs::read_to_string(list)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let mut p = line.split_whitespace().map(|v| v.parse::<usize>().unwrap());
+                    (p.next().unwrap(), p.next().unwrap())
+                })
+                .collect(),
+            _ => (0..m.cfg.n_layer).flat_map(|l| (0..ne).map(move |e| (l, e))).collect(),
+        };
+        let mut n = 0;
+        for &(l, e) in &chosen {
+            let part = |name: &str| fine_data.get(&format!("blk.{l}.ffn_{name}_exps.weight")).map(|&(k, d)| (k, d[e * (d.len() / ne)..].as_ptr()));
+            if let (Some(g), Some(u), Some(d)) = (part("gate"), part("up"), part("down")) {
+                m.finer(l, e, g.0, [g.1, u.1, d.1]);
+                n += 1;
+            }
+        }
+        eprintln!("finer experts: {n} of {}", m.cfg.n_layer * ne);
+    }
+    // LLM_FINE_FILE: the finer experts as the phone reads them (tools/llm_fine.py)
+    if let Ok(file) = std::env::var("LLM_FINE_FILE") {
+        let d: &'static [u8] = Box::leak(std::fs::read(file).unwrap().into_boxed_slice());
+        assert_eq!(&d[..8], b"TOMFINE1");
+        let word = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) as usize;
+        let (kind, count, sizes) = (llm::gguf::Kind::from(word(8) as u32), word(12), [word(16), word(20), word(24)]);
+        let data = 4096 + (count * 4).next_multiple_of(4096);
+        let each = (sizes[0] + sizes[1] + sizes[2]).next_multiple_of(4096);
+        for i in 0..count {
+            let (l, e) = (u16::from_le_bytes([d[4096 + i * 4], d[4097 + i * 4]]) as usize, u16::from_le_bytes([d[4098 + i * 4], d[4099 + i * 4]]) as usize);
+            let at = d[data + i * each..].as_ptr();
+            // SAFETY: inside the file's bytes
+            m.finer(l, e, kind, unsafe { [at, at.add(sizes[0]), at.add(sizes[0] + sizes[1])] });
+        }
+        eprintln!("finer experts from the file: {count}");
+    }
     let tk = llm::tokenizer::Tokenizer::new(&h).unwrap();
     let pool = Threads::new(threads);
     let (ple_off, row_bytes, _) = m.ple_table.unwrap();
     let mut ple_row = |row: u64, out: &mut [u8]| {
         f.read_exact_at(out, ple_off + row * row_bytes as u64).unwrap();
     };
+    // LLM_PLAIN=0: every token is scored even if the request is ASCII
+    if std::env::var("LLM_PLAIN").as_deref() != Ok("0") && json::parse(&request).is_some_and(|r| llm::chat::render(&r).is_ascii()) {
+        m.only = Some(tk.plain());
+    }
     let req = json::parse(&request).expect("the request is not JSON");
     let ids = tk.encode(&llm::chat::render(&req));
     if let Ok(to) = std::env::var("LLM_IDS") {
@@ -262,6 +320,21 @@ fn chat(path: &str, args: &[String]) {
     }
     let dt = t0.elapsed().as_secs_f32();
     eprintln!("prompt: {} tokens in {:.1} s ({:.1} tok/s)", ids.len(), dt, ids.len() as f32 / dt);
+    if let Some(e) = &m.experts {
+        eprintln!("experts after the prompt: {:?}", e.counts());
+    }
+    // LLM_USES: a file that gets "layer expert uses" of the writing, most used first
+    if std::env::var("LLM_USES").is_ok() {
+        m.uses = vec![0; m.cfg.n_layer * m.cfg.n_expert];
+    }
+    if std::env::var("LLM_PROF").is_ok() {
+        for (i, name) in llm::qwen4::PROF_NAMES.iter().enumerate() {
+            let ns = llm::qwen4::PROF[i].swap(0, Ordering::Relaxed);
+            if ns > 20_000_000 {
+                eprintln!("  {name:10} {:6} ms", ns / 1_000_000);
+            }
+        }
+    }
     let end = [248046u32, tk.eos];
     // LLM_SAMPLE: ways to choose, each "temperature,top_k,top_p,presence,repeat,window,seed",
     // separated by ';' (each starts from the state after the prompt)
@@ -301,6 +374,12 @@ fn chat(path: &str, args: &[String]) {
         }
         let dt = t0.elapsed().as_secs_f32();
         eprintln!("\n{how:?}: generated {} tokens in {:.1} s ({:.1} tok/s); guessed {}, right {}", out.len(), dt, out.len() as f32 / dt, writer.guessed, writer.right);
+        if let Ok(to) = std::env::var("LLM_USES") {
+            let mut order: Vec<usize> = (0..m.uses.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(m.uses[i]));
+            let text: String = order.iter().map(|&i| format!("{} {} {}\n", i / m.cfg.n_expert, i % m.cfg.n_expert, m.uses[i])).collect();
+            std::fs::write(to, text).unwrap();
+        }
         if let Some(e) = &m.experts {
             let (hit, miss) = e.counts();
             eprintln!("experts: {hit} in memory, {miss} read");

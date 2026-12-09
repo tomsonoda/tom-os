@@ -411,8 +411,12 @@ impl HomeView {
             all.extend_from_slice(&self.comp);
             let caret = all.len();
             all.extend_from_slice(&self.input[self.cursor..]);
-            let (mut pos, mut y) = (0, ty);
-            let (mut cx, mut cy) = (tx, ty);
+            // a text longer than the box: its end is shown
+            let hidden = (count_lines(&all, inner_w) - (box_h - 24) / LINE_H).max(0);
+            let clip = (s.cy0, s.cy1);
+            (s.cy0, s.cy1) = (s.cy0.max(box_y + 6), s.cy1.min(box_y + box_h - 6));
+            let (mut pos, mut y) = (0, ty - hidden * LINE_H);
+            let (mut cx, mut cy) = (tx, y);
             while let Some((start, len)) = next_line(&all, &mut pos, inner_w) {
                 let end = start + len;
                 let (mut x, mut i) = (tx, start);
@@ -435,6 +439,7 @@ impl HomeView {
                 y += LINE_H;
             }
             s.fill(cx, cy, 2, 18, C_ACCENT);
+            (s.cy0, s.cy1) = clip;
         }
         // language and send buttons
         let r = 14;
@@ -455,11 +460,11 @@ impl HomeView {
         let col_w = (s.w - 64).min(MAX_COL);
         let col_x = (s.w - col_w) / 2;
 
-        // input box: grows with the text, up to four lines
+        // input box: grows with the text, up to six lines
         let inner_w = col_w - 36 - 60;
         let mut all = self.input.clone();
         all.extend_from_slice(&self.comp);
-        let lines = if all.is_empty() { 1 } else { count_lines(&all, inner_w).min(4) };
+        let lines = if all.is_empty() { 1 } else { count_lines(&all, inner_w).min(6) };
         let box_h = lines * LINE_H + 24;
         let box_y = s.h - 18 - box_h;
         let bottom = box_y - 14;
@@ -472,8 +477,17 @@ impl HomeView {
             self.max_scroll = 0;
         } else {
             let mut total: i32 = self.entries.iter().map(|e| entry_block(None, e, col_x, col_w, 0) + GAP).sum();
+            // the status text without its brackets, on as many lines as it needs
+            let mut doing = self.status.as_slice();
+            while let [b'(' | b' ', rest @ ..] = doing {
+                doing = rest;
+            }
+            while let [rest @ .., b')' | b' '] = doing {
+                doing = rest;
+            }
+            let doing_w = (col_w - 44).max(40);
             if status {
-                total += LINE_H + GAP;
+                total += count_lines(doing, doing_w).max(1) * LINE_H + GAP;
             }
             self.max_scroll = (total - bottom + 16).max(0);
             self.scroll = self.scroll.min(self.max_scroll);
@@ -493,14 +507,11 @@ impl HomeView {
                 for d in 0..3 {
                     s.circle(col_x + 6 + d * 9, y + 10, 3, C_ACCENT, true);
                 }
-                let mut t = self.status.as_slice();
-                while let [b'(' | b' ', rest @ ..] = t {
-                    t = rest;
+                let (mut pos, mut ly) = (0, y);
+                while let Some((start, len)) = next_line(doing, &mut pos, doing_w) {
+                    s.text(col_x + 40, ly + 2, &doing[start..start + len], C_MUTED, None, 1);
+                    ly += LINE_H;
                 }
-                while let [rest @ .., b')' | b' '] = t {
-                    t = rest;
-                }
-                s.text(col_x + 40, y + 2, t, C_MUTED, None, 1);
             }
             s.cy1 = clip;
             if self.scroll != 0 {

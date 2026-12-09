@@ -23,6 +23,7 @@ mod ufs;
 mod usb;
 pub mod virtio;
 mod wifi;
+mod audio;
 
 /// The disk to keep things on, if there is one, or what is wrong with it.
 pub fn storage() -> Option<Result<alloc::boxed::Box<dyn crate::snapshot::Disk>, alloc::string::String>> {

@@ -100,6 +100,14 @@ def reply_for(req):
                 args["content"] = "print(1)"
             return tool_call("call_i", tool, args), False
 
+    if user_text.startswith("rehearse "):
+        # tests/rehearsal_test.py: an app's program is tried when it is written
+        if tool_results:
+            return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "rehearsal")
+        code = open(os.path.join(here, user_text.split()[1] + ".lua"), encoding="utf-8").read()
+        return tool_call("call_r", "write_file", {"path": "apps/tried/main.lua", "content": code}), False
+
     if user_text == "big":
         return {"role": "assistant", "content": BIG_TEXT}, False
 

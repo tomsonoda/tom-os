@@ -63,7 +63,11 @@ static SETTINGS: KCell<Option<[Vec<u8>; 3]>> = KCell::new(None);
 fn with_settings<R>(f: impl FnOnce(&mut [Vec<u8>; 3]) -> R) -> R {
     SETTINGS.with(|s| {
         f(s.get_or_insert_with(|| {
-            DEFAULTS.map(|(key, default)| mem::arg(key).filter(|v| !v.is_empty()).map_or(default.as_bytes().to_vec(), String::into_bytes))
+            DEFAULTS.map(|(key, default)| {
+                // a machine with a model of its own asks that one
+                let default = if key == "llm" && llm::available() { "phone" } else { default };
+                mem::arg(key).filter(|v| !v.is_empty()).map_or(default.as_bytes().to_vec(), String::into_bytes)
+            })
         }))
     })
 }
@@ -187,10 +191,49 @@ fn connected() -> bool {
     net::up() || llm::available()
 }
 
+const REPLACED: &[u8] = b"(an earlier version of this file; it was replaced by a later write_file)";
+
+/// Takes out of the conversation what earlier write_file calls wrote, where
+/// a later one wrote the same file again: several attempts at one program
+/// are long, and only the last one matters. Returns how many were taken out.
+fn forget_drafts(conv: &mut [Message]) -> usize {
+    let path_of = |c: &ToolCall| {
+        if c.name != b"write_file" {
+            return None;
+        }
+        json::parse(&c.args).and_then(|a| a.get("path").and_then(Json::as_str).map(<[u8]>::to_vec))
+    };
+    let mut later: Vec<Vec<u8>> = Vec::new();
+    let mut forgotten = 0;
+    for m in conv.iter_mut().rev() {
+        for c in m.calls.iter_mut().rev() {
+            let Some(path) = path_of(c) else { continue };
+            if !later.contains(&path) {
+                later.push(path);
+            } else if c.args.len() > REPLACED.len() + path.len() + 64 {
+                let mut args = Vec::new();
+                args.push(b'{');
+                json::field(&mut args, "path", &path);
+                args.push(b',');
+                json::field(&mut args, "content", REPLACED);
+                args.push(b'}');
+                c.args = args;
+                forgotten += 1;
+            }
+        }
+    }
+    forgotten
+}
+
 /// Calls the model with the conversation and appends its reply.
 fn llm_call(conv: &mut Vec<Message>) -> Result<(), String> {
+    // (the model on the machine itself has little memory for a conversation)
+    if llm::full() && forget_drafts(conv) > 0 {
+        note("  [earlier versions of rewritten files were taken out of the conversation: it was getting long]");
+    }
     let req = build_request(conv, &setting("model"));
-    let (status, body) = chat(&req, 600_000)?;
+    // (a model on the machine itself may take long: the user can stop it)
+    let (status, body) = chat(&req, if llm::available() { 1_800_000 } else { 600_000 })?;
     drop(req);
 
     let root = json::parse(&body);
@@ -268,7 +311,18 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
             (Some(p), Some(content)) => {
                 if fs::write(p, content) {
                     note(&format!("  [write_file] {shown} ({} bytes)", content.len()));
-                    format!("wrote {} bytes to {shown}", content.len()).into_bytes()
+                    let mut said = format!("wrote {} bytes to {shown}", content.len());
+                    // an app's program is tried at once, out of sight
+                    if p.ends_with(b"/main.lua") {
+                        match apps::rehearse(p) {
+                            Some(e) => {
+                                kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
+                                said.push_str(&format!("\nBut it does not work yet: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the program and write the whole file again with write_file."));
+                            }
+                            None => said.push_str("\nA test run of it (out of sight, with taps at many places) found no error."),
+                        }
+                    }
+                    said.into_bytes()
                 } else {
                     b"error: could not write file (an app may have 64 files and 512 KiB, or memory is full)".to_vec()
                 }

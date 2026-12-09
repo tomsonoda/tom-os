@@ -1031,6 +1031,8 @@ pub fn readline(max: usize, use_history: bool) -> Option<Vec<u8>> {
     let mut e = Editor { buf: Vec::new(), cur: 0, max, pre: Vec::new(), rom: Vec::new(), cand: Vec::new(), converted: false, back: 0, home };
     let history_len = HISTORY_LINES.with(|h| h.len());
     let mut hpos = history_len;
+    // what was being written when the history was looked at: it comes back
+    let mut draft: Vec<u8> = Vec::new();
     let result = loop {
         e.show();
         let mut c = getc(-1);
@@ -1143,8 +1145,11 @@ pub fn readline(max: usize, use_history: bool) -> Option<Vec<u8>> {
                 // history
                 let npos = if c == 0x10 { hpos.checked_sub(1) } else { Some(hpos + 1) };
                 let Some(npos) = npos.filter(|&n| use_history && n <= history_len) else { continue };
+                if hpos == history_len {
+                    draft = e.buf.clone();
+                }
                 hpos = npos;
-                let mut line = HISTORY_LINES.with(|h| h.get(hpos).cloned()).unwrap_or_default();
+                let mut line = if hpos == history_len { core::mem::take(&mut draft) } else { HISTORY_LINES.with(|h| h.get(hpos).cloned()).unwrap_or_default() };
                 line.truncate(max);
                 e.cur = line.len();
                 e.buf = line;

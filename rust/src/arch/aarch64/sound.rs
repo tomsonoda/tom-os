@@ -1,14 +1,35 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The sound card: this machine has no sound driver yet (the phone's speakers are
-//! behind its audio DSP), so nothing plays here. Sound still reaches the
-//! computer the screen is mirrored to (sound.rs, mirror.rs).
+//! The sound card: the phone's speakers (audio/), where the image has
+//! what they need from the phone's own firmware; nothing otherwise. Sound
+//! also reaches the computer the screen is mirrored to (sound.rs,
+//! mirror.rs).
+
+use super::audio;
 
 pub fn init() -> bool {
-    false
+    audio::present()
+}
+
+/// Called when threads can be started.
+pub fn start() {
+    audio::start();
+}
+
+/// The volume set with the phone's buttons, while it is worth showing
+/// (just changed): the level and the highest level.
+pub fn volume_shown() -> Option<(usize, usize)> {
+    let (level, most, changed) = audio::volume();
+    (changed != 0 && crate::cpu::time_ms() < changed + 1500).then_some((level, most))
 }
 
 pub fn name() -> &'static str {
-    ""
+    match audio::state() {
+        2 => "the phone's speakers",
+        3 => "the phone's speakers (they did not start)",
+        _ => "the phone's speakers (starting)",
+    }
 }
 
-pub fn poll(_mix: &mut dyn FnMut(&mut [i16])) {}
+pub fn poll(mix: &mut dyn FnMut(&mut [i16])) {
+    audio::poll(mix);
+}

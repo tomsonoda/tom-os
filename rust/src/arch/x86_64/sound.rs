@@ -45,6 +45,14 @@ struct Card {
 
 static CARD: KCell<Option<Card>> = KCell::new(None);
 
+/// Called when threads can be started (nothing to do here).
+pub fn start() {}
+
+/// (No volume buttons here.)
+pub fn volume_shown() -> Option<(usize, usize)> {
+    None
+}
+
 pub fn name() -> &'static str {
     "AC'97, 48 kHz stereo"
 }

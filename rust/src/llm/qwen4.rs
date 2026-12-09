@@ -316,8 +316,19 @@ pub struct Model<'a> {
     /// after `verify`: the scores after each of its tokens
     pub all_logits: Vec<f32>,
     spec: Option<Spec>,
+    /// if set, the only tokens that are scored (the others get minus
+    /// infinity, and their rows of the last matrix are not read)
+    pub only: Option<Vec<u32>>,
+    /// (layer * experts + expert): where the expert's finer copy is (see
+    /// `finer`), zeros if it has none
+    fine: Vec<[usize; 3]>,
+    fine_kind: Kind,
+    /// if not empty: how often each expert was used (layer * experts + expert)
+    pub uses: Vec<u32>,
     /// set by the owner if `place` left the routed experts out
     pub experts: Option<alloc::boxed::Box<dyn Experts + Send + 'a>>,
+    /// the tokens for which memory is taken ahead (see `room`); 0: none
+    room: usize,
 }
 
 fn floats(m: &Mat) -> Vec<f32> {
@@ -333,6 +344,16 @@ impl<'a> Model<'a> {
     /// last tensor other than the PLE table.
     pub fn new(h: &Header, data: &'a [u8]) -> Result<Model<'a>, String> {
         Model::with(h, &|t| data.get(t.offset as usize..t.offset as usize + t.bytes()))
+    }
+
+    /// A finer copy of one routed expert (more bits, not rotated), used
+    /// from now on in place of the model's own: where its gate, up and
+    /// down rows are, which must stay there as long as the model.
+    pub fn finer(&mut self, layer: usize, expert: usize, kind: Kind, at: [*const u8; 3]) {
+        let ne = self.cfg.n_expert;
+        self.fine.resize(self.cfg.n_layer * ne, [0; 3]);
+        self.fine_kind = kind;
+        self.fine[layer * ne + expert] = at.map(|p| p as usize);
     }
 
     /// The same, with each tensor wherever `place` says (the phone keeps
@@ -484,12 +505,46 @@ impl<'a> Model<'a> {
         cfg.n_vocab = output.rows;
         let st = State::new(&cfg);
         let n_vocab = cfg.n_vocab;
-        Ok(Model { cfg, embed, output, head, ple_table, layers, st, logits: vec![0.0; n_vocab], all_logits: Vec::new(), spec: None, experts: None })
+        Ok(Model { cfg, embed, output, head, ple_table, layers, st, logits: vec![0.0; n_vocab], all_logits: Vec::new(), spec: None, only: None, fine: Vec::new(), fine_kind: Kind::Q4_K, uses: Vec::new(), experts: None, room: 0 })
     }
 
     /// Forgets the conversation.
     pub fn reset(&mut self) {
         self.st = State::new(&self.cfg);
+        self.make_room();
+    }
+
+    /// How many floats each attention layer remembers of one token (keys,
+    /// values, the indexer's keys), and of one block of KPOOL tokens.
+    fn remembered(&self) -> Vec<[usize; 4]> {
+        self.layers.iter().filter_map(|l| l.attn.as_ref()).map(|w| [w.k.rows, w.v.rows, w.idx_k.rows, w.idx_k.rows]).collect()
+    }
+
+    /// The bytes of memory one more token of a conversation takes.
+    pub fn token_bytes(&self) -> usize {
+        self.remembered().iter().map(|r| (r[0] + r[1] + r[2] + r[3].div_ceil(KPOOL)) * 4).sum()
+    }
+
+    /// Takes the memory for a conversation of up to `tokens` now, in one
+    /// piece for each list. (A list that grows as it goes takes a new piece
+    /// of twice the size each time it is full, and on a machine with little
+    /// memory there is none of that size at some point.) A longer
+    /// conversation still works where memory allows.
+    pub fn room(&mut self, tokens: usize) {
+        self.room = tokens;
+        self.make_room();
+    }
+
+    fn make_room(&mut self) {
+        if self.room == 0 {
+            return;
+        }
+        for (ai, r) in self.remembered().into_iter().enumerate() {
+            let st = &mut self.st;
+            for (list, each) in [(&mut st.k[ai], r[0] * self.room), (&mut st.v[ai], r[1] * self.room), (&mut st.idx_raw[ai], r[2] * self.room), (&mut st.idx_pool[ai], r[3] * (self.room / KPOOL + 1))] {
+                list.reserve_exact(each.saturating_sub(list.len()));
+            }
+        }
     }
 
     pub fn pos(&self) -> usize {
@@ -503,7 +558,22 @@ impl<'a> Model<'a> {
     }
 
     pub fn restore(&mut self, saved: &Saved) {
-        self.st = saved.0.clone();
+        if self.room == 0 {
+            self.st = saved.0.clone();
+            return;
+        }
+        // into the room that is there already: no second copy beside it
+        let (st, s) = (&mut self.st, &saved.0);
+        (st.pos, st.prev) = (s.pos, s.prev);
+        for (to, from) in [(&mut st.k, &s.k), (&mut st.v, &s.v), (&mut st.idx_raw, &s.idx_raw), (&mut st.idx_pool, &s.idx_pool), (&mut st.s, &s.s), (&mut st.conv, &s.conv)] {
+            for (to, from) in to.iter_mut().zip(from) {
+                to.clear();
+                to.extend_from_slice(from);
+            }
+        }
+        st.ple_hist.clear();
+        st.ple_hist.extend_from_slice(&s.ple_hist);
+        self.make_room();
     }
 
     /// Feeds one token; see `feed`.
@@ -676,7 +746,7 @@ impl<'a> Model<'a> {
             trace(&|| format!("mixer_out-{}", il), &out[(nb - 1) * n..]);
             timed(17, || hc_combine(c, &mut res, &out, &inject));
             let (mix, inject) = timed(4, || hc_mix(c, &layer.hc_ffn, &res, pool));
-            let out = timed(7, || moe(c, layer, il, self.experts.as_deref_mut(), &mix, pool))?;
+            let out = timed(7, || moe(c, layer, il, (&self.fine, self.fine_kind), &mut self.uses, self.experts.as_deref_mut(), &mix, pool))?;
             trace(&|| format!("ffn_out-{}", il), &out[(nb - 1) * n..]);
             timed(17, || hc_combine(c, &mut res, &out, &inject));
             trace(&|| format!("l_last-{}", il), &res[(nb - 1) * hc * n..]);
@@ -685,13 +755,13 @@ impl<'a> Model<'a> {
             let (mix, _) = hc_mix(c, &self.head, &res, pool);
             let a = acts(&mix, n);
             self.all_logits.resize(nb * self.output.rows, 0.0);
-            timed(9, || matmul(pool, &self.output, &a, &mut self.all_logits));
+            timed(9, || scores(pool, &self.output, self.only.as_deref(), &a, &mut self.all_logits));
         } else if logits {
             let last = &res[(nb - 1) * hc * n..];
             let (mix, _) = hc_mix(c, &self.head, last, pool);
             trace(&|| String::from("result_norm"), &mix);
             let a = acts(&mix, n);
-            timed(9, || matmul(pool, &self.output, &a, &mut self.logits));
+            timed(9, || scores(pool, &self.output, self.only.as_deref(), &a, &mut self.logits));
         }
         for &t in tokens {
             self.st.prev = [Some(t), self.st.prev[0]];
@@ -772,6 +842,59 @@ fn acts_(x: &[f32], len: usize) -> Vec<Act> {
         .collect()
 }
 
+/// `count` rows of m (which: `row`) times each of several inputs, out[b * rows + r]: the
+/// rows' weights are taken apart once, not once for every input. False
+/// (and nothing done) where that cannot be.
+fn many(m: &Mat, xs: &[Act], count: usize, row: &dyn Fn(usize) -> usize, o: Out) -> bool {
+    const ROOM: usize = 32 << 10;
+    if xs.len() < 2 || !super::quant::unpacks(m.kind) || m.cols > ROOM || m.cols % 256 != 0 {
+        return false;
+    }
+    let (mut w, mut s, mut mn) = ([0i8; ROOM], [0f32; ROOM / 32], [0f32; ROOM / 32]);
+    let (cols, per, rows) = (m.cols, m.cols / 32, m.rows);
+    let mut r = 0;
+    while r < count {
+        let n = (ROOM / cols).min(count - r);
+        for k in 0..n {
+            super::quant::unpack(m.kind, m.row(row(r + k)), &mut w[k * cols..(k + 1) * cols], &mut s[k * per..(k + 1) * per], &mut mn[k * per..(k + 1) * per]);
+        }
+        for (b, x) in xs.iter().enumerate() {
+            for k in 0..n {
+                let v = super::quant::dot_unpacked(m.kind, &w[k * cols..(k + 1) * cols], &s[k * per..(k + 1) * per], &mn[k * per..(k + 1) * per], x);
+                // SAFETY: the caller's: (b, r) is its alone
+                unsafe { *o.0.add(b * rows + row(r + k)) = v };
+            }
+        }
+        r += n;
+    }
+    true
+}
+
+/// The tokens' scores: `matmul`, or with `only` just those rows.
+fn scores(pool: &dyn Pool, m: &Mat, only: Option<&[u32]>, xs: &[Act], out: &mut [f32]) {
+    let Some(only) = only else { return matmul(pool, m, xs, out) };
+    let rows = m.rows;
+    out[..rows * xs.len()].fill(f32::NEG_INFINITY);
+    let o = Out(out.as_mut_ptr());
+    const ROWS: usize = 32;
+    timed(3, || pool.run(only.len().div_ceil(ROWS), &|j| {
+        let o = o;
+        let mine = &only[j * ROWS..(j * ROWS + ROWS).min(only.len())];
+        if mine.iter().all(|&r| (r as usize) < rows) && many(m, xs, mine.len(), &|k| mine[k] as usize, o) {
+            return;
+        }
+        for &r in mine {
+            let r = r as usize;
+            if r < rows {
+                for (b, x) in xs.iter().enumerate() {
+                    // SAFETY: row r of every input is this job's alone (a token is listed once)
+                    unsafe { *o.0.add(b * rows + r) = super::quant::dot(m.kind, m.row(r), x) };
+                }
+            }
+        }
+    }));
+}
+
 /// out[b * rows + r] = row r of m times xs[b]; each row is read once.
 fn matmul(pool: &dyn Pool, m: &Mat, xs: &[Act], out: &mut [f32]) {
     debug_assert!(out.len() >= m.rows * xs.len());
@@ -782,12 +905,16 @@ fn matmul(pool: &dyn Pool, m: &Mat, xs: &[Act], out: &mut [f32]) {
 /// slowest core than one `matmul` each): (matrix, inputs, output).
 fn matmuls(pool: &dyn Pool, list: &mut [(Mat, &[Act], &mut [f32])]) {
     // rows per job: up to 32, fewer for a small matrix so that all the
-    // cores get some
-    let chunk = |rows: usize| (rows / 16).clamp(1, 32);
+    // cores get some; with several inputs, as many as stay in the nearest
+    // cache (about 16 KiB) while each input in turn is multiplied by them
+    let chunk = |m: &Mat, inputs: usize| {
+        let most = if inputs > 1 { ((16 << 10) / m.row_bytes().max(1)).clamp(1, 32) } else { 32 };
+        (m.rows / 16).clamp(1, most)
+    };
     let mut starts = Vec::with_capacity(list.len() + 1);
     starts.push(0);
-    for (m, _, _) in list.iter() {
-        starts.push(starts.last().unwrap() + m.rows.div_ceil(chunk(m.rows)));
+    for (m, x, _) in list.iter() {
+        starts.push(starts.last().unwrap() + m.rows.div_ceil(chunk(m, x.len())));
     }
     let parts: Vec<(Mat, &[Act], Out)> = list.iter_mut().map(|(m, x, o)| (*m, *x, Out(o.as_mut_ptr()))).collect();
     let k = match list.first().map(|l| l.0.kind) {
@@ -800,13 +927,18 @@ fn matmuls(pool: &dyn Pool, list: &mut [(Mat, &[Act], &mut [f32])]) {
         let i = starts.partition_point(|&s| s <= j) - 1;
         let (m, xs, o) = &parts[i];
         let rows = m.rows;
-        let c = chunk(rows);
+        let c = chunk(m, xs.len());
         let r0 = (j - starts[i]) * c;
-        for r in r0..(r0 + c).min(rows) {
-            let row = m.row(r);
-            for (b, x) in xs.iter().enumerate() {
+        // input by input: the job's rows stay in the nearest cache, and
+        // each input is fetched once (not once for every row)
+        let end = (r0 + c).min(rows);
+        if many(m, xs, end - r0, &|k| r0 + k, *o) {
+            return;
+        }
+        for (b, x) in xs.iter().enumerate() {
+            for r in r0..end {
                 // SAFETY: (b, r) of product i belongs to this job alone
-                unsafe { *o.0.add(b * rows + r) = super::quant::dot(m.kind, row, x) };
+                unsafe { *o.0.add(b * rows + r) = super::quant::dot(m.kind, m.row(r), x) };
             }
         }
     }));
@@ -994,9 +1126,14 @@ fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &
                 // SAFETY: head h's sum of this piece is this job's alone
                 let o = unsafe { core::slice::from_raw_parts_mut(pp.0.add((piece * nh + h) * hd), hd) };
                 for i in i0..(i0 + PIECE).min(n_seen) {
+                    let p = scores[h * n_seen + i];
+                    // most of a long text gets next to no weight from a
+                    // head: those values are not fetched
+                    if p < 1e-7 {
+                        continue;
+                    }
                     let t = seen(i);
                     let vt = &vs[t * kv_dim + kvh * hd..t * kv_dim + (kvh + 1) * hd];
-                    let p = scores[h * n_seen + i];
                     o.iter_mut().zip(vt).for_each(|(a, b)| *a += p * b);
                 }
             }
@@ -1205,7 +1342,7 @@ fn had_rotate(x: &mut [f32], signs: &[f32]) {
     }
 }
 
-fn moe<'a>(c: &Config, w: &Layer<'a>, il: usize, ex: Option<&mut (dyn Experts + Send + 'a)>, x: &[f32], pool: &dyn Pool) -> Result<Vec<f32>, String> {
+fn moe<'a>(c: &Config, w: &Layer<'a>, il: usize, finer: (&[[usize; 3]], Kind), uses: &mut [u32], ex: Option<&mut (dyn Experts + Send + 'a)>, x: &[f32], pool: &dyn Pool) -> Result<Vec<f32>, String> {
     let n = c.n_embd;
     let ff = c.n_ff_exp;
     let nb = x.len() / n;
@@ -1226,6 +1363,9 @@ fn moe<'a>(c: &Config, w: &Layer<'a>, il: usize, ex: Option<&mut (dyn Experts + 
         let chosen = &order[..c.n_expert_used];
         let total: f32 = chosen.iter().map(|&e| p[e]).sum();
         for &e in chosen {
+            if let Some(u) = uses.get_mut(il * ne + e) {
+                *u += 1;
+            }
             users[e].push((b, p[e] / total));
         }
     }
@@ -1243,15 +1383,26 @@ fn moe<'a>(c: &Config, w: &Layer<'a>, il: usize, ex: Option<&mut (dyn Experts + 
         }
     }
     // experts that are not in memory as whole tensors: asked for now
+    // an expert of which there is a finer copy to use
+    let fine = |e: usize| e < ne && finer.0.get(il * ne + e).is_some_and(|f| f[0] != 0);
     let fetched: Vec<[*const u8; 3]> = if w.gate_exps.data.is_empty() {
-        let which: Vec<usize> = work.iter().map(|w| w.0).filter(|&e| e < ne).collect();
+        let which: Vec<usize> = work.iter().map(|w| w.0).filter(|&e| e < ne && !fine(e)).collect();
         ex.ok_or(String::from("the model's experts are not loaded"))?.get(il, &which)?
     } else {
         Vec::new()
     };
-    let order: Vec<usize> = work.iter().map(|w| w.0).collect();
+    let order: Vec<usize> = work.iter().map(|w| w.0).filter(|&e| !fine(e)).collect();
     let mats = |e: usize| -> (Mat, Mat, Mat) {
-        if e < ne && !fetched.is_empty() {
+        if fine(e) {
+            let f = finer.0[il * ne + e];
+            let m = |k: usize, cols: usize, rows: usize| {
+                let mut m = Mat { kind: finer.1, data: &[], cols, rows };
+                // SAFETY: `finer`'s caller keeps these rows for the model's life
+                m.data = unsafe { core::slice::from_raw_parts(f[k] as *const u8, rows * m.row_bytes()) };
+                m
+            };
+            (m(0, n, ff), m(1, n, ff), m(2, ff, n))
+        } else if e < ne && !fetched.is_empty() {
             let p = fetched[order.iter().position(|&o| o == e).unwrap()];
             let m = |k: usize, from: &Mat<'a>, rows: usize| Mat {
                 kind: from.kind,
@@ -1279,7 +1430,7 @@ fn moe<'a>(c: &Config, w: &Layer<'a>, il: usize, ex: Option<&mut (dyn Experts + 
     };
     let ins: Vec<Vec<Act>> = work
         .iter()
-        .map(|&(e, ref who)| who.iter().map(|&(b, _)| if e < ne && !xr.is_empty() { xr[b].clone() } else { xa[b].clone() }).collect())
+        .map(|&(e, ref who)| who.iter().map(|&(b, _)| if e < ne && !fine(e) && !xr.is_empty() { xr[b].clone() } else { xa[b].clone() }).collect())
         .collect();
     let mut gs: Vec<Vec<f32>> = work.iter().map(|(_, who)| vec![0.0f32; who.len() * ff]).collect();
     let mut us: Vec<Vec<f32>> = gs.clone();
@@ -1300,7 +1451,7 @@ fn moe<'a>(c: &Config, w: &Layer<'a>, il: usize, ex: Option<&mut (dyn Experts + 
         let mut slots: Vec<(Out, *mut Act, usize, bool)> = Vec::new();
         for (((g, u), h), &(e, _)) in gs.iter_mut().zip(&us).zip(hs.iter_mut()).zip(&work) {
             for (i, a) in h.iter_mut().enumerate() {
-                slots.push((Out(g[i * ff..].as_mut_ptr()), a as *mut Act, u[i * ff..].as_ptr() as usize, e < ne && !w.had_mid.is_empty()));
+                slots.push((Out(g[i * ff..].as_mut_ptr()), a as *mut Act, u[i * ff..].as_ptr() as usize, e < ne && !fine(e) && !w.had_mid.is_empty()));
             }
         }
         struct Slots(Vec<(Out, *mut Act, usize, bool)>);

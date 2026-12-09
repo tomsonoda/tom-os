@@ -7,12 +7,13 @@ use alloc::vec::Vec;
 
 /// What followed the last time the text ended as it does now: up to `most`
 /// tokens after the latest earlier place where the last `need` (or more,
-/// up to 8) tokens of `text` stood. Code and edited text repeat themselves
-/// a lot; where nothing repeats there is no guess.
-pub fn lookup(text: &[u32], need: usize, most: usize) -> Vec<u32> {
+/// up to `cap`) tokens of `text` stood, and how many tokens matched there.
+/// Code and edited text repeat themselves a lot; where nothing repeats
+/// there is no guess.
+pub fn lookup(text: &[u32], need: usize, most: usize, cap: usize) -> (Vec<u32>, usize) {
     let n = text.len();
     if n <= need || most == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let last = text[n - 1];
     let mut best = (0, 0); // length of the match, where it ends
@@ -22,12 +23,12 @@ pub fn lookup(text: &[u32], need: usize, most: usize) -> Vec<u32> {
             continue;
         }
         let mut len = 1;
-        while len < 8 && len < end && text[end - 1 - len] == text[n - 1 - len] {
+        while len < cap && len < end && text[end - 1 - len] == text[n - 1 - len] {
             len += 1;
         }
         if len > best.0 {
             best = (len, end);
-            if len == 8 {
+            if len == cap {
                 break;
             }
         }
@@ -36,33 +37,39 @@ pub fn lookup(text: &[u32], need: usize, most: usize) -> Vec<u32> {
         }
     }
     if best.0 < need {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    text[best.1..n.min(best.1 + most)].to_vec()
+    (text[best.1..n.min(best.1 + most)].to_vec(), best.0)
 }
 
 use super::qwen4::{Model, Pool};
 use super::sample::Sampler;
 use alloc::string::String;
 
-/// Writes with guesses: how long the guesses are now, and how they fared.
+/// What checking one guessed token costs, in single tokens' time (on the
+/// phone a token in a batch takes a little under half of one alone).
+const COST: f32 = 0.46;
+/// Matches are told apart by their length, up to this.
+const LENGTHS: usize = 12;
+
+/// Writes with guesses: how matches of each length have fared so far
+/// decides how many tokens are guessed after one.
 pub struct Writer {
-    /// tokens guessed at a time (more after right guesses, fewer after wrong ones)
-    most: usize,
-    /// rounds to go without guessing, after guesses that were all wrong
-    rest: usize,
-    fails: usize,
-    /// the share of guessed tokens that were right lately (0..1)
-    rate: f32,
+    /// by the length of the match: guessed tokens that were looked at,
+    /// and those of them that were right
+    fared: [(f32, f32); LENGTHS + 1],
+    /// the last guess was right to its end (a copy goes on), this long
+    run: usize,
     pub guessed: usize,
     pub right: usize,
 }
 
 impl Writer {
-    pub const MOST: usize = 8;
+    pub const MOST: usize = 16;
 
     pub fn new() -> Writer {
-        Writer { most: 4, rest: 0, fails: 0, rate: 0.7, guessed: 0, right: 0 }
+        // to start with: half right after a short match, all after a long one
+        Writer { fared: core::array::from_fn(|b| (2.0, if b >= 4 { 2.0 } else { 1.0 })), run: 0, guessed: 0, right: 0 }
     }
 
     /// Feeds `next` (chosen, not yet fed), and with it a guess at what
@@ -86,13 +93,25 @@ impl Writer {
     ) -> Result<u32, String> {
         seen.push(next);
         written.push(next);
-        let guess = if self.rest > 0 || room <= 1 {
-            self.rest = self.rest.saturating_sub(1);
-            Vec::new()
-        } else {
-            super::draft::lookup(seen, 3, self.most.min(room - 1))
-        };
+        let (mut guess, matched) = if room <= 1 { (Vec::new(), 0) } else { super::draft::lookup(seen, 2, Self::MOST.min(room - 1), 24) };
+        let b = matched.min(LENGTHS);
+        if !guess.is_empty() {
+            // the chance that a guessed token is right, and with it the
+            // length that is expected to save the most
+            let (tried, right) = self.fared[b];
+            let p = if self.run >= 2 { (right / tried).max(0.8) } else { right / tried };
+            let (mut q, mut gain, mut best, mut len) = (1.0f32, 0.0f32, 0.0f32, 0);
+            for l in 1..=guess.len() {
+                q *= p;
+                gain += q - COST;
+                if gain > best {
+                    (best, len) = (gain, l);
+                }
+            }
+            guess.truncate(len);
+        }
         if guess.is_empty() {
+            self.run = 0;
             m.feed(&[next], ple_row, true, pool)?;
             return Ok(sampler.next(&m.logits, written));
         }
@@ -111,27 +130,9 @@ impl Writer {
         m.accept(1 + kept, pool);
         self.guessed += guess.len();
         self.right += kept;
-        // a wrong guess costs about as much as a right one saves: where
-        // fewer than half are right (new code, not repeated text), stop
-        // for a while, then try again
-        self.rate = 0.8 * self.rate + 0.2 * kept as f32 / guess.len() as f32;
-        if self.rate < 0.5 {
-            self.rest = 48;
-            self.rate = 0.55;
-            self.most = 2;
-            return Ok(choice);
-        }
-        if kept == guess.len() {
-            self.most = (self.most * 2).min(Self::MOST);
-            self.fails = 0;
-        } else if kept == 0 {
-            self.most = (self.most / 2).max(2);
-            self.fails += 1;
-            self.rest = (self.fails * 2).min(8);
-        } else {
-            self.most = (kept + 1).clamp(2, Self::MOST);
-            self.fails = 0;
-        }
+        let f = &mut self.fared[b];
+        *f = (f.0 + (kept + 1).min(guess.len()) as f32, f.1 + kept as f32);
+        self.run = if kept == guess.len() { kept } else { 0 };
         Ok(choice)
     }
 }

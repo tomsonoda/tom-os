@@ -353,6 +353,7 @@ fn register_tomos(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     let i = intr.clone();
     lua.register("tomos.getkey", move |lua, a| {
         let timeout = if is_given(a, 0) { int(lua, a, 0)?.max(0) } else { -1 };
+        wm::app_asks_keys();
         match run::getkey(timeout) {
             Key::Stopped => stop(&i),
             Key::None => Ok(vec![Value::Nil]),
@@ -436,6 +437,8 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     lua.register("gfx.rect", |lua, a| {
         let (x, y, w, h) = (int(lua, a, 0)?, int(lua, a, 1)?, int(lua, a, 2)?, int(lua, a, 3)?);
         let c = color(lua, a, 4, 0xFF_FFFF)?;
+        run::rehearsal_drawn("a rectangle", x, w);
+        run::rehearsal_drawn_y("a rectangle", y, h);
         draw(|s| s.fill(x, y, w, h, c))
     })?;
     lua.register("gfx.box", |lua, a| {
@@ -467,10 +470,16 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         text.truncate(2000);
         let (x, y) = (int(lua, a, 0)?, int(lua, a, 1)?);
         let (c, scale) = (color(lua, a, 3, 0xFF_FFFF)?, opt_int(lua, a, 4, 1)?);
+        if run::rehearsing() {
+            let shown = String::from_utf8_lossy(&text[..text.len().min(24)]).into_owned();
+            run::rehearsal_drawn(&format!("the text \"{shown}\""), x, text.len() as i32 * 8 * scale.clamp(1, 16));
+            run::rehearsal_drawn_y(&format!("the text \"{shown}\""), y, 16 * scale.clamp(1, 16));
+        }
         draw(|s| s.text(x, y, &text, c, None, scale))
     })?;
     let i = intr.clone();
     lua.register("gfx.flip", move |lua, a| {
+        run::frame_over();
         if run::rehearsing() {
             opt_num(lua, a, 0, 60.0)?;
             return if run::rehearsal_flip() { stop(&i) } else { Ok(vec![]) };
@@ -497,6 +506,32 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         }
         let (x, y, left, right) = wm::app_mouse().map_err(gfx_error)?;
         Ok(vec![Value::Int(x as i64), Value::Int(y as i64), Value::Bool(left), Value::Bool(right)])
+    })?;
+    lua.register("gfx.tap", |_, _| {
+        // the place of a new touch, once: (x, y), or nothing
+        // (presses are remembered one by one: none is lost between two
+        // frames, or to a gfx.mouse call in the same frame)
+        // and every call between two gfx.flip gets the same answer: a
+        // program may ask once for each of its buttons)
+        let mut failed = None;
+        let tap = run::frame_tap(|| {
+            if run::rehearsing() {
+                let (x, y, down) = run::rehearsal_mouse();
+                run::tapped(down).then_some((x, y))
+            } else {
+                wm::app_tap().unwrap_or_else(|e| {
+                    failed = Some(e);
+                    None
+                })
+            }
+        });
+        if let Some(e) = failed {
+            return Err(gfx_error(e));
+        }
+        Ok(match tap {
+            Some((x, y)) => vec![Value::Int(x as i64), Value::Int(y as i64)],
+            None => vec![Value::Nil],
+        })
     })?;
     lua.register("gfx.size", |_, _| {
         if run::rehearsing() {

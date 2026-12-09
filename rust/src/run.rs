@@ -38,6 +38,11 @@ struct Run {
     access: Access,
     /// a rehearsal (see `rehearse`): nothing is shown or heard
     rehearsal: Option<Rehearsal>,
+    /// gfx.tap: the button was down at the last call
+    was_down: bool,
+    /// gfx.tap: what this frame's first call found (every call of a
+    /// frame gets the same answer)
+    tap: Option<Option<(i32, i32)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +58,97 @@ struct Rehearsal {
 /// Frames a rehearsal runs for.
 const REHEARSAL_FRAMES: u32 = 300;
 
+/// Shapes the rehearsal drew over an edge: (x, width, times).
+static CROSSING: KCell<Vec<(i32, i32, u32)>> = KCell::new(Vec::new());
+/// The rehearsed program was told of a tap.
+static TAPPED: KCell<bool> = KCell::new(false);
+/// The rehearsed program left with os.exit() after it was told of a tap.
+static QUIT: KCell<bool> = KCell::new(false);
+/// What the last rehearsal drew where nobody can see it.
+static BEYOND: KCell<Option<String>> = KCell::new(None);
+
+/// A rehearsed program draws something `w` wide at x (text: `what` is it).
+pub fn rehearsal_drawn(what: &str, x: i32, w: i32) {
+    let Some(width) = with_run(|r| r.rehearsal.map(|re| re.size.0)).flatten() else { return };
+    let text = what.starts_with("the text");
+    // text that is cut off, or a shape that starts beyond the edge or
+    // reaches far over it (a paddle under a finger may reach a little)
+    let mut lost = if text { x < width && x + w > width + 8 } else { w > 0 && (x >= width || x + w > width + width / 4) };
+    // a shape over the left or right edge that stays where it is (a
+    // brick, a button; not a paddle that follows the finger for a moment)
+    if !text && !lost && w > 0 && ((x < width && x + w > width + 2) || (x < -2 && x + w > 0)) {
+        lost = CROSSING.with(|c| {
+            let at = c.iter().position(|s| (s.0, s.1) == (x, w));
+            match at {
+                Some(i) => c[i].2 += 1,
+                None if c.len() < 64 => c.push((x, w, 1)),
+                None => {}
+            }
+            at.is_some_and(|i| c[i].2 >= 30)
+        });
+    }
+    if lost {
+        BEYOND.with(|b| {
+            b.get_or_insert_with(|| alloc::format!(
+                "{what} drawn at x = {x} is {w} wide and reaches from x = {x} to x = {}, but the canvas goes only from 0 to {width}, so part of the app cannot be seen. Do not use fixed sizes: take `local W, H = gfx.mode()` and compute every position and width from W and H so that everything fits between 0 and W. For n columns with a gap g and a margin m on both sides, the width of one is math.floor((W - 2 * m - (n - 1) * g) / n) and column i (from 0) starts at m + i * (width + g).",
+                x + w
+            ));
+        });
+    }
+}
+
+/// Shapes the rehearsal drew over the top or the bottom: (y, height, times).
+static CROSSING_Y: KCell<Vec<(i32, i32, u32)>> = KCell::new(Vec::new());
+
+/// A rehearsed program draws something `h` high at y: what stays over the
+/// top or the bottom edge, or outside them, cannot be seen (a ball that
+/// falls out is there for a moment only).
+pub fn rehearsal_drawn_y(what: &str, y: i32, h: i32) {
+    let Some(height) = with_run(|r| r.rehearsal.map(|re| re.size.1)).flatten() else { return };
+    if h <= 0 || (y >= -2 && y + h <= height + 2) {
+        return;
+    }
+    let lost = CROSSING_Y.with(|c| {
+        let at = c.iter().position(|s| (s.0, s.1) == (y, h));
+        match at {
+            Some(i) => c[i].2 += 1,
+            None if c.len() < 64 => c.push((y, h, 1)),
+            None => {}
+        }
+        at.is_some_and(|i| c[i].2 >= 30)
+    });
+    if lost {
+        BEYOND.with(|b| {
+            b.get_or_insert_with(|| alloc::format!(
+                "{what} drawn at y = {y} is {h} high and reaches from y = {y} to y = {}, but the canvas goes only from y = 0 (the top) to y = {height} (the bottom), so part of the app cannot be seen. y grows downwards: what comes first (a title, a display) has the smallest y, and rows below it have larger y. Compute every y and height from H: for n rows below a top part that is t high, with a gap g and a margin m, the height of one is math.floor((H - t - 2 * m - (n - 1) * g) / n) and row i (from 0, the top one) starts at t + m + i * (height + g).",
+                y + h
+            ));
+        });
+    }
+}
+
+/// gfx.tap: the frame's tap, looked for (`find`) at the first call of the frame.
+pub fn frame_tap(find: impl FnOnce() -> Option<(i32, i32)>) -> Option<(i32, i32)> {
+    if let Some(known) = with_run(|r| r.tap).flatten() {
+        return known;
+    }
+    let found = find();
+    with_run(|r| r.tap = Some(found));
+    found
+}
+
+/// gfx.flip: the next frame begins.
+pub fn frame_over() {
+    with_run(|r| r.tap = None);
+}
+
+/// gfx.tap: true once for each time the button goes down.
+pub fn tapped(down: bool) -> bool {
+    with_run(|r| !core::mem::replace(&mut r.was_down, down) && down) == Some(true)
+}
+
+/// Frames the last rehearsal showed.
+static REHEARSED: KCell<u32> = KCell::new(0);
 /// The next `lua_run` on this thread is a rehearsal with this canvas.
 static REHEARSE_NEXT: KCell<Option<(i32, i32)>> = KCell::new(None);
 
@@ -63,11 +159,28 @@ static REHEARSE_NEXT: KCell<Option<(i32, i32)>> = KCell::new(None);
 /// canvas the program can get.
 pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> Result<(), String> {
     REHEARSE_NEXT.with(|r| *r = Some(canvas));
+    REHEARSED.with(|f| *f = 0);
+    BEYOND.with(|b| *b = None);
+    CROSSING.with(|c| c.clear());
+    CROSSING_Y.with(|c| c.clear());
+    QUIT.with(|q| *q = false);
+    TAPPED.with(|t| *t = false);
     let result = lua_run(name, code, access, false, 8_000).0;
     REHEARSE_NEXT.with(|r| *r = None);
-    match result {
+    let frames = REHEARSED.with(|f| *f);
+    let result = match result {
         // a program that waits for something a rehearsal does not give
         Err(e) if e == "time limit exceeded" => Ok(()),
+        r => r,
+    };
+    let beyond = BEYOND.with(|b| b.take());
+    match result {
+        // it runs, but part of it cannot be seen
+        Ok(()) if beyond.is_some() => Err(beyond.unwrap()),
+        // one that ends by itself would be gone before anybody sees it
+        Ok(()) if frames < REHEARSAL_FRAMES && !QUIT.with(|q| *q) => Err(alloc::format!(
+            "the program ended by itself after showing {frames} frames, so its window would close at once. An app must keep running: put the drawing in a loop that never ends, `while true do ... gfx.flip() end`, and call that loop (or the function that contains it) at the end of the file."
+        )),
         r => r,
     }
 }
@@ -93,6 +206,7 @@ pub fn rehearsal_flip() -> bool {
     with_run(|r| {
         let Some(re) = r.rehearsal.as_mut() else { return true };
         re.frames += 1;
+        REHEARSED.with(|f| *f = re.frames);
         if re.frames >= REHEARSAL_FRAMES {
             r.stop = Some(Stop::Exit);
         }
@@ -108,6 +222,9 @@ pub fn rehearsal_mouse() -> (i32, i32, bool) {
         let tap = (re.frames / 6) as i64;
         let x = (tap * 7919 % 97) as i32 * re.size.0 / 97;
         let y = (tap * 104729 % 89) as i32 * re.size.1 / 89;
+        if re.frames % 6 < 3 {
+            TAPPED.with(|t| *t = true);
+        }
         (x, y, re.frames % 6 < 3)
     })
     .unwrap_or((0, 0, false))
@@ -168,6 +285,11 @@ pub fn poll() -> bool {
 
 /// os.exit(): the run stops without an error.
 pub fn exit() {
+    // (in a rehearsal, after it was told of a tap: the tap found the
+    // program's own way out, a quit button; that is no fault)
+    if rehearsing() && TAPPED.with(|t| *t) {
+        QUIT.with(|q| *q = true);
+    }
     with_run(|r| r.stop = Some(Stop::Exit));
 }
 
@@ -339,7 +461,7 @@ pub fn lua_run(name: &str, code: &[u8], access: Access, interactive: bool, timeo
     let deadline = if timeout_ms > 0 { now + timeout_ms } else { 0 };
     let key = NEXT_KEY.with(|k| core::mem::replace(k, *k + 1));
     let rehearsal = REHEARSE_NEXT.with(|r| r.take()).map(|size| Rehearsal { frames: 0, size, slept: 0 });
-    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access, rehearsal }));
+    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access, rehearsal, was_down: false, tap: None }));
     sched::set_data(key);
     console::clear_break();
     if !interactive {

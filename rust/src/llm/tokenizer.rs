@@ -205,6 +205,11 @@ impl Tokenizer {
     }
 
     /// Tokens to bytes (special tokens as their text).
+    /// The tokens made of ASCII only.
+    pub fn plain(&self) -> Vec<u32> {
+        (0..self.bytes.len() as u32).filter(|&t| self.bytes[t as usize].is_ascii()).collect()
+    }
+
     pub fn decode(&self, tokens: &[u32]) -> Vec<u8> {
         let mut out = Vec::new();
         for &t in tokens {

@@ -57,7 +57,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from(t: u32) -> Kind {
+    pub fn from(t: u32) -> Kind {
         match t {
             0 => Kind::F32,
             1 => Kind::F16,

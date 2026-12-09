@@ -6,11 +6,11 @@
 //! `radio` moves messages and frames, `station` joins a network. Here: the
 //! `/wifi` command, and the network card it makes.
 
-mod firmware;
+pub(super) mod firmware;
 mod radio;
 mod spmi;
 mod station;
-mod wpss;
+pub(super) mod wpss;
 
 use alloc::boxed::Box;
 use alloc::format;
