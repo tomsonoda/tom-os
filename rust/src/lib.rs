@@ -35,6 +35,7 @@ mod sha512;
 mod curve25519;
 mod cipher;
 mod random;
+mod apikey;
 mod share;
 mod shell;
 mod snapshot;

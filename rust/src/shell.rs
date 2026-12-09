@@ -42,6 +42,9 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
   /info          memory, network and LLM settings
   /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a);
                  /wifi forget  leaves it and forgets its key
+  /apikey        whether a key for an LLM service is kept;  /apikey new  takes
+                 one from a computer this machine is connected to (python3
+                 tools/give_key.py there);  /apikey forget  removes it
   /mirror <ip>   show this screen, and taps, on a computer in the same
                  network (python3 tools/mirror_view.py there); /mirror off
   /set llm <ip:port> | model <name> | path <url path>
@@ -385,6 +388,7 @@ fn command(line: &[u8]) {
         },
         "/info" => cmd_info(),
         "/wifi" => crate::arch::wifi(arg),
+        "/apikey" => crate::apikey::command(arg),
         "/mirror" => crate::mirror::command(arg),
         "/halt" => {
             console(b"powering off\n");
