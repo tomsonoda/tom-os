@@ -481,6 +481,11 @@ static WARMING: AtomicBool = AtomicBool::new(false);
 /// How many tokens a request is for the model on this machine, and how
 /// many it can remember; None if the model is not read in (the first
 /// request is short) or is not what answers.
+/// Whether the model is answering (or being loaded) just now.
+pub fn busy() -> bool {
+    ENGINE.try_with(|_| ()).is_none() || LOADING.load(Ordering::Relaxed)
+}
+
 pub fn room(request: &[u8]) -> Option<(usize, usize)> {
     if agent::setting("llm") != b"phone" {
         return None;
@@ -712,5 +717,7 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
             }
         }
     });
-    Ok((200, chat::reply(&e.tok.decode(&out), &req)))
+    // (not ended by the model itself: as long as an answer may be)
+    let cut = !stop(next);
+    Ok((200, chat::reply(&e.tok.decode(&out), &req, cut)))
 }

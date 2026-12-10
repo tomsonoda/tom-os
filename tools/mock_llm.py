@@ -128,6 +128,34 @@ def reply_for(req):
             len(raw), len(msgs), sum(m["role"] == "user" for m in msgs), whole, "an earlier version of this file" in raw,
             "the file as it was then" in raw, "(cut short)" in raw, "Earlier steps of this work were taken out" in raw)}, False
 
+    if user_text.startswith("cut"):
+        # tests/edit_test.py: an answer that is cut off in the middle of a file
+        if user_text == "cut other":
+            if tool_results:
+                return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
+            m = tool_call("call_k", "run_lua", {"code": "print('not done')"})
+            m["_finish"] = "length"
+            return m, False
+        if len(tool_results) == 0:
+            m = tool_call("call_k1", "write_file", {"path": "apps/cut/main.lua", "content": "local total = 0\nfor i = 1, 10 do\n  total = total + i\nen"})
+            m["_finish"] = "length"
+            return m, False
+        if len(tool_results) == 1:
+            first = tool_results[0]["content"]
+            ok = "cut off" in first and "first 3 lines are saved" in first and "total = total + i" in first and "append_file" in first
+            # (the model sees what was saved, not the line that was only begun)
+            saved = json.loads(msgs[-2]["tool_calls"][0]["function"]["arguments"])["content"]
+            ok = ok and saved.endswith("total = total + i\n")
+            m = tool_call("call_k2", "append_file", {"path": "apps/cut/main.lua", "content": "end\nprint('sum', to"})
+            m["_finish"] = "length"
+            return m if ok else {"role": "assistant", "content": "UNEXPECTED: " + first + " / " + saved}, False
+        if len(tool_results) == 2:
+            second = tool_results[1]["content"]
+            if "first 4 lines are saved" not in second or "last saved line is:\nend" not in second:
+                return {"role": "assistant", "content": "UNEXPECTED: " + second}, False
+            return tool_call("call_k3", "append_file", {"path": "apps/cut/main.lua", "content": "print('sum', total)\n"}), False
+        return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
+
     if user_text.startswith("edit "):
         # tests/edit_test.py: "edit <path>|<old>|<new>" ("\\n" for a new line)
         if tool_results:
@@ -170,12 +198,14 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(body)
             assert req["messages"][0]["role"] == "system", "first message must be system"
             assert req.get("model"), "model missing"
-            assert len(req.get("tools", [])) == 7 or "kana-to-kanji" in req["messages"][0]["content"], \
-                "expected 7 tools"
+            assert len(req.get("tools", [])) == 8 or "kana-to-kanji" in req["messages"][0]["content"], \
+                "expected 8 tools"
             message, chunked = reply_for(req)
+            # ("_finish": an answer that was cut off says "length")
+            finish = message.pop("_finish", "stop")
             status, payload = 200, {"id": "mock", "object": "chat.completion",
                                     "choices": [{"index": 0, "message": message,
-                                                 "finish_reason": "stop"}]}
+                                                 "finish_reason": finish}]}
         except Exception as e:  # report request problems back to the client
             status, chunked = 400, False
             payload = {"error": {"message": "mock: %s: %s" % (type(e).__name__, e)}}

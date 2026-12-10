@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """edit_file changes one place of a file, so that the LLM need not write a
-whole program again for a correction.
+whole program again for a correction; and a file that is too long for one
+answer is saved as far as it got and continued with append_file.
 
     make && python3 tests/edit_test.py
 """
@@ -65,6 +66,25 @@ def main():
         step("only files of apps, and only ones that are there", elsewhere)
 
         step("the changed program runs", lambda: vm.command("/run ed", "24", "80", PROMPT))
+        def cut():
+            vm.send("cut\n")
+            vm.expect("the answer was cut off", 60)
+            vm.expect("result: added", 60)
+            vm.expect(PROMPT)
+            vm.command('/lua io.write((tomos.read_file("apps/cut/main.lua"):gsub("\\n", "$")), "\\n")',
+                       "local total = 0$for i = 1, 10 do$  total = total + i$end$print('sum', total)$", PROMPT)
+            vm.command("/run cut", "sum\t55", PROMPT)
+        step("a file that is too long for one answer is saved as far as it got, and continued", cut)
+
+        def cut_other():
+            vm.command("cut other", "result: error: the answer was cut off", PROMPT)
+            with vm.lock:
+                assert "not done" not in vm.raw.decode("utf-8", "replace").split("cut other")[-1]
+        step("another call that was cut off does nothing", cut_other)
+
+        def append():
+            vm.command("edit apps/ed/none.lua|a|b", "no such file", PROMPT)
+        step("the earlier steps still hold", append)
         print("all %d steps passed" % steps)
     finally:
         vm.proc.kill()

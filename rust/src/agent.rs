@@ -202,9 +202,13 @@ fn forget_drafts(conv: &mut [Message]) -> usize {
     let mut forgotten = 0;
     for m in conv.iter_mut().rev() {
         for c in m.calls.iter_mut().rev() {
-            let Some(path) = path_in(c, b"write_file") else { continue };
+            // (a part added to a file goes when the file was written anew later)
+            let (written, added) = (path_in(c, b"write_file"), path_in(c, b"append_file"));
+            let Some(path) = written.clone().or(added) else { continue };
             if !later.contains(&path) {
-                later.push(path);
+                if written.is_some() {
+                    later.push(path);
+                }
             } else if c.args.len() > REPLACED.len() + path.len() + 64 {
                 let mut args = Vec::new();
                 args.push(b'{');
@@ -244,7 +248,7 @@ fn forget_answers(conv: &mut [Message]) -> bool {
             if let Some(path) = path_in(c, b"read_file") {
                 reads.push((c.id.clone(), later.contains(&path)));
                 later.push(path);
-            } else if let Some(path) = path_in(c, b"write_file").or_else(|| path_in(c, b"edit_file")) {
+            } else if let Some(path) = path_in(c, b"write_file").or_else(|| path_in(c, b"edit_file")).or_else(|| path_in(c, b"append_file")) {
                 later.push(path);
             }
         }
@@ -325,8 +329,9 @@ fn shorten(conv: &mut Vec<Message>) {
     }
 }
 
-/// Calls the model with the conversation and appends its reply.
-fn llm_call(conv: &mut Vec<Message>) -> Result<(), String> {
+/// Calls the model with the conversation and appends its reply. True if
+/// the reply was cut off (it was as long as an answer may be).
+fn llm_call(conv: &mut Vec<Message>) -> Result<bool, String> {
     shorten(conv);
     let req = build_request(conv, &setting("model"));
     // (a model on the machine itself may take long: the user can stop it)
@@ -364,7 +369,8 @@ fn llm_call(conv: &mut Vec<Message>) -> Result<(), String> {
             .collect(),
         tool_call_id: None,
     });
-    Ok(())
+    let finish = root.as_ref().and_then(|r| r.get("choices")).and_then(|c| c.at(0)).and_then(|c| c.get("finish_reason")).and_then(Json::as_str);
+    Ok(finish == Some(b"length"))
 }
 
 // ----------------------------------------------------------------- tools
@@ -457,7 +463,36 @@ fn replace_once(text: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> 
     }
 }
 
-fn exec_tool(call: &ToolCall) -> Vec<u8> {
+/// The last call of an answer that was cut off: if it writes to a file, its
+/// text ends with the last whole line (the rest was only begun).
+fn keep_whole_lines(call: &mut ToolCall) {
+    if call.name != b"write_file" && call.name != b"append_file" {
+        return;
+    }
+    let Some(args) = json::parse(&call.args) else { return };
+    let (Some(path), Some(content)) = (args.get("path").and_then(Json::as_str), args.get("content").and_then(Json::as_str)) else { return };
+    let whole = content.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let mut out = Vec::new();
+    out.push(b'{');
+    json::field(&mut out, "path", path);
+    out.push(b',');
+    json::field(&mut out, "content", &content[..whole]);
+    out.push(b'}');
+    call.args = out;
+}
+
+/// What a tool answers when the call that wrote `content` to a file was cut off.
+fn cut_off(shown: &str, content: &[u8]) -> String {
+    let lines = content.split(|&c| c == b'\n').filter(|l| !l.is_empty());
+    format!(
+        "The answer was cut off: it was longer than one answer can be. Its first {} lines are saved in {shown}; the last saved line is:\n{}\nGo on with append_file for {shown}: give only the lines that come after that one, and do not repeat what is saved. Do not start again with write_file.",
+        content.iter().filter(|&&c| c == b'\n').count(),
+        plain_line(lines.last().unwrap_or(b"")),
+    )
+}
+
+/// Runs a tool. `cut`: the answer was cut off in this call.
+fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
     let Some(args) = json::parse(&call.args).filter(Json::is_object) else {
         return b"error: arguments are not a valid JSON object".to_vec();
     };
@@ -472,6 +507,9 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
     };
     let denied = || b"error: the user did not allow this".to_vec();
 
+    if cut && call.name != b"write_file" && call.name != b"append_file" {
+        return b"error: the answer was cut off (it was longer than one answer can be), and nothing was done. Give a shorter answer.".to_vec();
+    }
     let mut out = match call.name.as_slice() {
         b"write_file" => match (path, args.get("content").and_then(Json::as_str)) {
             (Some(_), Some(_)) if !may("write", &shown) => denied(),
@@ -479,12 +517,42 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
                 if fs::write(p, content) {
                     note(&format!("  [write_file] {shown} ({} bytes)", content.len()));
                     let mut said = format!("wrote {} bytes to {shown}", content.len());
-                    tried(p, &mut said);
+                    if cut {
+                        said = cut_off(&shown, content);
+                    } else {
+                        tried(p, &mut said);
+                    }
                     said.into_bytes()
                 } else {
                     b"error: could not write file (an app may have 64 files and 512 KiB, or memory is full)".to_vec()
                 }
             }
+            (None, Some(_)) if asked.is_some() => missing(),
+            _ => b"error: 'path' and 'content' are required".to_vec(),
+        },
+        b"append_file" => match (path, args.get("content").and_then(Json::as_str)) {
+            (Some(_), Some(_)) if !may("write", &shown) => denied(),
+            (Some(p), Some(content)) => match fs::read(p) {
+                None => format!("error: no such file: {shown} (the first part of a file is written with write_file)").into_bytes(),
+                Some(mut text) => {
+                    if !text.is_empty() && !text.ends_with(b"\n") {
+                        text.push(b'\n');
+                    }
+                    text.extend_from_slice(content);
+                    if fs::write(p, &text) {
+                        note(&format!("  [append_file] {shown} ({} bytes more, {} now)", content.len(), text.len()));
+                        let mut said = format!("added {} bytes to {shown}; it is {} bytes now", content.len(), text.len());
+                        if cut {
+                            said = cut_off(&shown, &text);
+                        } else {
+                            tried(p, &mut said);
+                        }
+                        said.into_bytes()
+                    } else {
+                        b"error: could not write file (an app may have 64 files and 512 KiB, or memory is full)".to_vec()
+                    }
+                }
+            },
             (None, Some(_)) if asked.is_some() => missing(),
             _ => b"error: 'path' and 'content' are required".to_vec(),
         },
@@ -686,10 +754,20 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
         let result = llm_call(conv);
         tcp::set_wait_hook(None);
         kprint!("{}\r\x1b[2K{}", ui::STATUS, ui::END);
-        if let Err(e) = result {
-            kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
-            conv.truncate(mark); // drop the unfinished exchange so the history stays well-formed
-            return;
+        let cut = match result {
+            Ok(cut) => cut,
+            Err(e) => {
+                kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
+                conv.truncate(mark); // drop the unfinished exchange so the history stays well-formed
+                return;
+            }
+        };
+        if cut {
+            note("  [the answer was cut off: it was as long as one may be]");
+            // what a file got is what was whole
+            if let Some(call) = conv.last_mut().and_then(|m| m.calls.last_mut()) {
+                keep_whole_lines(call);
+            }
         }
         let Some(reply) = conv.last() else { return };
         if let Some(text) = reply.content.as_deref().filter(|t| !t.is_empty()) {
@@ -703,7 +781,7 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
         }
         let at = conv.len() - 1;
         for k in 0..conv[at].calls.len() {
-            let result = exec_tool(&conv[at].calls[k]);
+            let result = exec_tool(&conv[at].calls[k], cut && k + 1 == conv[at].calls.len());
             let id = conv[at].calls[k].id.clone();
             conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id) });
         }

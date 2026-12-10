@@ -286,6 +286,8 @@ fn chat(path: &str, args: &[String]) {
         assert_eq!(&d[..8], b"TOMFINE1");
         let word = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) as usize;
         let (kind, count, sizes) = (llm::gguf::Kind::from(word(8) as u32), word(12), [word(16), word(20), word(24)]);
+        // (LLM_FINE_N: only the first so many, as a phone with less memory takes)
+        let count = std::env::var("LLM_FINE_N").ok().map_or(count, |v| v.parse::<usize>().unwrap().min(count));
         let data = 4096 + (count * 4).next_multiple_of(4096);
         let each = (sizes[0] + sizes[1] + sizes[2]).next_multiple_of(4096);
         for i in 0..count {
@@ -332,6 +334,7 @@ fn chat(path: &str, args: &[String]) {
             File::open(f).unwrap().read_exact(&mut b).unwrap();
             u32::from_le_bytes(b[12..16].try_into().unwrap()) as u64
         });
+        let fine = std::env::var("LLM_FINE_N").ok().map_or(fine, |v| v.parse::<u64>().unwrap().min(fine));
         let mut out = kept::head(true, kept::key(&h, m.cfg.n_expert, fine), end, saved.len());
         out.extend(kept::tokens(&ids[..end]));
         out.extend(saved.to_bytes());
@@ -418,6 +421,6 @@ fn chat(path: &str, args: &[String]) {
         }
         let text = tk.decode(&out);
         println!("=== {k} {how:?} seed {seed}\n--- raw\n{}", String::from_utf8_lossy(&text));
-        println!("--- reply\n{}", String::from_utf8_lossy(&llm::chat::reply(&text, &req)));
+        println!("--- reply\n{}", String::from_utf8_lossy(&llm::chat::reply(&text, &req, false)));
     }
 }

@@ -91,7 +91,9 @@ pub fn this_phone() -> bool {
 
 /// Runs `f` with the controller, starting it the first time.
 fn controller<R>(f: impl FnOnce(&mut Ufs) -> Result<R, String>) -> Result<R, String> {
-    STARTED.with(|c| {
+    // (the model reads its experts on another core: a second user at that
+    // moment is refused, not a panic)
+    STARTED.try_with(|c| {
         if c.is_none() {
             let at = qcom::low_memory(OFFSET, DATA + MOST * BLOCK).ok_or(String::from("no memory for the storage"));
             *c = Some(at.and_then(start));
@@ -102,6 +104,7 @@ fn controller<R>(f: impl FnOnce(&mut Ufs) -> Result<R, String>) -> Result<R, Str
             None => Err(String::from("no storage")),
         }
     })
+    .unwrap_or_else(|| Err(String::from("the storage is in use")))
 }
 
 /// Our part of the storage, if this is the phone and whoever made the image

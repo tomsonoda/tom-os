@@ -146,7 +146,10 @@ fn param_type<'a>(tools: &'a [Json], name: &[u8], param: &[u8]) -> Option<&'a [u
 }
 
 /// The model's answer (without the end token) as a chat completion body.
-pub fn reply(text: &[u8], req: &Json) -> Vec<u8> {
+/// `cut`: the answer did not end by itself, it was as long as one may be;
+/// if that left its last call of a tool unfinished (or it calls none), the
+/// reason for finishing is "length".
+pub fn reply(text: &[u8], req: &Json, cut: bool) -> Vec<u8> {
     let tools = req.get("tools").map_or(&[][..], Json::items);
     let first = find(text, b"<tool_call>", 0).unwrap_or(text.len());
     let mut content = trim(&text[..first]);
@@ -155,11 +158,14 @@ pub fn reply(text: &[u8], req: &Json) -> Vec<u8> {
         content = trim(&content[e + 8..]);
     }
     let mut calls: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // whether the last call was written to its end
+    let mut whole = false;
     let mut at = first;
     while let Some(s) = find(text, b"<function=", at) {
         let Some(ne) = find(text, b">", s) else { break };
         let name = trim(&text[s + 10..ne]).to_vec();
         let end = find(text, b"</function>", ne).unwrap_or(text.len());
+        whole = end < text.len();
         let mut args = Vec::from(&b"{"[..]);
         let mut pa = ne;
         let mut n = 0;
@@ -203,7 +209,13 @@ pub fn reply(text: &[u8], req: &Json) -> Vec<u8> {
         at = end;
     }
     let mut b = Vec::from(&b"{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"finish_reason\":"[..]);
-    b.extend_from_slice(if calls.is_empty() { b"\"stop\"" } else { b"\"tool_calls\"" });
+    b.extend_from_slice(if cut && !whole {
+        b"\"length\""
+    } else if calls.is_empty() {
+        b"\"stop\""
+    } else {
+        b"\"tool_calls\""
+    });
     b.extend_from_slice(b",\"message\":{\"role\":\"assistant\",\"content\":");
     json::quote(&mut b, content);
     if !calls.is_empty() {

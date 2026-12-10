@@ -155,6 +155,35 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             }
             out.extend(t.into_bytes());
         }
+        // what `len` bytes of userdata at `address` are: the SHA-256 of the
+        // SHA-256s of its pieces of 4 MiB (nothing is written)
+        29 => {
+            // (never beside the model: it reads the same storage, and a
+            // read of ours in its way would be an error for it)
+            if super::llm::busy() {
+                out.extend(b"the model is busy");
+                return Ok(out);
+            }
+            let Some(Ok(u)) = super::ufs::userdata() else { return Err(2) };
+            if address % 4096 != 0 || address as u64 + len as u64 > u.len() {
+                return Err(1);
+            }
+            let mut piece = alloc::vec![0u8; 4 << 20];
+            let mut sums = Vec::new();
+            let mut done = 0;
+            while done < len {
+                let n = (len - done).min(piece.len());
+                // (whole blocks are read; what is beyond `len` is not counted)
+                let whole = n.next_multiple_of(4096);
+                if let Err(e) = u.read((address + done) as u64, &mut piece[..whole]) {
+                    out.extend(e.into_bytes());
+                    return Ok(out);
+                }
+                sums.extend(crate::sha256::sha256(&piece[..n]));
+                done += n;
+            }
+            out.extend(crate::sha256::sha256(&sums));
+        }
         // read `len` bytes of userdata into the largest spare piece: ms
         14 => {
             let (Some(&(to, size)), Some(Ok(u))) = (super::boot::spare().first(), super::ufs::userdata()) else { return Err(2) };
@@ -438,7 +467,12 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             out.extend_from_slice(&l.1[from..(from + len.min(MAX)).min(l.1.len())]);
         }),
         // how the language model's last request went
-        27 => out.extend(super::llm::last().into_bytes()),
+        27 => {
+            // (first, whether it is at work now: the figures below are of
+            // the answer before)
+            out.extend(if super::llm::busy() { &b"now: answering\n"[..] } else { &b"now: idle\n"[..] });
+            out.extend(super::llm::last().into_bytes());
+        }
         _ => return Err(1),
     }
     Ok(out)
