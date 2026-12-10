@@ -13,7 +13,7 @@
 use super::gguf::Header;
 use alloc::vec::Vec;
 
-pub const MAGIC: &[u8; 8] = b"TOMLLMS1";
+pub const MAGIC: &[u8; 8] = b"TOMLLMS2";
 pub const BLOCK: usize = 4096;
 /// the token that begins each turn
 const IM_START: u32 = 248045;

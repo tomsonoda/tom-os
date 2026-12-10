@@ -393,13 +393,44 @@ fn may(what: &str, shown: &str) -> bool {
         || crate::shell::console_yes(&format!("the model wants to {what} {shown} (it has read an app you received). Allow it? (y/n) "))
 }
 
+/// The program whose test run last found something drawn over an edge of
+/// the screen (see `rehearsed`).
+static OVER_EDGE: crate::rt::KCell<Vec<u8>> = crate::rt::KCell::new(Vec::new());
+
+/// A test run of an app's program, out of sight: what is wrong with it, if
+/// anything. Something that stays drawn over an edge of the screen is told
+/// once: it is a mistake in most apps (a row of bricks too wide), but in a
+/// world that scrolls things pass the edges by design, and a program that
+/// does it again after being told is taken to mean it.
+fn rehearsed(path: &[u8]) -> Option<String> {
+    let found = apps::rehearse(path);
+    let over = found.as_ref().is_some_and(|e| e.contains("cannot be seen"));
+    // (the left and right edges are told apart from the top and bottom)
+    let mut key = path.to_vec();
+    key.push(if found.as_ref().is_some_and(|e| e.contains("drawn at y =")) { b'y' } else { b'x' });
+    let again = OVER_EDGE.with(|last| {
+        let again = over && *last == key;
+        if over {
+            *last = key;
+        } else if found.is_none() {
+            last.clear();
+        }
+        again
+    });
+    if again {
+        note("  [test run] something is drawn over an edge of the screen again: taken as meant");
+        return None;
+    }
+    found.map(|e| if over { format!("{e} (If this is a world that scrolls, and things pass the edges of the screen by design, leave it as it is and go on: this is said once.)") } else { e })
+}
+
 /// An app's program that was just written is tried at once, out of sight;
 /// what came of it is added to the tool's answer.
 fn tried(path: &[u8], said: &mut String) {
     if !path.ends_with(b"/main.lua") {
         return;
     }
-    match apps::rehearse(path) {
+    match rehearsed(path) {
         Some(e) => {
             kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
             said.push_str(&format!("\nBut it does not work yet: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the place that is wrong with edit_file (or, if most of the program must change, write the whole file again with write_file)."));
@@ -489,6 +520,36 @@ fn cut_off(shown: &str, content: &[u8]) -> String {
         content.iter().filter(|&&c| c == b'\n').count(),
         plain_line(lines.last().unwrap_or(b"")),
     )
+}
+
+/// The last calls of tools and the start of what each answered, for
+/// whoever develops the agent (the debug link of the phone shows it).
+static TRACE: crate::rt::KCell<String> = crate::rt::KCell::new(String::new());
+
+fn trace(call: &ToolCall, result: &[u8]) {
+    let args = json::parse(&call.args);
+    let path = args.as_ref().and_then(|a| a.get("path")).and_then(Json::as_str).unwrap_or(b"");
+    let line = format!(
+        "{} s: {} {} ({} bytes of arguments) -> {}\n",
+        cpu::time_ms() / 1000,
+        String::from_utf8_lossy(&call.name),
+        String::from_utf8_lossy(path),
+        call.args.len(),
+        String::from_utf8_lossy(&result[..result.len().min(400)]).replace('\n', " | "),
+    );
+    TRACE.try_with(|t| {
+        t.push_str(&line);
+        // (the newest 12 KiB)
+        if t.len() > 12 << 10 {
+            let from = (t.len() - (12 << 10)..t.len()).find(|&i| t.is_char_boundary(i)).unwrap_or(0);
+            t.drain(..from);
+        }
+    });
+}
+
+#[allow(dead_code)] // (only the phone's debug link asks)
+pub fn traced() -> String {
+    TRACE.try_with(|t| t.clone()).unwrap_or_default()
 }
 
 /// Runs a tool. `cut`: the answer was cut off in this call.
@@ -629,7 +690,7 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
                 let others = apps::named(p).is_some_and(|name| fs::received(&name));
                 note(&format!("  [launch_app] {shown}"));
                 // out of sight first: what fails there need not be shown
-                if let Some(e) = apps::rehearse(p) {
+                if let Some(e) = rehearsed(p) {
                     kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
                     let text = format!("the app was not started: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the place that is wrong with edit_file (or write the whole file again with write_file), then call launch_app again.").into_bytes();
                     return if others { from_others(text) } else { text };
@@ -782,6 +843,7 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
         let at = conv.len() - 1;
         for k in 0..conv[at].calls.len() {
             let result = exec_tool(&conv[at].calls[k], cut && k + 1 == conv[at].calls.len());
+            trace(&conv[at].calls[k], &result);
             let id = conv[at].calls[k].id.clone();
             conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id) });
         }

@@ -203,9 +203,11 @@ struct State {
     pos: usize,
     /// the two tokens before the current one, newest first (None: none/EOS)
     prev: [Option<u32>; 2],
-    /// per attention layer: keys and values, [pos][kv head][dim]
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    /// per attention layer: keys and values, [pos][kv head][dim], in 16
+    /// bits each (they are most of what a conversation takes in memory,
+    /// and half as much lets it be twice as long)
+    k: Vec<Vec<u16>>,
+    v: Vec<Vec<u16>>,
     /// per attention layer: the indexer's raw key of each token, and the
     /// pooled key of each complete block
     idx_raw: Vec<Vec<f32>>,
@@ -225,8 +227,13 @@ impl Saved {
     /// How many bytes `pieces` gives.
     pub fn len(&self) -> usize {
         let s = &self.0;
-        let lists = [&s.k, &s.v, &s.idx_raw, &s.idx_pool, &s.s, &s.conv];
-        8 * 3 + lists.iter().map(|l| 8 + l.iter().map(|v| 8 + v.len() * 4).sum::<usize>()).sum::<usize>() + 8 + s.ple_hist.len() * 4
+        let halves = [&s.k, &s.v];
+        let lists = [&s.idx_raw, &s.idx_pool, &s.s, &s.conv];
+        8 * 3
+            + halves.iter().map(|l| 8 + l.iter().map(|v| 8 + v.len() * 2).sum::<usize>()).sum::<usize>()
+            + lists.iter().map(|l| 8 + l.iter().map(|v| 8 + v.len() * 4).sum::<usize>()).sum::<usize>()
+            + 8
+            + s.ple_hist.len() * 4
     }
 
     /// As bytes, to keep in a file (for the same model only): given to
@@ -243,7 +250,15 @@ impl Saved {
             // SAFETY: floats are plain bytes
             to(unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
         };
-        for list in [&s.k, &s.v, &s.idx_raw, &s.idx_pool, &s.s, &s.conv] {
+        for list in [&s.k, &s.v] {
+            to(&(list.len() as u64).to_le_bytes())?;
+            for v in list {
+                to(&(v.len() as u64).to_le_bytes())?;
+                // SAFETY: halves are plain bytes
+                to(unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) })?;
+            }
+        }
+        for list in [&s.idx_raw, &s.idx_pool, &s.s, &s.conv] {
             to(&(list.len() as u64).to_le_bytes())?;
             for v in list {
                 floats(to, v)?;
@@ -283,8 +298,20 @@ impl Saved {
             *at += n * 4;
             Some(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
         };
+        let mut halves: Vec<Vec<Vec<u16>>> = Vec::new();
+        for _ in 0..2 {
+            let n = num(&mut at)? as usize;
+            let mut list = Vec::new();
+            for _ in 0..n {
+                let len = num(&mut at)? as usize;
+                let bytes = b.get(at..at.checked_add(len.checked_mul(2)?)?)?;
+                at += len * 2;
+                list.push(bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
+            }
+            halves.push(list);
+        }
         let mut lists: Vec<Vec<Vec<f32>>> = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..4 {
             let n = num(&mut at)? as usize;
             let mut list = Vec::new();
             for _ in 0..n {
@@ -294,11 +321,12 @@ impl Saved {
         }
         let ple_hist = floats(&mut at)?;
         let mut l = lists.into_iter();
+        let mut h = halves.into_iter();
         Some(Saved(State {
             pos,
             prev,
-            k: l.next()?,
-            v: l.next()?,
+            k: h.next()?,
+            v: h.next()?,
             idx_raw: l.next()?,
             idx_pool: l.next()?,
             s: l.next()?,
@@ -538,7 +566,7 @@ impl<'a> Model<'a> {
 
     /// The bytes of memory one more token of a conversation takes.
     pub fn token_bytes(&self) -> usize {
-        self.remembered().iter().map(|r| (r[0] + r[1] + r[2] + r[3].div_ceil(KPOOL)) * 4).sum()
+        self.remembered().iter().map(|r| (r[0] + r[1]) * 2 + (r[2] + r[3].div_ceil(KPOOL)) * 4).sum()
     }
 
     /// Takes the memory for a conversation of up to `tokens` now, in one
@@ -557,7 +585,10 @@ impl<'a> Model<'a> {
         }
         for (ai, r) in self.remembered().into_iter().enumerate() {
             let st = &mut self.st;
-            for (list, each) in [(&mut st.k[ai], r[0] * self.room), (&mut st.v[ai], r[1] * self.room), (&mut st.idx_raw[ai], r[2] * self.room), (&mut st.idx_pool[ai], r[3] * (self.room / KPOOL + 1))] {
+            for (list, each) in [(&mut st.k[ai], r[0] * self.room), (&mut st.v[ai], r[1] * self.room)] {
+                list.reserve_exact(each.saturating_sub(list.len()));
+            }
+            for (list, each) in [(&mut st.idx_raw[ai], r[2] * self.room), (&mut st.idx_pool[ai], r[3] * (self.room / KPOOL + 1))] {
                 list.reserve_exact(each.saturating_sub(list.len()));
             }
         }
@@ -581,7 +612,13 @@ impl<'a> Model<'a> {
         // into the room that is there already: no second copy beside it
         let (st, s) = (&mut self.st, &saved.0);
         (st.pos, st.prev) = (s.pos, s.prev);
-        for (to, from) in [(&mut st.k, &s.k), (&mut st.v, &s.v), (&mut st.idx_raw, &s.idx_raw), (&mut st.idx_pool, &s.idx_pool), (&mut st.s, &s.s), (&mut st.conv, &s.conv)] {
+        for (to, from) in [(&mut st.k, &s.k), (&mut st.v, &s.v)] {
+            for (to, from) in to.iter_mut().zip(from) {
+                to.clear();
+                to.extend_from_slice(from);
+            }
+        }
+        for (to, from) in [(&mut st.idx_raw, &s.idx_raw), (&mut st.idx_pool, &s.idx_pool), (&mut st.s, &s.s), (&mut st.conv, &s.conv)] {
             for (to, from) in to.iter_mut().zip(from) {
                 to.clear();
                 to.extend_from_slice(from);
@@ -1080,8 +1117,8 @@ fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &
             rms_norm(kh, Some(&w.k_norm), c.eps);
             rope(c, kh, pos);
         }
-        st.k[ai].extend_from_slice(kb);
-        st.v[ai].extend_from_slice(&v[b * vr..(b + 1) * vr]);
+        super::quant::push_halves(&mut st.k[ai], kb);
+        super::quant::push_halves(&mut st.v[ai], &v[b * vr..(b + 1) * vr]);
         let iqb = if iq.is_empty() { None } else { Some(&iq[b * w.idx_q.rows..(b + 1) * w.idx_q.rows]) };
         let sel = qsa_select(c, w, &ik[b * ir..(b + 1) * ir], iqb, st, ai, pos);
         let n_ctx = pos + 1;
@@ -1107,6 +1144,9 @@ fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &
         // once, a piece of the text at a time for all the heads of a group
         // (and not once for each head).
         const PIECE: usize = 32;
+        // (a key or value of one head, as floats)
+        const WIDE: usize = 512;
+        assert!(hd <= WIDE);
         let pieces = n_seen.div_ceil(PIECE);
         spent(25, t1);
         let t1 = now_ns();
@@ -1116,9 +1156,11 @@ fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &
         pool.run(c.n_head_kv * pieces, &|j| {
             let sp = sp;
             let (kvh, i0) = (j / pieces, j % pieces * PIECE);
+            let mut wide = [0.0f32; WIDE];
+            let kt = &mut wide[..hd];
             for i in i0..(i0 + PIECE).min(n_seen) {
                 let t = seen(i);
-                let kt = &ks[t * kv_dim + kvh * hd..t * kv_dim + (kvh + 1) * hd];
+                super::quant::from_halves(&ks[t * kv_dim + kvh * hd..t * kv_dim + (kvh + 1) * hd], kt);
                 for h in kvh * group..(kvh + 1) * group {
                     // SAFETY: (h, i) is this job's alone
                     unsafe { *sp.0.add(h * n_seen + i) = dot_f32(&qs[h * hd..(h + 1) * hd], kt) * scale };
@@ -1138,6 +1180,8 @@ fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &
             let pp = pp;
             let (kvh, piece) = (j / pieces, j % pieces);
             let i0 = piece * PIECE;
+            let mut wide = [0.0f32; WIDE];
+            let vt = &mut wide[..hd];
             for h in kvh * group..(kvh + 1) * group {
                 // SAFETY: head h's sum of this piece is this job's alone
                 let o = unsafe { core::slice::from_raw_parts_mut(pp.0.add((piece * nh + h) * hd), hd) };
@@ -1149,8 +1193,8 @@ fn attention(c: &Config, w: &Attn, x: &[f32], st: &mut State, ai: usize, pool: &
                         continue;
                     }
                     let t = seen(i);
-                    let vt = &vs[t * kv_dim + kvh * hd..t * kv_dim + (kvh + 1) * hd];
-                    o.iter_mut().zip(vt).for_each(|(a, b)| *a += p * b);
+                    super::quant::from_halves(&vs[t * kv_dim + kvh * hd..t * kv_dim + (kvh + 1) * hd], vt);
+                    o.iter_mut().zip(vt.iter()).for_each(|(a, b)| *a += p * b);
                 }
             }
         });

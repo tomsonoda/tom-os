@@ -12,6 +12,41 @@ use super::gguf::Kind;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Adds `from` to `to` in 16 bits each (what is beyond their range becomes
+/// the largest they hold, not infinity).
+pub fn push_halves(to: &mut Vec<u16>, from: &[f32]) {
+    const MOST: f32 = 65504.0;
+    to.extend(from.iter().map(|&f| f32_to_f16(f.clamp(-MOST, MOST))));
+}
+
+/// 16-bit floats as f32: `to` is as long as `from`.
+pub fn from_halves(from: &[u16], to: &mut [f32]) {
+    let n = from.len().min(to.len());
+    #[allow(unused_mut)]
+    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    while i + 8 <= n {
+        // SAFETY: eight halves are read below n and eight floats written below n
+        unsafe {
+            core::arch::asm!(
+                "ldr {a:q}, [{p}]",
+                "fcvtl {b:v}.4s, {a:v}.4h",
+                "fcvtl2 {a:v}.4s, {a:v}.8h",
+                "stp {b:q}, {a:q}, [{q}]",
+                p = in(reg) from.as_ptr().add(i),
+                q = in(reg) to.as_mut_ptr().add(i),
+                a = out(vreg) _,
+                b = out(vreg) _,
+                options(nostack, preserves_flags)
+            );
+        }
+        i += 8;
+    }
+    for k in i..n {
+        to[k] = f16_to_f32(from[k]);
+    }
+}
+
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1f) as u32;

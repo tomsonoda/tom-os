@@ -473,6 +473,8 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             out.extend(if super::llm::busy() { &b"now: answering\n"[..] } else { &b"now: idle\n"[..] });
             out.extend(super::llm::last().into_bytes());
         }
+        // the agent's last calls of tools and what they answered
+        30 => out.extend(crate::agent::traced().into_bytes()),
         _ => return Err(1),
     }
     Ok(out)

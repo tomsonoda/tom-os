@@ -33,8 +33,10 @@ parameters and has not been run.
   prompt about 10 tokens per second. The agent's instructions (about 2700
   tokens) take 4 to 5 minutes to read, once: the state after them is kept
   on the partition and found again at the next start.
-- **Limits (set by memory, not by the model):** a conversation of 14080
-  tokens (about 47 KB per token are remembered) and answers of 4096 tokens.
+- **Limits (set by memory, not by the model):** a conversation of 24832
+  tokens and answers of 4096 tokens. What attention remembers of each token
+  (keys and values) is kept in 16 bits, as llama.cpp does: in 32 bits the
+  limit was 14080 tokens.
   The agent shortens a conversation that gets near the limit by itself, an
   answer that was cut off keeps the lines it wrote, and corrections are
   made with `edit_file` instead of writing a file again.

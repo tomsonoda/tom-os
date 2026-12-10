@@ -46,6 +46,18 @@ def main():
              lambda: tried("wide", "does not work yet", "a rectangle drawn at x =", "the canvas goes only from 0 to"))
         step("a row above the top is sent back",
              lambda: tried("high", "does not work yet", "a rectangle drawn at y = -", "y grows downwards"))
+        def meant():
+            # (a world that scrolls: things pass the edges by design)
+            # (the note comes before the tool's answer)
+            vm.send("rehearse high\n")
+            vm.expect("taken as meant", 60)
+            vm.expect(FINE, 30)
+            vm.expect(PROMPT)
+            tried("high", FINE)
+            # (after a program that stays inside, it is told anew)
+            tried("good", FINE)
+            tried("high", "does not work yet", "this is said once")
+        step("over the same edge again is taken as meant, until a program stays inside", meant)
         step("a quit button that a tap finds is no fault", lambda: tried("quit", FINE))
         step("a ball that falls out and comes back is no fault", lambda: tried("falls", FINE))
         def silent():
