@@ -120,7 +120,8 @@ fn build_request(conv: &[Message], model: &[u8]) -> Vec<u8> {
     json::field(&mut b, "role", b"system");
     b.push(b',');
     let mode = if wm::active() {
-        "\n\nGraphical mode is ON: gfx is available and apps run in windows."
+        // (a file: tests/host/llm_run.rs makes the same text)
+        concat!("\n\n", include_str!("prompts/gui_on.txt"))
     } else {
         "\n\nGraphical mode is OFF (text mode): gfx is not available."
     };
@@ -197,17 +198,11 @@ const REPLACED: &[u8] = b"(an earlier version of this file; it was replaced by a
 /// a later one wrote the same file again: several attempts at one program
 /// are long, and only the last one matters. Returns how many were taken out.
 fn forget_drafts(conv: &mut [Message]) -> usize {
-    let path_of = |c: &ToolCall| {
-        if c.name != b"write_file" {
-            return None;
-        }
-        json::parse(&c.args).and_then(|a| a.get("path").and_then(Json::as_str).map(<[u8]>::to_vec))
-    };
     let mut later: Vec<Vec<u8>> = Vec::new();
     let mut forgotten = 0;
     for m in conv.iter_mut().rev() {
         for c in m.calls.iter_mut().rev() {
-            let Some(path) = path_of(c) else { continue };
+            let Some(path) = path_in(c, b"write_file") else { continue };
             if !later.contains(&path) {
                 later.push(path);
             } else if c.args.len() > REPLACED.len() + path.len() + 64 {
@@ -225,12 +220,114 @@ fn forget_drafts(conv: &mut [Message]) -> usize {
     forgotten
 }
 
+const SEEN_THEN: &[u8] = b"(the file as it was then; a later write_file or read_file has its newer text)";
+const OLD_RESULT: usize = 240;
+const WORK_REMOVED: &str = "\n\n(Earlier steps of this work were taken out of the conversation to save memory. What was written is saved: use read_file to see a file as it is now.)";
+
+/// The path a call names, if it is a call of `tool`.
+fn path_in(c: &ToolCall, tool: &[u8]) -> Option<Vec<u8>> {
+    if c.name != tool {
+        return None;
+    }
+    json::parse(&c.args).and_then(|a| a.get("path").and_then(Json::as_str).map(<[u8]>::to_vec))
+}
+
+/// Takes out what read_file answered, where the same file was written or
+/// read again later; and cuts every other old answer of a tool short (the
+/// last two stay whole). Returns whether anything changed.
+fn forget_answers(conv: &mut [Message]) -> bool {
+    let mut later: Vec<Vec<u8>> = Vec::new();
+    // (id of a read_file call, whether its file was seen again later)
+    let mut reads: Vec<(Vec<u8>, bool)> = Vec::new();
+    for m in conv.iter().rev() {
+        for c in m.calls.iter().rev() {
+            if let Some(path) = path_in(c, b"read_file") {
+                reads.push((c.id.clone(), later.contains(&path)));
+                later.push(path);
+            } else if let Some(path) = path_in(c, b"write_file") {
+                later.push(path);
+            }
+        }
+    }
+    let tools = conv.iter().filter(|m| m.role == "tool").count();
+    let (mut seen, mut changed) = (0, false);
+    for m in conv.iter_mut().filter(|m| m.role == "tool") {
+        seen += 1;
+        let Some(text) = m.content.as_mut() else { continue };
+        let read = reads.iter().find(|r| Some(&r.0) == m.tool_call_id.as_ref());
+        if read.is_some_and(|r| r.1) && text.len() > SEEN_THEN.len() + 64 {
+            *text = SEEN_THEN.to_vec();
+            changed = true;
+        } else if read.is_none() && seen + 2 <= tools && text.len() > OLD_RESULT + 64 {
+            *text = format!("{} ... (cut short)", clip(text, OLD_RESULT)).into_bytes();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Takes the oldest part out: an earlier request with all that followed
+/// it, or else the oldest step of the work on the last request (a call of
+/// tools and their answers; the last two steps stay). Returns whether
+/// there was something to take.
+fn forget_oldest(conv: &mut Vec<Message>) -> bool {
+    let users: Vec<usize> = conv.iter().enumerate().filter(|(_, m)| m.role == "user").map(|(i, _)| i).collect();
+    let Some(&last) = users.last() else { return false };
+    if last > 0 {
+        // everything before the second request, or before the last one
+        conv.drain(..users.get(1).copied().unwrap_or(last).max(1).min(last));
+        return true;
+    }
+    let steps: Vec<usize> = conv.iter().enumerate().filter(|(_, m)| m.role == "assistant").map(|(i, _)| i).collect();
+    if steps.len() <= 2 {
+        return false;
+    }
+    conv.drain(steps[0]..steps[1]);
+    if let Some(text) = conv[0].content.as_mut().filter(|t| !t.ends_with(WORK_REMOVED.as_bytes())) {
+        text.extend_from_slice(WORK_REMOVED.as_bytes());
+    }
+    true
+}
+
+/// Makes the conversation short enough for the model on this machine, with
+/// room for an answer: it can remember only so many tokens. What matters
+/// least goes first; what is left is read again from where it changed,
+/// so much is taken at once, and seldom.
+fn shorten(conv: &mut Vec<Message>) {
+    // (an answer that writes a whole program is some thousand tokens)
+    const ANSWER: usize = 4200;
+    let over = |conv: &[Message]| {
+        let request = build_request(conv, &setting("model"));
+        // (the kernel argument llm_room=<tokens> stands in for such a model
+        // in tests: four bytes of a request count as a token)
+        let room = match mem::arg("llm_room").and_then(|v| v.parse().ok()) {
+            Some(most) => Some((request.len() / 4, most)),
+            None => llm::room(&request),
+        };
+        room.is_some_and(|(tokens, most)| tokens + ANSWER > most)
+    };
+    if !over(conv) {
+        return;
+    }
+    let before = conv.len();
+    let drafts = forget_drafts(conv) > 0;
+    let answers = forget_answers(conv);
+    let mut removed = false;
+    while over(conv) && forget_oldest(conv) {
+        removed = true;
+    }
+    if drafts || answers || removed {
+        note(&format!(
+            "  [the conversation was getting long for this machine's memory: {}{}]",
+            if drafts || answers { "earlier versions of files and old answers of tools were taken out" } else { "its oldest part was taken out" },
+            if removed && (drafts || answers) { format!(", and {} of its oldest messages", before - conv.len()) } else { String::new() },
+        ));
+    }
+}
+
 /// Calls the model with the conversation and appends its reply.
 fn llm_call(conv: &mut Vec<Message>) -> Result<(), String> {
-    // (the model on the machine itself has little memory for a conversation)
-    if llm::full() && forget_drafts(conv) > 0 {
-        note("  [earlier versions of rewritten files were taken out of the conversation: it was getting long]");
-    }
+    shorten(conv);
     let req = build_request(conv, &setting("model"));
     // (a model on the machine itself may take long: the user can stop it)
     let (status, body) = chat(&req, if llm::available() { 1_800_000 } else { 600_000 })?;

@@ -1,0 +1,1 @@
+Graphical mode is ON: gfx is available and apps run in windows.

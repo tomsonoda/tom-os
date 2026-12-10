@@ -22,9 +22,10 @@ pub const VIA: &str = "through the browser";
 /// (Nothing to read in ahead here.)
 pub fn warm() {}
 
-/// Whether the conversation is close to what the model can remember.
-pub fn full() -> bool {
-    false
+/// How many tokens a request is for the model on this machine, and how
+/// many it can remember; None where there is no such model.
+pub fn room(_request: &[u8]) -> Option<(usize, usize)> {
+    None
 }
 
 pub fn status() -> String {

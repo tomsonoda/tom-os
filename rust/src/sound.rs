@@ -252,6 +252,10 @@ pub fn tone(freq: f64, ms: i32, vol: f64, wave: Wave, delay_ms: i32, owner: usiz
     if !(freq > 0.0 && freq <= 20000.0) || ms <= 0 {
         return false;
     }
+    // (a program that is tried out of sight is not heard either)
+    if crate::run::rehearsing() {
+        return true;
+    }
     let (ms, delay_ms) = (ms.min(LONGEST_MS), delay_ms.clamp(0, 2 * LONGEST_MS));
     let step = (freq / RATE as f64 * 4294967296.0) as u32;
     let noise = 0x9E37_79B9 ^ cpu::time_ms() as u32 ^ step;
@@ -263,6 +267,9 @@ pub fn tone(freq: f64, ms: i32, vol: f64, wave: Wave, delay_ms: i32, owner: usiz
 pub fn pcm(samples: &[f32], rate: i32, vol: f64, delay_ms: i32, owner: usize) -> bool {
     if samples.is_empty() || !(1000..=96000).contains(&rate) || !available() {
         return false;
+    }
+    if crate::run::rehearsing() {
+        return true;
     }
     let mut data = Vec::new();
     if data.try_reserve_exact(samples.len()).is_err() {

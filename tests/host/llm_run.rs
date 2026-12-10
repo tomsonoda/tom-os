@@ -308,6 +308,38 @@ fn chat(path: &str, args: &[String]) {
     }
     let req = json::parse(&request).expect("the request is not JSON");
     let ids = tk.encode(&llm::chat::render(&req));
+    // LLM_KEEP: a file that gets the state after the system message as the
+    // phone keeps it (llm/kept.rs), to go onto the phone with the model;
+    // nothing is written then. LLM_FINE_FILE must be what the phone has.
+    if let Ok(to) = std::env::var("LLM_KEEP") {
+        use llm::kept;
+        let end = kept::system_end(&ids).expect("the request has no system message");
+        // (LLM_KEEP_N, LLM_KEEP_CHUNK: fewer tokens, other steps, to compare)
+        let end = std::env::var("LLM_KEEP_N").ok().map_or(end, |v| v.parse().unwrap());
+        let step: usize = std::env::var("LLM_KEEP_CHUNK").ok().map_or(256, |v| v.parse().unwrap());
+        let t0 = Instant::now();
+        // (in the phone's steps)
+        for (i, part) in ids[..end].chunks(step).enumerate() {
+            m.feed(part, &mut ple_row, (i + 1) * step >= end, &pool).unwrap();
+        }
+        // (as the phone's debug probe shows them)
+        let mut idx: Vec<usize> = (0..m.logits.len()).collect();
+        idx.sort_unstable_by(|&a, &b| m.logits[b].partial_cmp(&m.logits[a]).unwrap());
+        eprintln!("likeliest next: {}", idx[..5].iter().map(|&i| format!("{}:{:.3}", i, m.logits[i])).collect::<Vec<_>>().join(" "));
+        let saved = m.save();
+        let fine: u64 = std::env::var("LLM_FINE_FILE").ok().map_or(0, |f| {
+            let mut b = [0u8; 16];
+            File::open(f).unwrap().read_exact(&mut b).unwrap();
+            u32::from_le_bytes(b[12..16].try_into().unwrap()) as u64
+        });
+        let mut out = kept::head(true, kept::key(&h, m.cfg.n_expert, fine), end, saved.len());
+        out.extend(kept::tokens(&ids[..end]));
+        out.extend(saved.to_bytes());
+        out.resize(out.len().next_multiple_of(kept::BLOCK), 0);
+        std::fs::write(&to, &out).unwrap();
+        eprintln!("{} tokens in {:.0} s; {to}: {} bytes, to go at byte {} of the partition", end, t0.elapsed().as_secs_f32(), out.len(), kept::at(&h));
+        return;
+    }
     if let Ok(to) = std::env::var("LLM_IDS") {
         std::fs::write(format!("{to}.txt"), llm::chat::render(&req)).unwrap();
         // only the prompt's token numbers, for other tools

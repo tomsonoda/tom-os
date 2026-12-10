@@ -26,7 +26,7 @@ use crate::llm::draft::Writer;
 use crate::llm::experts::Cache;
 use crate::llm::sample::{Sampler, Sampling};
 use crate::llm::tokenizer::Tokenizer;
-use crate::llm::{chat, gguf};
+use crate::llm::{chat, gguf, kept};
 use crate::rt::KCell;
 use crate::{agent, console, cpu, json, kprint, net};
 
@@ -56,8 +56,10 @@ static LOADING: AtomicBool = AtomicBool::new(false);
 /// What the model should know about this machine, added to the agent's
 /// instructions.
 pub fn about() -> &'static str {
+    // (tests/host/llm_run.rs reads the same file to make the kept state ahead)
+    const PHONE: &str = concat!("\n\n", include_str!("../../prompts/phone.txt"));
     if ufs::this_phone() {
-        "\n\nThis machine is a phone: a touch screen and no keyboard. The screen is narrow and tall, about 360 wide and 740 high: start with `local W, H = gfx.mode()` and place and size everything from W and H (bricks, paddle, text), never from fixed numbers like 640 or 480. Apps must be controlled with gfx.mouse() only (a finger on the screen is the left button, at x, y); never use gfx.key or tomos.getkey for controls. For example a paddle follows the finger's x; buttons use gfx.tap(), which gives each press once. The top of the canvas is y = 0 and the bottom is y = H: a ball bounces off the left, right and top edges, and only falling below H loses. A calculator keeps three things, the first number, the operator and the text being typed, and computes on '=' with tonumber. Every frame: update, gfx.clear, draw everything, gfx.flip(); keep looping forever (the system lets the user close the app)."
+        PHONE
     } else {
         ""
     }
@@ -67,7 +69,6 @@ pub fn about() -> &'static str {
 const HEAD: usize = 16 << 20;
 /// the end of an answer
 const IM_END: u32 = 248046;
-const IM_START: u32 = 248045;
 /// tokens fed at once while reading a prompt
 const CHUNK: usize = 256;
 /// the longest answer
@@ -101,7 +102,7 @@ struct Engine {
     looked: bool,
 }
 
-const KEPT: &[u8; 8] = b"TOMLLMS1";
+const KEPT: &[u8; 8] = kept::MAGIC;
 
 /// The state after the system message that the partition keeps, if it is
 /// this model's and `ids` begin with its tokens.
@@ -134,21 +135,33 @@ fn kept(e: &Engine, ids: Option<&[u32]>) -> Option<(Vec<u32>, Saved)> {
 /// the next start need not read the message again.
 fn keep(e: &Engine) -> Result<(), String> {
     let Some((tokens, saved)) = &e.saved else { return Ok(()) };
-    let state = saved.to_bytes();
-    let mut t: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    t.resize(t.len().next_multiple_of(4096), 0);
-    let mut head = vec![0u8; 4096];
-    head[8..16].copy_from_slice(&e.key.to_le_bytes());
-    head[16..24].copy_from_slice(&(tokens.len() as u64).to_le_bytes());
-    head[24..32].copy_from_slice(&(state.len() as u64).to_le_bytes());
+    let t = kept::tokens(tokens);
     // the head without its mark first, the mark last: a write cut short leaves nothing to find
-    e.disk.write(e.kept_at, &head)?;
+    e.disk.write(e.kept_at, &kept::head(false, e.key, tokens.len(), saved.len()))?;
     e.disk.write(e.kept_at + 4096, &t)?;
-    let mut state = state;
-    state.resize(state.len().next_multiple_of(4096), 0);
-    e.disk.write(e.kept_at + 4096 + t.len() as u64, &state)?;
-    head[..8].copy_from_slice(KEPT);
-    e.disk.write(e.kept_at, &head)
+    // the state, a few MiB at a time: it is too large for a second copy
+    const AT_ONCE: usize = 4 << 20;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(AT_ONCE).map_err(|_| String::from("not enough memory"))?;
+    let mut at = e.kept_at + 4096 + t.len() as u64;
+    saved.pieces(&mut |mut piece| {
+        while !piece.is_empty() {
+            let n = piece.len().min(AT_ONCE - buf.len());
+            buf.extend_from_slice(&piece[..n]);
+            piece = &piece[n..];
+            if buf.len() == AT_ONCE {
+                e.disk.write(at, &buf)?;
+                at += AT_ONCE as u64;
+                buf.clear();
+            }
+        }
+        Ok(())
+    })?;
+    if !buf.is_empty() {
+        buf.resize(buf.len().next_multiple_of(4096), 0);
+        e.disk.write(at, &buf)?;
+    }
+    e.disk.write(e.kept_at, &kept::head(true, e.key, tokens.len(), saved.len()))
 }
 
 /// Is there a model on the userdata partition? (Checked once.)
@@ -266,6 +279,7 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
             Ok(0) => {}
             Ok(n) => {
                 fine = n as u64;
+                FINE.store(fine, Ordering::Relaxed);
                 kprint!("\r\x1b[2K{n} experts are in memory in a finer copy\n")
             }
             Err(m) => kprint!("\r\x1b[2K(the finer experts were not read: {m})\n"),
@@ -292,23 +306,15 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
     let cores = smp::start() + 1;
     little_cores_up();
     kprint!("\r\x1b[2Kthe model is ready ({cores} cores)\n");
-    let end = h.tensors.iter().map(|t| t.offset + t.bytes() as u64).max().unwrap_or(0);
     let kept_at = kept_at(&h);
-    let mut key = 0xcbf29ce484222325u64;
-    for v in [end, h.data, h.tensors.len() as u64, model.cfg.n_expert as u64] {
-        key = (key ^ v).wrapping_mul(0x100000001b3);
-    }
-    if fine != 0 {
-        key = (key ^ fine).wrapping_mul(0x100000001b3);
-    }
+    let key = kept::key(&h, model.cfg.n_expert, fine);
     Ok(Engine { disk, model, tok, ple: (table, row_bytes), seen: Vec::new(), saved: None, kept_at, key, looked: false, limit })
 }
 
 /// Where the state after the system message is kept: behind the file
 /// (after the table, which is its last tensor).
 fn kept_at(h: &gguf::Header) -> u64 {
-    let end = h.tensors.iter().map(|t| t.offset + t.bytes() as u64).max().unwrap_or(0);
-    (end + (1 << 30)).next_multiple_of(1 << 30)
+    kept::at(h)
 }
 
 /// Where a finer copy of the most used experts may be (tools/llm_fine.py
@@ -381,6 +387,8 @@ fn little_cores_up() {
 }
 
 /// Experts read from the storage: microseconds << 24 | blocks of 4 KiB.
+/// how many experts are in memory in a finer copy
+static FINE: AtomicU64 = AtomicU64::new(0);
 static FETCHED: AtomicU64 = AtomicU64::new(0);
 /// ... and the microseconds that took (4 KiB blocks above)
 static FETCHING: AtomicU64 = AtomicU64::new(0);
@@ -415,7 +423,8 @@ pub fn post(request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Option<Result<(
 /// `step`) and tells the five likeliest next tokens and how long it took
 /// (the debugger's way to compare with other engines).
 pub fn probe(ids: &[u32], step: bool, wait: &dyn Fn()) -> Result<String, String> {
-    ENGINE.with(|e| {
+    // (never while the model answers: that would be a second use of it)
+    ENGINE.try_with(|e| {
         if e.is_none() {
             *e = Some(load(wait)?);
         }
@@ -453,6 +462,7 @@ pub fn probe(ids: &[u32], step: bool, wait: &dyn Fn()) -> Result<String, String>
         }
         Ok(out)
     })
+    .unwrap_or_else(|| Err(String::from("the model is busy")))
 }
 
 /// Answers a chat request with the model on the phone, whatever the
@@ -467,14 +477,19 @@ static WARMING: AtomicBool = AtomicBool::new(false);
 /// Reads the model into memory before anybody asks, and what it has kept
 /// of the last conversation's beginning: while the user thinks about what
 /// to write. (A thread; only where requests are answered here.)
-/// The tokens of the last conversation, and how many one may have.
-static FILL: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the conversation is close to what the model can remember (more
-/// than two thirds): the agent then shortens it.
-pub fn full() -> bool {
-    let f = FILL.load(Ordering::Relaxed);
-    (f >> 32) * 3 > (f & 0xffff_ffff) * 2
+/// How many tokens a request is for the model on this machine, and how
+/// many it can remember; None if the model is not read in (the first
+/// request is short) or is not what answers.
+pub fn room(request: &[u8]) -> Option<(usize, usize)> {
+    if agent::setting("llm") != b"phone" {
+        return None;
+    }
+    ENGINE.try_with(|e| {
+        let e = e.as_ref()?;
+        let req = json::parse(request)?;
+        Some((e.tok.encode(&chat::render(&req)).len(), e.limit))
+    })?
 }
 
 pub fn warm() {
@@ -514,7 +529,7 @@ fn ask_within(request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Result<(i32, 
         wait();
         crate::sched::idle();
     }
-    ENGINE.with(|e| {
+    ENGINE.try_with(|e| {
         READ.store(0, Ordering::Relaxed);
         WRITTEN.store(0, Ordering::Relaxed);
         if e.is_none() {
@@ -528,6 +543,7 @@ fn ask_within(request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Result<(i32, 
         WRITTEN.store(0, Ordering::Relaxed);
         r
     })
+    .unwrap_or_else(|| Err(String::from("the model is answering another request; try again when that is done")))
 }
 
 fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> Result<(i32, Vec<u8>), String> {
@@ -538,7 +554,6 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
     // vocabulary need not be scored (the screen shows nothing else but
     // Japanese, and a conversation with any of that scores everything)
     e.model.only = if text.is_ascii() { Some(e.tok.plain()) } else { None };
-    FILL.store(((ids.len() as u64) << 32) | e.limit as u64, Ordering::Relaxed);
     if ids.len() + 64 > e.limit {
         return Err(format!("this conversation has become too long for the memory of this phone ({} tokens of {}): /clear starts a new one", ids.len(), e.limit));
     }
@@ -576,9 +591,7 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
     // the end of the first system message, to keep the state after it
     // (the first turn that is not a system message: the template puts the
     // tools in a system message of their own before the request's)
-    let system_end = (2..ids.len().saturating_sub(1))
-        .find(|&i| ids[0] == IM_START && ids[i] == IM_START && ids[i + 1] != ids[1])
-        .filter(|&i| i > 2);
+    let system_end = kept::system_end(&ids);
     let new = ids.len() - e.seen.len();
     if new > 64 {
         kprint!("\r\x1b[2Kreading {new} tokens ...\n");
@@ -683,10 +696,9 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
     if writer.guessed > 0 {
         kprint!("({} of {} guessed tokens were right)\n", writer.right, writer.guessed);
     }
-    FILL.store((((ids.len() + out.len()) as u64) << 32) | e.limit as u64, Ordering::Relaxed);
     LAST.with(|l| {
         *l = format!("{new} tokens read in {prompt_ms} ms, {} written in {gen_ms} ms, {} of {} guesses right\n", out.len(), writer.right, writer.guessed);
-        *l += &format!("conversation: {} tokens of {}\n", ids.len() + out.len(), e.limit);
+        *l += &format!("conversation: {} tokens of {}; heap: {} MiB of {} used; {} finer experts\n", ids.len() + out.len(), e.limit, crate::mem::used() >> 20, boot::heap().1 >> 20, FINE.load(Ordering::Relaxed));
         if let Some(x) = &e.model.experts {
             let (hit, miss) = x.counts();
             let (f, us) = (FETCHED.swap(0, Ordering::Relaxed), FETCHING.swap(0, Ordering::Relaxed));

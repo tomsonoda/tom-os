@@ -222,27 +222,43 @@ struct State {
 pub struct Saved(State);
 
 impl Saved {
-    /// As bytes, to keep in a file (for the same model only).
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// How many bytes `pieces` gives.
+    pub fn len(&self) -> usize {
         let s = &self.0;
-        let mut b = Vec::new();
-        let num = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
-        let floats = |b: &mut Vec<u8>, v: &[f32]| {
-            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
-            // SAFETY: floats are plain bytes
-            b.extend_from_slice(unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
-        };
-        num(&mut b, s.pos as u64);
+        let lists = [&s.k, &s.v, &s.idx_raw, &s.idx_pool, &s.s, &s.conv];
+        8 * 3 + lists.iter().map(|l| 8 + l.iter().map(|v| 8 + v.len() * 4).sum::<usize>()).sum::<usize>() + 8 + s.ple_hist.len() * 4
+    }
+
+    /// As bytes, to keep in a file (for the same model only): given to
+    /// `to` piece by piece, in order, so that no second copy of the whole
+    /// is needed (it is large). Stops at the first error.
+    pub fn pieces(&self, to: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+        let s = &self.0;
+        to(&(s.pos as u64).to_le_bytes())?;
         for p in s.prev {
-            num(&mut b, p.map_or(u64::MAX, |t| t as u64));
+            to(&p.map_or(u64::MAX, |t| t as u64).to_le_bytes())?;
         }
+        let floats = |to: &mut dyn FnMut(&[u8]) -> Result<(), String>, v: &[f32]| {
+            to(&(v.len() as u64).to_le_bytes())?;
+            // SAFETY: floats are plain bytes
+            to(unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
+        };
         for list in [&s.k, &s.v, &s.idx_raw, &s.idx_pool, &s.s, &s.conv] {
-            num(&mut b, list.len() as u64);
+            to(&(list.len() as u64).to_le_bytes())?;
             for v in list {
-                floats(&mut b, v);
+                floats(to, v)?;
             }
         }
-        floats(&mut b, &s.ple_hist);
+        floats(to, &s.ple_hist)
+    }
+
+    /// All of it at once.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(self.len());
+        _ = self.pieces(&mut |p| {
+            b.extend_from_slice(p);
+            Ok(())
+        });
         b
     }
 

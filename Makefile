@@ -226,6 +226,7 @@ test: $(KERNEL)
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/share_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/apikey_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/rehearsal_test.py
+	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/long_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/gui_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/phone_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/osk_test.py

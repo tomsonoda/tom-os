@@ -48,6 +48,9 @@ CONVERSIONS = {
 }
 
 
+LONG = 0
+
+
 def reply_for(req):
     """Returns (message, use_chunked_encoding)."""
     msgs = req["messages"]
@@ -107,6 +110,23 @@ def reply_for(req):
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "rehearsal")
         code = open(os.path.join(here, user_text.split()[1] + ".lua"), encoding="utf-8").read()
         return tool_call("call_r", "write_file", {"path": "apps/tried/main.lua", "content": code}), False
+
+    if user_text.split("\n")[0] == "long":  # (a note may have been added below it)
+        # tests/long_test.py: a file written again and again, read, and tried
+        global LONG
+        LONG += 1
+        body = "".join("print('version %d line %d of a long program')\n" % (LONG, i) for i in range(130))
+        if LONG in (3, 6):
+            return tool_call("call_g%d" % LONG, "read_file", {"path": "apps/long/main.lua"}), False
+        if LONG in (4, 8):
+            return tool_call("call_g%d" % LONG, "run_lua", {"code": "for i = 1, 200 do print('a long answer of a tool', i) end"}), False
+        if LONG < 10:
+            return tool_call("call_g%d" % LONG, "write_file", {"path": "apps/long/main.lua", "content": body}), False
+        raw = json.dumps(req)
+        whole = sum(1 for m in msgs for c in m.get("tool_calls") or [] if "line 129 of a long" in c["function"]["arguments"])
+        return {"role": "assistant", "content": "long: %d bytes, %d messages, %d requests, %d whole versions, replaced %s, seen then %s, cut %s, removed %s" % (
+            len(raw), len(msgs), sum(m["role"] == "user" for m in msgs), whole, "an earlier version of this file" in raw,
+            "the file as it was then" in raw, "(cut short)" in raw, "Earlier steps of this work were taken out" in raw)}, False
 
     if user_text == "big":
         return {"role": "assistant", "content": BIG_TEXT}, False

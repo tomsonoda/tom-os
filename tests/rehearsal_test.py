@@ -48,6 +48,10 @@ def main():
              lambda: tried("high", "does not work yet", "a rectangle drawn at y = -", "y grows downwards"))
         step("a quit button that a tap finds is no fault", lambda: tried("quit", FINE))
         step("a ball that falls out and comes back is no fault", lambda: tried("falls", FINE))
+        def silent():
+            tried("loud", FINE)
+            vm.command("/lua print(sound.playing())", "false", PROMPT)
+        step("sounds of a program that is tried are not played", silent)
         print("all %d steps passed" % steps)
     finally:
         vm.proc.kill()
