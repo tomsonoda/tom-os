@@ -244,7 +244,7 @@ fn forget_answers(conv: &mut [Message]) -> bool {
             if let Some(path) = path_in(c, b"read_file") {
                 reads.push((c.id.clone(), later.contains(&path)));
                 later.push(path);
-            } else if let Some(path) = path_in(c, b"write_file") {
+            } else if let Some(path) = path_in(c, b"write_file").or_else(|| path_in(c, b"edit_file")) {
                 later.push(path);
             }
         }
@@ -387,6 +387,76 @@ fn may(what: &str, shown: &str) -> bool {
         || crate::shell::console_yes(&format!("the model wants to {what} {shown} (it has read an app you received). Allow it? (y/n) "))
 }
 
+/// An app's program that was just written is tried at once, out of sight;
+/// what came of it is added to the tool's answer.
+fn tried(path: &[u8], said: &mut String) {
+    if !path.ends_with(b"/main.lua") {
+        return;
+    }
+    match apps::rehearse(path) {
+        Some(e) => {
+            kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
+            said.push_str(&format!("\nBut it does not work yet: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the place that is wrong with edit_file (or, if most of the program must change, write the whole file again with write_file)."));
+        }
+        None => said.push_str("\nA test run of it (out of sight, with taps at many places) found no error."),
+    }
+}
+
+/// `text` with the one place where `old` is replaced by `new`; or why not.
+/// If `old` is not there letter for letter, whole lines that differ only
+/// in the spaces at their ends and beginnings count too (a model copies
+/// those badly).
+fn replace_once(text: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
+    const NOT_THERE: &str = "the text of 'old' is not in the file. Copy it exactly from the file as it is now (read_file shows it), whole lines";
+    const NOT_ONCE: &str = "times in the file. Give more lines around the place, so that it is there only once";
+    if old.is_empty() {
+        return Err(String::from("'old' is empty"));
+    }
+    let places = text.windows(old.len()).filter(|w| *w == old).count();
+    if places == 1 {
+        let at = text.windows(old.len()).position(|w| w == old).unwrap_or(0);
+        return Ok([&text[..at], new, &text[at + old.len()..]].concat());
+    }
+    if places > 1 {
+        return Err(format!("the text of 'old' is {places} {NOT_ONCE}"));
+    }
+    // line by line, without regard to spaces around each line
+    let lines = |t: &'_ [u8]| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        for (i, &c) in t.iter().enumerate() {
+            if c == b'\n' {
+                out.push((from, i + 1));
+                from = i + 1;
+            }
+        }
+        if from < t.len() {
+            out.push((from, t.len()));
+        }
+        out
+    };
+    let (have, want) = (lines(text), lines(old));
+    let want: Vec<&[u8]> = want.iter().map(|&(a, b)| old[a..b].trim_ascii()).collect();
+    if want.is_empty() || want.iter().all(|l| l.is_empty()) || want.len() > have.len() {
+        return Err(String::from(NOT_THERE));
+    }
+    let found: Vec<usize> = (0..=have.len() - want.len()).filter(|&i| want.iter().enumerate().all(|(k, w)| text[have[i + k].0..have[i + k].1].trim_ascii() == *w)).collect();
+    match found.len() {
+        0 => Err(String::from(NOT_THERE)),
+        1 => {
+            let (from, to) = (have[found[0]].0, have[found[0] + want.len() - 1].1);
+            let mut out = [&text[..from], new].concat();
+            // (the lines went with their ends)
+            if text[..to].ends_with(b"\n") && !new.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&text[to..]);
+            Ok(out)
+        }
+        n => Err(format!("the text of 'old' is {n} {NOT_ONCE}")),
+    }
+}
+
 fn exec_tool(call: &ToolCall) -> Vec<u8> {
     let Some(args) = json::parse(&call.args).filter(Json::is_object) else {
         return b"error: arguments are not a valid JSON object".to_vec();
@@ -409,16 +479,7 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
                 if fs::write(p, content) {
                     note(&format!("  [write_file] {shown} ({} bytes)", content.len()));
                     let mut said = format!("wrote {} bytes to {shown}", content.len());
-                    // an app's program is tried at once, out of sight
-                    if p.ends_with(b"/main.lua") {
-                        match apps::rehearse(p) {
-                            Some(e) => {
-                                kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
-                                said.push_str(&format!("\nBut it does not work yet: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the program and write the whole file again with write_file."));
-                            }
-                            None => said.push_str("\nA test run of it (out of sight, with taps at many places) found no error."),
-                        }
-                    }
+                    tried(p, &mut said);
                     said.into_bytes()
                 } else {
                     b"error: could not write file (an app may have 64 files and 512 KiB, or memory is full)".to_vec()
@@ -426,6 +487,25 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
             }
             (None, Some(_)) if asked.is_some() => missing(),
             _ => b"error: 'path' and 'content' are required".to_vec(),
+        },
+        b"edit_file" => match (path, args.get("old").and_then(Json::as_str), args.get("new").and_then(Json::as_str)) {
+            (Some(_), Some(_), Some(_)) if !may("change", &shown) => denied(),
+            (Some(p), Some(old), Some(new)) => match fs::read(p).map(|text| replace_once(&text, old, new)) {
+                None => missing(),
+                Some(Err(why)) => format!("error: nothing was changed: {why}").into_bytes(),
+                Some(Ok(text)) => {
+                    if fs::write(p, &text) {
+                        note(&format!("  [edit_file] {shown} ({} bytes now)", text.len()));
+                        let mut said = format!("changed {shown}; it is {} bytes now", text.len());
+                        tried(p, &mut said);
+                        said.into_bytes()
+                    } else {
+                        b"error: could not write file (an app may have 64 files and 512 KiB, or memory is full)".to_vec()
+                    }
+                }
+            },
+            (None, Some(_), Some(_)) if asked.is_some() => missing(),
+            _ => b"error: 'path', 'old' and 'new' are required".to_vec(),
         },
         b"read_file" => {
             note(&format!("  [read_file] {shown}"));
@@ -483,7 +563,7 @@ fn exec_tool(call: &ToolCall) -> Vec<u8> {
                 // out of sight first: what fails there need not be shown
                 if let Some(e) = apps::rehearse(p) {
                     kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
-                    let text = format!("the app was not started: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the program with write_file, then call launch_app again.").into_bytes();
+                    let text = format!("the app was not started: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the place that is wrong with edit_file (or write the whole file again with write_file), then call launch_app again.").into_bytes();
                     return if others { from_others(text) } else { text };
                 }
                 match apps::launch(p) {

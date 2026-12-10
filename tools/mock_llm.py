@@ -128,6 +128,13 @@ def reply_for(req):
             len(raw), len(msgs), sum(m["role"] == "user" for m in msgs), whole, "an earlier version of this file" in raw,
             "the file as it was then" in raw, "(cut short)" in raw, "Earlier steps of this work were taken out" in raw)}, False
 
+    if user_text.startswith("edit "):
+        # tests/edit_test.py: "edit <path>|<old>|<new>" ("\\n" for a new line)
+        if tool_results:
+            return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
+        path, old, new = (part.replace("\\n", "\n") for part in user_text[5:].split("|"))
+        return tool_call("call_e", "edit_file", {"path": path, "old": old, "new": new}), False
+
     if user_text == "big":
         return {"role": "assistant", "content": BIG_TEXT}, False
 
@@ -163,8 +170,8 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(body)
             assert req["messages"][0]["role"] == "system", "first message must be system"
             assert req.get("model"), "model missing"
-            assert len(req.get("tools", [])) == 6 or "kana-to-kanji" in req["messages"][0]["content"], \
-                "expected 6 tools"
+            assert len(req.get("tools", [])) == 7 or "kana-to-kanji" in req["messages"][0]["content"], \
+                "expected 7 tools"
             message, chunked = reply_for(req)
             status, payload = 200, {"id": "mock", "object": "chat.completion",
                                     "choices": [{"index": 0, "message": message,

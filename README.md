@@ -440,7 +440,7 @@ python3 tools/claude_gateway.py
 +------------------------------------------------------------------+
 | shell (rust/src/shell.rs) prompt, / commands                      |
 | agent (rust/src/agent.rs) conversation, LLM calls, tool execution |
-|   tools: write_file read_file list_files delete_file              |
+|   tools: write_file edit_file read_file list_files delete_file    |
 |          run_lua (captured, for checks) launch_app                |
 | apps  (rust/src/apps.rs)  one thread + terminal + window per app  |
 +-------------------------------+----------------------------------+

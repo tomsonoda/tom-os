@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""edit_file changes one place of a file, so that the LLM need not write a
+whole program again for a correction.
+
+    make && python3 tests/edit_test.py
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import mock_llm  # noqa: E402
+import boot_test  # noqa: E402
+
+PROMPT = boot_test.PROMPT
+FILE = "local a = 1\\n  local b = 2\\nprint(a + b)\\nprint(a + b)\\n-- end\\n"
+
+
+def main():
+    _, port = mock_llm.start()
+    vm = boot_test.VM(port)
+    steps = 0
+
+    def step(name, fn):
+        nonlocal steps
+        fn()
+        steps += 1
+        print("ok %2d - %s" % (steps, name))
+
+    def shows(*lines):
+        vm.command('/lua io.write((tomos.read_file("apps/ed/main.lua"):gsub("\\n", "$")), "\\n")', "$".join(lines) + "$", PROMPT)
+
+    try:
+        vm.expect("network up", 90)
+        vm.expect(PROMPT)
+        vm.command('/lua tomos.write_file("apps/ed/main.lua", "%s")' % FILE, PROMPT)
+        shows("local a = 1", "  local b = 2", "print(a + b)", "print(a + b)", "-- end")
+
+        def once():
+            vm.command("edit apps/ed/main.lua|local a = 1|local a = 40", "result: changed apps/ed/main.lua; it is", PROMPT)
+            shows("local a = 40", "  local b = 2", "print(a + b)", "print(a + b)", "-- end")
+        step("the one place is changed, the rest stays", once)
+
+        def not_there():
+            vm.command("edit apps/ed/main.lua|local c = 3|local c = 4", "nothing was changed: the text of 'old' is not in the file", PROMPT)
+        step("a text that is not there changes nothing", not_there)
+
+        def twice():
+            vm.command("edit apps/ed/main.lua|print(a + b)|print(a * b)", "nothing was changed: the text of 'old' is 2 times in the file", PROMPT)
+            vm.command(r"edit apps/ed/main.lua|print(a + b)\n-- end|print(a * b)\n-- end", "result: changed", PROMPT)
+            shows("local a = 40", "  local b = 2", "print(a + b)", "print(a * b)", "-- end")
+        step("a text that is there twice needs more around it", twice)
+
+        def spaces():
+            # (no spaces before "local b", and some after: whole lines still count)
+            vm.command(r"edit apps/ed/main.lua|local a = 40\nlocal b = 2  |local a = 4\n  local b = 20", "result: changed", PROMPT)
+            shows("local a = 4", "  local b = 20", "print(a + b)", "print(a * b)", "-- end")
+        step("whole lines are found whatever the spaces around them", spaces)
+
+        def elsewhere():
+            vm.command("edit notes.txt|a|b", "not a path in an app's folder", PROMPT)
+            vm.command("edit apps/ed/none.lua|a|b", "no such file", PROMPT)
+        step("only files of apps, and only ones that are there", elsewhere)
+
+        step("the changed program runs", lambda: vm.command("/run ed", "24", "80", PROMPT))
+        print("all %d steps passed" % steps)
+    finally:
+        vm.proc.kill()
+
+
+if __name__ == "__main__":
+    main()
