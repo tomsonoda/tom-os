@@ -8,8 +8,8 @@ today, what limits it, and which other models were looked at, for whoever
 wants to do the same on another phone or with another model. It is
 experimental and has run on one phone only.
 
-Figures marked *measured* were taken on the phone (Snapdragon 7s Gen 3,
-12 GB, LPDDR4X, UFS). Everything else is an estimate from the number of
+Figures marked *measured* were taken on the phone (LPDDR4X memory, UFS
+storage). Everything else is an estimate from the number of
 parameters and has not been run.
 
 ## What runs today
