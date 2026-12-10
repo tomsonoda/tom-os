@@ -658,6 +658,9 @@ fn register_sound(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     Ok(())
 }
 
+/// Ready-made parts for apps (`ui`, `game`): see the file.
+const KIT: &str = include_str!("prelude/kit.lua");
+
 fn setup(lua: &mut Lua) -> Result<(), Error> {
     let intr = lua.interrupt_handle();
 
@@ -693,6 +696,7 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
         lua.register("sound.playing", |_, _| Ok(vec![Value::Bool(false)]))?;
     }
     lua.exec(PRELUDE, "=prelude")?;
+    lua.exec(KIT, "=kit")?;
     let gui = Value::Bool(wm::active());
     let tomos = lua.get_global("tomos")?;
     let key = lua.create_string("gui")?;

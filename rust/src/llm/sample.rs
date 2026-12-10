@@ -31,6 +31,23 @@ pub struct Sampler {
     state: u64,
 }
 
+/// If the end of `written` is the same few tokens over and over (a model
+/// that takes the likeliest token each time can fall into writing one line
+/// without end, for example blank rows of a map): the token that would
+/// continue the circle. The same up to 64 tokens must have come round for
+/// at least 160 tokens and 8 times: lists of equal lines in a program are
+/// shorter than that.
+pub fn circling(written: &[u32]) -> Option<u32> {
+    let n = written.len();
+    (1..=64usize).find_map(|p| {
+        let span = (8 * p).max(160);
+        if n < span + p {
+            return None;
+        }
+        (n - span..n).all(|i| written[i] == written[i - p]).then(|| written[n - p])
+    })
+}
+
 impl Sampler {
     pub fn new(how: Sampling, seed: u64) -> Sampler {
         Sampler { how, state: seed | 1 }
@@ -51,7 +68,13 @@ impl Sampler {
         let how = self.how;
         let recent = &written[written.len().saturating_sub(how.window)..];
         let penalized = how.presence != 0.0 || how.repeat != 1.0;
+        // a text that has gone round in a circle is not continued the
+        // same way once more
+        let again = circling(written);
         let score = |i: usize| -> f32 {
+            if again == Some(i as u32) {
+                return f32::NEG_INFINITY;
+            }
             let l = logits[i];
             if penalized && recent.contains(&(i as u32)) {
                 (if l > 0.0 { l / how.repeat } else { l * how.repeat }) - how.presence

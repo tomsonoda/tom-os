@@ -474,7 +474,12 @@ fn act(what: u32, address: usize, len: usize, width: usize, data: &[u8]) -> Resu
             out.extend(super::llm::last().into_bytes());
         }
         // the agent's last calls of tools and what they answered
-        30 => out.extend(crate::agent::traced().into_bytes()),
+        // (from byte `address` on, as much as one answer holds)
+        30 => {
+            let t = crate::agent::traced().into_bytes();
+            let from = address.min(t.len());
+            out.extend(&t[from..t.len().min(from + 1024)]);
+        }
         _ => return Err(1),
     }
     Ok(out)

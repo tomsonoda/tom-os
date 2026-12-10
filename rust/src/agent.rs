@@ -439,12 +439,53 @@ fn tried(path: &[u8], said: &mut String) {
     }
 }
 
+/// What read_file gives of a file: all of a short one; of a long one the
+/// lines asked for (`from` to `to`, counted from 1), or its beginning, and
+/// which lines these are. (A whole long program each time is thousands of
+/// tokens for a model that wants to see one function.)
+fn lines_of(text: Vec<u8>, from: Option<usize>, to: Option<usize>) -> Vec<u8> {
+    const MOST: usize = 150;
+    let ends: Vec<usize> = text.iter().enumerate().filter(|&(_, &c)| c == b'\n').map(|(i, _)| i + 1).chain((!text.ends_with(b"\n") && !text.is_empty()).then_some(text.len())).collect();
+    let n = ends.len();
+    if from.is_none() && to.is_none() && n <= MOST {
+        return text;
+    }
+    let a = from.unwrap_or(1).min(n.max(1));
+    let b = to.unwrap_or(a + MOST - 1).clamp(a, (a + MOST - 1).min(n.max(1)));
+    let start = if a <= 1 { 0 } else { ends[a - 2] };
+    let end = if n == 0 { 0 } else { ends[b - 1] };
+    let mut out = format!("(lines {a} to {b} of {n}; give \"from\" and \"to\" to read other lines, at most {MOST} at a time)\n").into_bytes();
+    out.extend_from_slice(&text[start..end]);
+    out
+}
+
+/// Where a text that edit_file did not find may be meant: the lines of the
+/// file that equal the first line of `old` (spaces apart), each with the
+/// lines around it, so that the model need not read the whole file.
+fn near(text: &[u8], old: &[u8]) -> String {
+    let Some(first) = old.split(|&c| c == b'\n').map(<[u8]>::trim_ascii).find(|l| !l.is_empty()) else { return String::new() };
+    let lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+    let found: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.trim_ascii() == first).map(|(i, _)| i).take(2).collect();
+    let mut out = String::new();
+    for &i in &found {
+        out.push_str(&format!("\nThe first line of 'old' is line {} of the file; the file reads there:\n", i + 1));
+        for l in &lines[i.saturating_sub(1)..lines.len().min(i + 8)] {
+            out.push_str(&String::from_utf8_lossy(l));
+            out.push('\n');
+        }
+    }
+    if found.is_empty() {
+        out.push_str(&format!("\nNo line of the file equals the first line of 'old' ({} lines in the file).", lines.len()));
+    }
+    out
+}
+
 /// `text` with the one place where `old` is replaced by `new`; or why not.
 /// If `old` is not there letter for letter, whole lines that differ only
 /// in the spaces at their ends and beginnings count too (a model copies
 /// those badly).
 fn replace_once(text: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
-    const NOT_THERE: &str = "the text of 'old' is not in the file. Copy it exactly from the file as it is now (read_file shows it), whole lines";
+    const NOT_THERE: &str = "the text of 'old' is not in the file. Copy it exactly from the file as it is now (read_file shows it; give it \"from\" and \"to\" to see only some lines), whole lines.";
     const NOT_ONCE: &str = "times in the file. Give more lines around the place, so that it is there only once";
     if old.is_empty() {
         return Err(String::from("'old' is empty"));
@@ -619,7 +660,7 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
         },
         b"edit_file" => match (path, args.get("old").and_then(Json::as_str), args.get("new").and_then(Json::as_str)) {
             (Some(_), Some(_), Some(_)) if !may("change", &shown) => denied(),
-            (Some(p), Some(old), Some(new)) => match fs::read(p).map(|text| replace_once(&text, old, new)) {
+            (Some(p), Some(old), Some(new)) => match fs::read(p).map(|text| replace_once(&text, old, new).map_err(|why| if why.contains("not in the file") { format!("{why}{}", near(&text, old)) } else { why })) {
                 None => missing(),
                 Some(Err(why)) => format!("error: nothing was changed: {why}").into_bytes(),
                 Some(Ok(text)) => {
@@ -638,9 +679,17 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
         },
         b"read_file" => {
             note(&format!("  [read_file] {shown}"));
+            // (numbers of lines; a model may give them as text)
+            let line = |name: &str| match args.get(name) {
+                Some(Json::Num(n)) if *n >= 1.0 => Some(*n as usize),
+                Some(j) => j.as_str().and_then(|s| core::str::from_utf8(s).ok()?.trim().parse().ok()).filter(|&n: &usize| n >= 1),
+                None => None,
+            };
             match path.and_then(fs::read) {
-                Some(text) if others => from_others(text),
-                Some(text) => text,
+                Some(text) => {
+                    let text = lines_of(text, line("from"), line("to"));
+                    if others { from_others(text) } else { text }
+                }
                 None => missing(),
             }
         }

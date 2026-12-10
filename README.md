@@ -503,6 +503,12 @@ Graphics (graphical mode only; `tomos.gui` tells an app whether it is available)
 - `gfx.key(name)` is true while a key is held (`'left'`, `'space'`, `'a'`, ...); `gfx.mouse()` returns x, y and the two buttons in canvas coordinates (a short click counts as down for at least one call)
 - `gfx.rgb(r, g, b)` `gfx.size()`; colors are integers `0xRRGGBB`
 
+Ready-made parts (graphical mode; written in Lua, `rust/src/prelude/kit.lua`). They are what a small model gets wrong most often when it writes them itself:
+
+- `ui.button(x, y, w, h, text [, color])` draws a button and returns true once when it is pressed; `ui.held(...)` is true while it is held; `ui.label(x, y, w, h, text [, color, scale])` centres text. They are drawn at `gfx.flip`, on top, whenever in the frame they were called.
+- `ui.pad()` draws a game pad along the bottom (`ui.pad_height` pixels) and returns `{left, right, jump, jumped}`; one finger is enough, and the arrow keys and space do the same.
+- `game.hit(a, b)`: whether two boxes (`x, y, w, h`) overlap. `game.move(o, dx, dy, solids)` moves a box and stops it at what is solid (a list of boxes, or a function of a point), setting `o.on_ground`, `o.hit_head`, `o.hit_wall`.
+
 ```lua
 gfx.mode(640, 480, "Demo")
 local x = 320

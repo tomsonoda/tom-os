@@ -1,0 +1,166 @@
+-- Parts that many apps need and that are easy to get wrong, ready made:
+-- buttons, an on-screen game pad, boxes that hit each other and a body
+-- that moves through a world of solid places. In Lua, like an app.
+ui = {}
+game = {}
+
+local function inside(px, py, x, y, w, h)
+  return px and px >= x and px < x + w and py >= y and py < y + h
+end
+
+-- What ui draws is kept until gfx.flip and drawn then, on top of all
+-- else: so it shows whether the app calls ui before or after gfx.clear
+-- and its own drawing.
+local later = {}
+local flip = gfx.flip
+function gfx.flip(...)
+  for i = 1, #later do later[i]() end
+  later = {}
+  return flip(...)
+end
+
+local function label(x, y, w, h, text, color, scale)
+  text = tostring(text or "")
+  scale = scale or 1
+  local tw = 0
+  for _, c in utf8.codes(text) do tw = tw + (c < 128 and 8 or 16) * scale end
+  gfx.text(x + (w - tw) // 2, y + (h - 16 * scale) // 2, text, color or 0xFFFFFF, scale)
+end
+
+-- Text in the middle of a box.
+function ui.label(x, y, w, h, text, color, scale)
+  later[#later + 1] = function() label(x, y, w, h, text, color, scale) end
+end
+
+-- Draws a button and returns true once when it is pressed.
+function ui.button(x, y, w, h, text, color, text_color)
+  local tx, ty = gfx.tap()
+  local _, _, down = gfx.mouse()
+  local mx, my = gfx.mouse()
+  local on = down and inside(mx, my, x, y, w, h)
+  color = color or 0x3A4A6A
+  later[#later + 1] = function()
+    gfx.rect(x, y, w, h, on and 0xFFFFFF or color)
+    gfx.box(x, y, w, h, 0x000000)
+    label(x, y, w, h, text, on and 0x000000 or (text_color or 0xFFFFFF), (h >= 56 and w >= 40) and 2 or 1)
+  end
+  if inside(tx, ty, x, y, w, h) then
+    if sound and sound.tone then sound.tone(880, 20) end
+    return true
+  end
+  return false
+end
+
+-- Draws a button and returns true while a finger is on it.
+function ui.held(x, y, w, h, text, color)
+  local mx, my, down = gfx.mouse()
+  local on = down and inside(mx, my, x, y, w, h)
+  later[#later + 1] = function()
+    gfx.rect(x, y, w, h, on and 0xFFFFFF or (color or 0x3A4A6A))
+    gfx.box(x, y, w, h, 0x000000)
+    label(x, y, w, h, text, on and 0x000000 or 0xFFFFFF, 2)
+  end
+  return on and true or false
+end
+
+-- A game pad along the bottom of the screen: call it once a frame.
+-- Returns a table with left, right, jump (true while held) and jumped
+-- (true in the frame the jump begins). One finger is enough: going from
+-- an arrow to the jump button keeps the direction while jumping. The
+-- arrow keys and the space bar do the same where there is a keyboard.
+-- ui.pad_height is how much of the bottom it takes.
+ui.pad_height = 96
+local pad = { dir = 0, was = false }
+function ui.pad()
+  local W, H = gfx.size()
+  local h = ui.pad_height
+  local y = H - h
+  local bw = W // 4
+  later[#later + 1] = function() gfx.rect(0, y, W, h, 0x202020) end
+  local left = ui.held(4, y + 8, bw - 8, h - 16, "<")
+  local right = ui.held(bw + 4, y + 8, bw - 8, h - 16, ">")
+  local jump = ui.held(2 * bw + 4, y + 8, W - 2 * bw - 8, h - 16, "JUMP", 0x8A3A3A)
+  -- (a keyboard, where there is one, does the same)
+  left = left or gfx.key("left")
+  right = right or gfx.key("right")
+  jump = jump or gfx.key("space") or gfx.key("up")
+  if left then pad.dir = -1 elseif right then pad.dir = 1 elseif not jump then pad.dir = 0 end
+  local out = { left = left or (jump and pad.dir < 0), right = right or (jump and pad.dir > 0), jump = jump, jumped = jump and not pad.was }
+  pad.was = jump
+  return out
+end
+
+-- Whether two boxes (tables with x, y, w, h) overlap.
+function game.hit(a, b)
+  return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+end
+
+-- Whether the box o, put at x, y, is in something solid. `solid` is a
+-- list of boxes (tables with x, y, w, h) or a function(px, py).
+local function blocked(o, x, y, solid)
+  if type(solid) == "table" then
+    for _, b in ipairs(solid) do
+      if x < b.x + b.w and b.x < x + o.w and y < b.y + b.h and b.y < y + o.h then return true end
+    end
+    return false
+  end
+  -- the corners and, on long sides, places between them
+  local nx, ny = math.max(1, (o.w + 7) // 8), math.max(1, (o.h + 7) // 8)
+  for i = 0, nx do
+    local px = x + math.min(o.w - 1, i * o.w // nx)
+    for j = 0, ny do
+      if i == 0 or i == nx or j == 0 or j == ny then
+        if solid(px, y + math.min(o.h - 1, j * o.h // ny)) then return true end
+      end
+    end
+  end
+  return false
+end
+
+-- Moves the box o (x, y, w, h) by dx, dy and stops it at what is solid:
+-- `solid` is a list of boxes (platforms, walls, the ground: tables with
+-- x, y, w, h), or a function(px, py) that says whether a point is solid.
+-- Sets o.on_ground (standing), o.hit_head and o.hit_wall, and sets o.vx
+-- or o.vy to 0 where it stopped.
+function game.move(o, dx, dy, solid)
+  o.on_ground, o.hit_head, o.hit_wall = false, false, false
+  local function go(d, axis)
+    local left = math.abs(d)
+    local s = d < 0 and -1 or 1
+    -- (a short way that is free is taken in one step)
+    if left > 0 and left <= 8 then
+      local nx, ny = o.x, o.y
+      if axis == "x" then nx = nx + d else ny = ny + d end
+      if not blocked(o, math.floor(nx), math.floor(ny), solid) then
+        o.x, o.y = nx, ny
+        return
+      end
+    end
+    while left > 0 do
+      local step = math.min(left, 1) * s
+      local nx, ny = o.x, o.y
+      if axis == "x" then nx = nx + step else ny = ny + step end
+      if blocked(o, math.floor(nx), math.floor(ny), solid) then
+        -- (it rests on a whole pixel)
+        if axis == "x" then o.x = math.floor(o.x) else o.y = math.floor(o.y) end
+        if axis == "x" then
+          o.hit_wall = true
+          if o.vx then o.vx = 0 end
+        else
+          if s > 0 then o.on_ground = true else o.hit_head = true end
+          if o.vy then o.vy = 0 end
+        end
+        return
+      end
+      o.x, o.y = nx, ny
+      left = left - 1
+    end
+  end
+  go(dx, "x")
+  go(dy, "y")
+  -- standing: something solid just below
+  if not o.on_ground and dy >= 0 and blocked(o, math.floor(o.x), math.floor(o.y) + 1, solid) then
+    o.on_ground = true
+  end
+  return o.on_ground
+end

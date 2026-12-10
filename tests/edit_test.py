@@ -85,6 +85,19 @@ def main():
         def append():
             vm.command("edit apps/ed/none.lua|a|b", "no such file", PROMPT)
         step("the earlier steps still hold", append)
+        def lines():
+            vm.command('/lua local t = {} for i = 1, 400 do t[i] = "-- line " .. i end tomos.write_file("apps/ed/long.lua", table.concat(t, "\\n") .. "\\n")', PROMPT)
+            vm.command("lines apps/ed/long.lua", "result: (lines 1 to 150 of 400; give", "$-- line 150$", PROMPT)
+            with vm.lock:
+                assert "-- line 151$" not in vm.raw.decode("utf-8", "replace")
+            vm.command("lines apps/ed/long.lua 390 500", "result: (lines 390 to 400 of 400;", "$-- line 390$", "-- line 400$", PROMPT)
+            vm.command("lines apps/ed/main.lua", "result: local a = 4$", PROMPT)
+        step("of a long file read_file gives some lines at a time, of a short one all", lines)
+
+        def hint():
+            vm.command(r"edit apps/ed/long.lua|-- line 77\n-- no such line|x", "nothing was changed", "The first line of 'old' is line 77 of the file", "-- line 78", PROMPT)
+        step("a text that is not found is shown where it may be meant", hint)
+
         print("all %d steps passed" % steps)
     finally:
         vm.proc.kill()

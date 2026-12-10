@@ -60,6 +60,7 @@ def main():
         step("over the same edge again is taken as meant, until a program stays inside", meant)
         step("a quit button that a tap finds is no fault", lambda: tried("quit", FINE))
         step("a ball that falls out and comes back is no fault", lambda: tried("falls", FINE))
+        step("a game made of the ready-made parts (ui, game) passes", lambda: tried("kit", FINE))
         def silent():
             tried("loud", FINE)
             vm.command("/lua print(sound.playing())", "false", PROMPT)

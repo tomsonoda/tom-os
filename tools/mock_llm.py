@@ -156,6 +156,16 @@ def reply_for(req):
             return tool_call("call_k3", "append_file", {"path": "apps/cut/main.lua", "content": "print('sum', total)\n"}), False
         return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
 
+    if user_text.startswith("lines "):
+        # tests/edit_test.py: "lines <path>" or "lines <path> <from> <to>"
+        if tool_results:
+            return {"role": "assistant", "content": "result: " + tool_results[-1]["content"].replace("\n", "$")}, False
+        parts = user_text.split()
+        args = {"path": parts[1]}
+        if len(parts) > 2:
+            args.update({"from": int(parts[2]), "to": int(parts[3])})
+        return tool_call("call_l", "read_file", args), False
+
     if user_text.startswith("edit "):
         # tests/edit_test.py: "edit <path>|<old>|<new>" ("\\n" for a new line)
         if tool_results:
