@@ -181,6 +181,8 @@ Without Wi-Fi, the USB cable does it: there the computer is `10.0.2.2` and the p
 
 The USB port (`usb.rs`) is a DWC3 controller the boot loader leaves powered and stopped; its accesses to memory go through the translation the boot loader set up for it, which lets them through as they are. `make phone-debug` makes an image in which the computer at the other end of the cable can read and write the phone's memory and call its firmware (`debug.rs`, `tools/phone_debug.py`), for writing drivers. Whoever is at the other end of the cable then controls the phone, so it is off in the ordinary image.
 
+**A model on the phone itself.** With a model written to the phone's userdata partition, tom-os writes apps without a server: Qwen4-35B-A3B runs in the kernel with an engine of this repository, at 4 to 5 tokens per second (`/set llm phone`; it is used by itself when a model is found). How it works, what limits it, and which other models (Gemma 4, Qwen 3.8) were looked at: [docs/phone-llm.md](docs/phone-llm.md).
+
 Running the ARM kernel at full speed needs the Android Virtualization Framework, which only some devices offer for custom virtual machines; the kernel supports that kind of machine (`DEVICES=pci` above) but has not been tried there.
 
 ## Running
