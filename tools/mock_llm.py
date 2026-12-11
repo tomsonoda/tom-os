@@ -62,6 +62,9 @@ def reply_for(req):
         return {"role": "assistant", "content": cands[1 if second and len(cands) > 1 else 0]}, False
     last_user = max(i for i, m in enumerate(msgs) if m["role"] == "user")
     user_text = msgs[last_user]["content"]
+    # (an app to start from, which the agent adds to a first request that
+    # names a kind there is one for: said in the answer, and otherwise unread)
+    user_text, _, recipe = user_text.partition("\n\nAn app of this kind that works on this machine")
     tool_results = [m for m in msgs[last_user + 1:] if m["role"] == "tool"]
 
     if user_text == "slow":
@@ -143,9 +146,11 @@ def reply_for(req):
         if len(tool_results) == 1:
             first = tool_results[0]["content"]
             ok = "cut off" in first and "first 3 lines are saved" in first and "total = total + i" in first and "append_file" in first
-            # (the model sees what was saved, not the line that was only begun)
+            # (the conversation keeps the call as it was written, so that
+            # nothing has to be read again; the answer says which line was
+            # only begun and is not in the file)
             saved = json.loads(msgs[-2]["tool_calls"][0]["function"]["arguments"])["content"]
-            ok = ok and saved.endswith("total = total + i\n")
+            ok = ok and saved.endswith("total = total + i\nen") and "only begun (`en`)" in first
             m = tool_call("call_k2", "append_file", {"path": "apps/cut/main.lua", "content": "end\nprint('sum', to"})
             m["_finish"] = "length"
             return m if ok else {"role": "assistant", "content": "UNEXPECTED: " + first + " / " + saved}, False
@@ -193,7 +198,7 @@ def reply_for(req):
         return {"role": "assistant",
                 "content": "UNEXPECTED tool result: " + tool_results[1]["content"]}, False
 
-    return {"role": "assistant", "content": "echo: " + user_text}, False
+    return {"role": "assistant", "content": "echo: " + user_text + (" (with a recipe of %d lines)" % recipe.count("\n") if "ui.button" in recipe else "")}, False
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -389,6 +389,12 @@ fn chat(path: &str, args: &[String]) {
         m.restore(&saved.0);
         m.logits.copy_from_slice(&saved.1);
         let mut sampler = Sampler::new(how, seed);
+        // LLM_THINK_T: the temperature while the model thinks
+        if let Ok(t) = std::env::var("LLM_THINK_T") {
+            let end = tk.encode(b"</think>");
+            assert!(end.len() == 1, "</think> is not one token: {end:?}");
+            sampler.thinking = Some((t.parse().unwrap(), end[0]));
+        }
         let mut out = Vec::new();
         let t0 = Instant::now();
         // LLM_DRAFT: with guesses checked several at a time (the result must be the same)
@@ -421,6 +427,34 @@ fn chat(path: &str, args: &[String]) {
         }
         let text = tk.decode(&out);
         println!("=== {k} {how:?} seed {seed}\n--- raw\n{}", String::from_utf8_lossy(&text));
-        println!("--- reply\n{}", String::from_utf8_lossy(&llm::chat::reply(&text, &req, false)));
+        let cut = !stop(next);
+        println!("--- reply\n{}", String::from_utf8_lossy(&llm::chat::reply(&text, &req, cut)));
+        // LLM_GO_ON: would the conversation go on from here without
+        // reading anything again? (The answer is put back into the
+        // conversation with a tool's answer after it, as the agent does.)
+        if std::env::var("LLM_GO_ON").is_ok() {
+            use json::Json;
+            let reply = json::parse(&llm::chat::reply(&text, &req, cut)).unwrap();
+            let message = reply.get("choices").map(|c| c.items()[0].get("message").unwrap().clone()).unwrap();
+            let mut next_req = req.clone();
+            if let Json::Obj(o) = &mut next_req {
+                for (k, v) in o.iter_mut() {
+                    if let (b"messages", Json::Arr(list)) = (k.as_slice(), v) {
+                        list.push(message.clone());
+                        list.push(Json::Obj(vec![(b"role".to_vec(), Json::Str(b"tool".to_vec())), (b"content".to_vec(), Json::Str(b"done".to_vec()))]));
+                    }
+                }
+            }
+            let text2 = llm::chat::render(&next_req);
+            let ids2 = tk.encode(&text2);
+            let seen_all = [ids.as_slice(), &out].concat();
+            let as_tokens = ids2.starts_with(&seen_all);
+            let gone_on = llm::kept::go_on(&seen_all, ids2.clone(), &text2, |t| tk.decode(t), |t| tk.encode(t));
+            eprintln!(
+                "going on: cut {cut}; the next prompt begins with the seen tokens: {as_tokens}; with their text: {}; new tokens to read: {}",
+                gone_on.is_some(),
+                gone_on.map_or(ids2.len(), |g| g.len() - seen_all.len())
+            );
+        }
     }
 }

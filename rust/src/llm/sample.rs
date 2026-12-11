@@ -28,6 +28,11 @@ impl Sampling {
 
 pub struct Sampler {
     pub how: Sampling,
+    /// While the model thinks (until this token, the end of its thoughts,
+    /// has been written): this temperature in place of `how`'s. Thoughts
+    /// may wander more than the answer.
+    pub thinking: Option<(f32, u32)>,
+    thought: bool,
     state: u64,
 }
 
@@ -50,7 +55,7 @@ pub fn circling(written: &[u32]) -> Option<u32> {
 
 impl Sampler {
     pub fn new(how: Sampling, seed: u64) -> Sampler {
-        Sampler { how, state: seed | 1 }
+        Sampler { how, thinking: None, thought: false, state: seed | 1 }
     }
 
     /// 0..1, by xorshift
@@ -65,7 +70,14 @@ impl Sampler {
 
     /// The next token, given the scores and the tokens written so far.
     pub fn next(&mut self, logits: &[f32], written: &[u32]) -> u32 {
-        let how = self.how;
+        let mut how = self.how;
+        if let Some((temperature, end)) = self.thinking {
+            self.thought = self.thought || written.last() == Some(&end) || written.contains(&end);
+            if !self.thought {
+                how.temperature = temperature;
+                how.top_k = how.top_k.max(20);
+            }
+        }
         let recent = &written[written.len().saturating_sub(how.window)..];
         let penalized = how.presence != 0.0 || how.repeat != 1.0;
         // a text that has gone round in a circle is not continued the

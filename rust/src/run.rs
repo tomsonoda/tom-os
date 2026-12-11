@@ -53,7 +53,13 @@ struct Rehearsal {
     size: (i32, i32),
     /// ms the program has slept
     slept: u64,
+    /// the middles of the buttons the program has shown (ui.button):
+    /// every other tap goes to one of them in turn, so each is pressed
+    targets: [(i32, i32); TARGETS],
+    n_targets: usize,
 }
+
+const TARGETS: usize = 48;
 
 /// Frames a rehearsal runs for.
 const REHEARSAL_FRAMES: u32 = 300;
@@ -220,14 +226,28 @@ pub fn rehearsal_mouse() -> (i32, i32, bool) {
     with_run(|r| {
         let Some(re) = r.rehearsal else { return (0, 0, false) };
         let tap = (re.frames / 6) as i64;
-        let x = (tap * 7919 % 97) as i32 * re.size.0 / 97;
-        let y = (tap * 104729 % 89) as i32 * re.size.1 / 89;
+        let mut x = (tap * 7919 % 97) as i32 * re.size.0 / 97;
+        let mut y = (tap * 104729 % 89) as i32 * re.size.1 / 89;
+        if tap % 2 == 1 && re.n_targets > 0 {
+            (x, y) = re.targets[(tap / 2) as usize % re.n_targets];
+        }
         if re.frames % 6 < 3 {
             TAPPED.with(|t| *t = true);
         }
         (x, y, re.frames % 6 < 3)
     })
     .unwrap_or((0, 0, false))
+}
+
+/// A button the rehearsed program shows, with its middle at (x, y).
+pub fn rehearsal_target(x: i32, y: i32) {
+    with_run(|r| {
+        let Some(re) = r.rehearsal.as_mut() else { return };
+        if re.n_targets < TARGETS && !re.targets[..re.n_targets].contains(&(x, y)) {
+            re.targets[re.n_targets] = (x, y);
+            re.n_targets += 1;
+        }
+    });
 }
 
 /// tomos.sleep in a rehearsal: no waiting, but the clock moves.
@@ -460,7 +480,7 @@ pub fn lua_run(name: &str, code: &[u8], access: Access, interactive: bool, timeo
     let now = cpu::time_ms();
     let deadline = if timeout_ms > 0 { now + timeout_ms } else { 0 };
     let key = NEXT_KEY.with(|k| core::mem::replace(k, *k + 1));
-    let rehearsal = REHEARSE_NEXT.with(|r| r.take()).map(|size| Rehearsal { frames: 0, size, slept: 0 });
+    let rehearsal = REHEARSE_NEXT.with(|r| r.take()).map(|size| Rehearsal { frames: 0, size, slept: 0, targets: [(0, 0); TARGETS], n_targets: 0 });
     RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access, rehearsal, was_down: false, tap: None }));
     sched::set_data(key);
     console::clear_break();

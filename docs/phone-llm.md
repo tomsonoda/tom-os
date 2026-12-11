@@ -72,8 +72,9 @@ phone.
 | Model | Weights read per token (in 4 bits) | On this phone |
 |---|---|---|
 | **Qwen4-35B-A3B (what runs)** | About 1.7 to 2 GB; 15.4 GiB on flash, about 6 GiB in memory | Measured: 4.0 to 4.8 tok/s writing, about 10 tok/s reading |
-| Gemma 4 E4B (4.5B effective) | About 2.5 GB; all of it fits in memory | About as fast (estimate); nothing read from flash; a small model |
-| Gemma 4 26B A4B (4B active) | About 2.3 GB; about 15 GB on flash | As fast or a little slower (estimate); experts read from flash as now |
+| Gemma 4 E4B (4.5B effective) | At most 3.1 GB (from the file's tensors; the output table alone is 0.55 GB); 5.4 GB in all, fits in memory | Slower (estimate); nothing read from flash |
+| Gemma 4 26B A4B (4B active) | About 2.8 GB (1.9 GB always, and 8 of 128 experts); 17 GB on flash | Slower (estimate); experts read from flash as now |
+| Nanbeige4.3-3B | About 4.3 GB: its 22 layers are gone through twice | About half as fast (estimate); about 180 KB kept per token of conversation, 7 times as much |
 | Gemma 4 12B | About 6.7 GB | About 2 tok/s (estimate): too slow |
 | Qwen3.8-Flash-Next (125B, 6B active) | About 3.4 GB | Too large and too slow (below) |
 | Qwen3.8-27B | About 15 GB | Does not fit in memory |
@@ -87,22 +88,63 @@ What came of it:
 
 - **No candidate reads fewer bytes per token than Qwen4-35B-A3B**, so none
   would be faster here.
-- **Quality was mostly a matter of bits, not of the model:** the same
-  request ("make a calculator") gave 88 lines without drawn keys with 2-bit
-  experts, 187 lines with the usual layout with the 2000 most used experts
-  in 4 bits, 226 lines with all in 4 bits (one run each on a Mac).
-- **Gemma 4 E4B and 26B A4B remain worth comparing for quality.** Each
-  would need its own engine (other layers, quantisation and tokenizer). A
-  comparison of the same requests with llama.cpp on a computer is the cheap
-  first step, and has not been made. No figures for code were found for the
-  small Gemma 4 models, and no small Qwen 3.8 model for code.
+- **The first experts in 4 bits mattered; more of them did not** (below):
+  the same request ("make a calculator") gave 88 lines without drawn keys
+  with all experts in 2 bits and 187 lines with the usual layout with the
+  2000 most used in 4 bits (one run each on a Mac).
+- **No other model wrote better apps** when the same requests were given
+  to each (below). Each would also need its own engine (other layers,
+  quantisation and tokenizer). No small Qwen 3.8 model for code was found.
 - A vision part is not what makes the model large: it is a separate file
   and is not on the phone.
 
-Sources: [Gemma 4 model card](https://ai.google.dev/gemma/docs/core/model_card_4),
+Sources: the files measured were bartowski's `google_gemma-4-E4B-it-GGUF`,
+`google_gemma-4-26B-A4B-it-GGUF` and a GGUF of Nanbeige4.3-3B (all Q4_K_M).
+[Gemma 4 model card](https://ai.google.dev/gemma/docs/core/model_card_4),
 [Gemma 4 E4B architecture (Sebastian Raschka)](https://sebastianraschka.com/llm-architecture-gallery/models/gemma-4-e4b/),
 [Qwen3.8-Flash-Next model card](https://huggingface.co/qwen/qwen3.8-flash-next),
 [Qwen3.8-27B announcement](https://www.alibabacloud.com/blog/alibaba-unveils-qwen3-8-27b_603463).
+
+## The same requests, written by each
+
+Six requests ("make a calculator", "make a super mario like game", "make a
+breakout", "make a snake game", "make a tic-tac-toe game for two players",
+and a notepad asked for in Japanese), each with the agent's description
+and tools as they were at commit 3015c19, the first answer only, written
+without chance (the most likely token every time), at most 4096 tokens.
+Qwen4 with tom-os's own engine on a Mac (the same output as the phone's,
+bit for bit, in the phone's configuration), the others with llama.cpp from
+4-bit files (Q4_K_M). The programs were then read with the names of their
+makers hidden and sorted into: works or has small flaws / a central part
+is wrong / broken (does not load, stops with an error, or cannot do its
+task). One program for each cell: small differences mean nothing.
+
+| Model | Works or small flaws | A central part wrong | Broken |
+|---|---|---|---|
+| Qwen4-35B-A3B, 1838 experts in 4 bits (the phone) | 3 | 1 | 2 |
+| the same, 4000 experts in 4 bits | 2 | 3 | 1 |
+| the same, 6000 experts in 4 bits | 2 | 1 | 3 |
+| the same, all 10240 experts in 4 bits | 3 | 0 | 3 |
+| Gemma 4 26B A4B | 3 | 2 | 1 |
+| Gemma 4 E4B | 0 | 1 | 5 |
+
+- **More experts in 4 bits did not help.** All of them in 4 bits would
+  take about 30 GB of flash and cost speed, for the same number of apps
+  that work.
+- **Gemma 4 26B A4B was about as good as Qwen4**, with shorter programs
+  (75 to 125 lines against 107 to 234); **Gemma 4 E4B was not**: other
+  languages' syntax (`[1, 2]` for a table, `a ? b : c`) and functions used
+  before they were defined.
+- **Nanbeige4.3-3B** was given two of the requests (the calculator and the
+  platform game), in 4 and in 8 bits, without and with thinking: all eight
+  programs failed to load (`+=`, `continue`, the description's `[color]`
+  copied into a call), and with thinking it used 8000 tokens before
+  writing anything.
+- **What all of them failed at was a matter of the parts, not of the
+  model:** no notepad could take text, because nothing in the description
+  let an app that draws ask for text; and games began again under the
+  finger that had ended them. `ui.input` and `ui.message` were added for
+  these: the next notepad Qwen4 wrote took text and saved it.
 
 ## Why not all in assembly
 

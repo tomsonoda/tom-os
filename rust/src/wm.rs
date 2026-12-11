@@ -155,7 +155,11 @@ struct Window {
     /// buttons pressed since the app last looked (short clicks)
     mb_latch: i32,
     /// where the left button went down and the app has not asked yet (gfx.tap)
-    taps: Vec<(i32, i32)>,
+    /// (and when: one the app did not ask about for a while is forgotten)
+    taps: Vec<(i32, i32, u64)>,
+    /// every finger on the app, in its own coordinates (a touch screen
+    /// that tells fingers apart)
+    fingers: Vec<(i32, i32)>,
     last_flip: u64,
 }
 
@@ -385,7 +389,9 @@ fn osk_rows(layer: i32) -> [Vec<OskKey>; OSK_ROWS] {
     let (digits, top, middle, bottom) = (run(0x02, 10), run(0x10, 10), run(0x1E, 9), run(0x2C, 7));
     let space = wide("", OskAct::Key(0x39, false), 8);
     let enter = wide("enter", OskAct::Key(0x1C, false), 5);
-    let back = wide("del", OskAct::Key(0x0E, false), 3);
+    // del is at the end of the row of a..l, two rows above enter and not
+    // next to it: a finger that misses del must not send the line
+    let back = wide("del", OskAct::Key(0x0E, false), 2);
     let shift = wide("shift", OskAct::Shift, 3);
     // esc ends most games; the arrows steer them
     let mut arrows = Vec::from([wide("esc", OskAct::Key(0x01, false), 4)]);
@@ -394,20 +400,20 @@ fn osk_rows(layer: i32) -> [Vec<OskKey>; OSK_ROWS] {
     match layer {
         2 => {
             rows[1] = keys("!@#$%^&*()", &digits, &[true]);
-            rows[2] = keys("`~[]{}\\|=+", &[0x29, 0x29, 0x1A, 0x1B, 0x1A, 0x1B, 0x2B, 0x2B, 0x0D, 0x0D], &[false, true, false, false, true, true, false, true, false, true]);
-            rows[3].push(wide("tab", OskAct::Key(0x0F, false), 3));
-            rows[3].extend(keys(";:'\"<>?", &[0x27, 0x27, 0x28, 0x28, 0x33, 0x34, 0x35], &[false, true, false, true, true, true, true]));
-            rows[3].push(back);
+            rows[2] = keys("~[]{}\\|=+", &[0x29, 0x1A, 0x1B, 0x1A, 0x1B, 0x2B, 0x2B, 0x0D, 0x0D], &[true, false, false, true, true, false, true, false, true]);
+            rows[2].push(back);
+            rows[3].push(wide("tab", OskAct::Key(0x0F, false), 4));
+            rows[3].extend(keys("`;:'\"<>?", &[0x29, 0x27, 0x27, 0x28, 0x28, 0x33, 0x34, 0x35], &[false, false, true, false, true, true, true, true]));
             rows[4] = [wide("abc", OskAct::Signs, 3), wide("_", OskAct::Key(0x0C, true), 2), space, wide(",", OskAct::Key(0x33, false), 2), enter].into();
         }
         _ => {
             let up = layer == 1;
             rows[1] = keys(if up { "QWERTYUIOP" } else { "qwertyuiop" }, &top, &[up]);
             rows[2] = keys(if up { "ASDFGHJKL" } else { "asdfghjkl" }, &middle, &[up]);
-            rows[2].push(wide(if up { "_" } else { "-" }, OskAct::Key(0x0C, up), 2));
+            rows[2].push(back);
             rows[3].push(shift);
             rows[3].extend(keys(if up { "ZXCVBNM" } else { "zxcvbnm" }, &bottom, &[up]));
-            rows[3].push(back);
+            rows[3].push(wide(if up { "_" } else { "-" }, OskAct::Key(0x0C, up), 3));
             let (slash, dot) = if up { (wide("?", OskAct::Key(0x35, true), 2), wide(",", OskAct::Key(0x33, false), 2)) } else { (wide("/", OskAct::Key(0x35, false), 2), wide(".", OskAct::Key(0x34, false), 2)) };
             // what Ctrl-C does on a keyboard: stops /send, an app, a question
             let stop = wide("stop", OskAct::Ctrl(SC_C), 3);
@@ -426,6 +432,8 @@ struct Wm {
     osk: bool,
     osk_was: bool,
     volume_was: Option<(usize, usize)>,
+    /// an answer was being written when the screen was last looked at
+    writing_was: bool,
     osk_layer: i32,
     osk_out: Vec<(u8, bool, bool)>,
     /// the releases of the key the finger is on, passed on when it is lifted
@@ -486,6 +494,8 @@ struct Wm {
 
     /// the chat is being dragged: where the pointer was
     chat_drag: Option<i32>,
+    /// the fingers that are down, by the touch screen's numbers for them
+    finger_ids: Vec<u8>,
 
     // full-screen layout: the card view of running apps
     overview: bool,
@@ -511,6 +521,7 @@ static WM: KCell<Wm> = KCell::new(Wm {
     osk: false,
     osk_was: false,
     volume_was: None,
+    writing_was: false,
     osk_layer: 0,
     osk_out: Vec::new(),
     osk_up: Vec::new(),
@@ -552,6 +563,7 @@ static WM: KCell<Wm> = KCell::new(Wm {
     vbehind: None,
     vnext: None,
     chat_drag: None,
+    finger_ids: Vec::new(),
     overview: false,
     ov_sel: 0,
     ov_scroll: 0,
@@ -561,6 +573,9 @@ static WM: KCell<Wm> = KCell::new(Wm {
     ov_return: None,
     ov_pressed: false,
 });
+
+/// How long a press waits for the app to ask about it (ms).
+const STALE_TAP: u64 = 700;
 
 fn now() -> u64 {
     cpu::time_ms()
@@ -708,9 +723,12 @@ impl Wm {
                 OskAct::Key(..) | OskAct::Ctrl(..) | OskAct::Ext(..) => false,
             };
             let lit = self.osk_lit == Some((r, i));
-            let color = if lit { COL_BAR_DIM } else if on { COL_ACCENT } else { 0xFFFFFF };
+            // enter and del are told apart at a glance: one in the accent
+            // colour, the other dark
+            let (enter, del) = (key.act == OskAct::Key(0x1C, false), key.act == OskAct::Key(0x0E, false));
+            let color = if lit { COL_BAR_DIM } else if on || enter { COL_ACCENT } else if del { 0x6B7C80 } else { 0xFFFFFF };
             s.round(x + 2, y + 3, w - 4, OSK_ROW - 6, 6, color);
-            let text = if on || lit { 0xFFFFFF } else { COL_BAR_TEXT };
+            let text = if on || lit || enter || del { 0xFFFFFF } else { COL_BAR_TEXT };
             // (a sign outside ASCII, like an arrow, is two cells wide)
             let cells: i32 = key.label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
             text_at(s, x + (w - cells * CELL_W) / 2, y + (OSK_ROW - CELL_H) / 2, key.label, text);
@@ -974,6 +992,7 @@ impl Wm {
             mb: 0,
             mb_latch: 0,
             taps: Vec::new(),
+            fingers: Vec::new(),
             last_flip: 0,
         });
         self.zorder.push(id);
@@ -1348,6 +1367,7 @@ impl Wm {
     fn draw_overview(&self, s: &mut Surface) {
         let (cw, ch, _, cy) = self.card_geometry();
         s.fill(0, self.area_y(), self.sw, self.area_h(), COL_OVERVIEW);
+        let waiting = crate::agent::busy();
         for (i, w) in self.apps().iter().filter_map(|&id| self.win(id)).enumerate() {
             let i = i as i32;
             let cx = self.card_x(i);
@@ -1363,6 +1383,14 @@ impl Wm {
             let (vx, vy, vw, vh, _) = self.view_rect(w);
             let (sw, ah) = (self.sw.max(1), self.area_h().max(1));
             s.blit_resize(cx + vx * cw / sw, y + (vy - self.area_y()) * ch / ah, vw * cw / sw, vh * ch / ah, &w.front, w.w);
+            if w.owner != 0 && waiting {
+                // an app stands still while an answer is written: said on its card
+                s.veil(cx, y, cw, ch, COL_OVERVIEW);
+                let (a, b) = ("waiting", "tom-os is writing");
+                s.fill(cx, y + ch / 2 - 26, cw, 52, COL_BAR_TEXT);
+                text_at(s, cx + (cw - a.len() as i32 * CELL_W) / 2, y + ch / 2 - 20, a, 0xFFFFFF);
+                text_at(s, cx + (cw - b.len() as i32 * CELL_W) / 2, y + ch / 2 + 2, b, COL_BAR_DIM);
+            }
             if w.owner != 0 {
                 // the mark that closes it, on the card's corner
                 let (mx, my) = (cx + cw - 6, y + 6);
@@ -1468,6 +1496,13 @@ impl Wm {
     fn tick(&mut self) {
         // the volume is shown, or no longer
         let volume = crate::arch::sound::volume_shown();
+        let writing = crate::agent::busy();
+        if writing != self.writing_was {
+            self.writing_was = writing;
+            if self.overview {
+                self.damage(0, self.area_y(), self.sw, self.area_h());
+            }
+        }
         if volume != self.volume_was {
             self.volume_was = volume;
             let sw = self.sw;
@@ -1703,7 +1738,40 @@ impl Wm {
             (w.mx, w.my, w.mb) = (mx, my, buttons);
             w.mb_latch |= pressed;
             if pressed & 1 != 0 && w.taps.len() < 16 {
-                w.taps.push((mx, my));
+                w.taps.push((mx, my, now()));
+            }
+        }
+    }
+
+    /// All the fingers on the screen (number, x, y, whether the pointer
+    /// follows it): the app in front is told of each one that is on it,
+    /// and a finger that comes down beside the pointer's is a press too.
+    fn fingers(&mut self, all: &[(u8, i32, i32, bool)]) {
+        let was = core::mem::replace(&mut self.finger_ids, all.iter().map(|f| f.0).collect());
+        let to_app = self.layout == LAYOUT_FULL && !self.overview && !self.gesture;
+        let (top, bottom) = (self.area_y(), if self.asking().is_some() { self.ask_bottom() } else { self.area_y() + self.area_h() });
+        let Some(f) = self.focused().and_then(|id| self.win(id)).filter(|w| w.canvas) else { return };
+        let (vx, vy, _, _, k) = self.view_rect(f);
+        let id = f.id;
+        let mut on_app = Vec::new();
+        let mut presses = Vec::new();
+        for &(n, x, y, first) in all.iter().filter(|_| to_app) {
+            let (x, y) = (x.min(self.sw - 1).max(0), y.min(self.sh - 1).max(0));
+            if y < top || y >= bottom {
+                continue;
+            }
+            let at = ((x - vx) / k, (y - vy) / k);
+            on_app.push(at);
+            if !first && !was.contains(&n) {
+                presses.push(at);
+            }
+        }
+        if let Some(w) = self.win_mut(id) {
+            w.fingers = on_app;
+            for at in presses {
+                if w.taps.len() < 16 {
+                    w.taps.push((at.0, at.1, now()));
+                }
             }
         }
     }
@@ -2166,7 +2234,11 @@ pub fn app_tap() -> Result<Option<(i32, i32)>, GfxError> {
     WM.with(|wm| {
         let w = app_window(wm)?;
         w.asks_mouse = true;
-        Ok(if w.taps.is_empty() { None } else { Some(w.taps.remove(0)) })
+        // (a press made while the app looked at the pointer in other ways
+        // only, long ago, is not a press on what it shows now)
+        let t = now();
+        w.taps.retain(|tap| t < tap.2 + STALE_TAP);
+        Ok(if w.taps.is_empty() { None } else { Some(w.taps.remove(0)).map(|(x, y, _)| (x, y)) })
     })
 }
 
@@ -2188,6 +2260,53 @@ pub fn app_ask(ask: Option<Ask>) {
         w.ask = ask;
         wm.damage_all();
     });
+}
+
+/// Every finger that is on the app now, where a touch screen tells them
+/// apart; elsewhere the pointer while its button is down (or was, since
+/// the last call).
+pub fn app_touches() -> Result<Vec<(i32, i32)>, GfxError> {
+    WM.with(|wm| {
+        let front = wm.focused();
+        let w = app_window(wm)?;
+        w.asks_mouse = true;
+        let b = w.mb | core::mem::take(&mut w.mb_latch);
+        Ok(if front == Some(w.id) && !w.fingers.is_empty() {
+            w.fingers.clone()
+        } else if b & 1 != 0 {
+            alloc::vec![(w.mx, w.my)]
+        } else {
+            Vec::new()
+        })
+    })
+}
+
+/// The touch screen's fingers: number, x and y (0..65535 on both axes),
+/// and whether the pointer follows it.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn fingers(all: &[(u8, i32, i32, bool)]) {
+    WM.with(|wm| {
+        let px: Vec<_> = all.iter().map(|&(n, x, y, first)| (n, (x as i64 * wm.sw as i64 / 65536) as i32, (y as i64 * wm.sh as i64 / 65536) as i32, first)).collect();
+        wm.fingers(&px);
+    });
+}
+
+/// The same in pixels of the screen.
+pub fn fingers_at(all: &[(u8, i32, i32, bool)]) {
+    if active() && !gfx::asleep() {
+        WM.with(|wm| wm.fingers(all));
+    }
+}
+
+/// The power button: the screen goes to sleep, or wakes. Asleep it is
+/// black and takes no touch; what was running goes on (an answer is
+/// written to its end).
+pub fn screen_button() {
+    let on = !gfx::asleep();
+    gfx::sleep(on);
+    if !on && active() {
+        WM.with(|wm| wm.damage_all());
+    }
 }
 
 /// The app reads keys: it gets the on-screen keyboard.

@@ -535,29 +535,24 @@ fn replace_once(text: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> 
     }
 }
 
-/// The last call of an answer that was cut off: if it writes to a file, its
-/// text ends with the last whole line (the rest was only begun).
-fn keep_whole_lines(call: &mut ToolCall) {
-    if call.name != b"write_file" && call.name != b"append_file" {
-        return;
-    }
-    let Some(args) = json::parse(&call.args) else { return };
-    let (Some(path), Some(content)) = (args.get("path").and_then(Json::as_str), args.get("content").and_then(Json::as_str)) else { return };
-    let whole = content.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
-    let mut out = Vec::new();
-    out.push(b'{');
-    json::field(&mut out, "path", path);
-    out.push(b',');
-    json::field(&mut out, "content", &content[..whole]);
-    out.push(b'}');
-    call.args = out;
+/// Of what a call that was cut off wanted to write: the whole lines (which
+/// the file gets) and the line that was only begun.
+/// (The conversation keeps the call as the model wrote it: what the model
+/// has read stays what it wrote, and nothing is read again.)
+fn whole_lines(content: &[u8]) -> (&[u8], &[u8]) {
+    content.split_at(content.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1))
 }
 
-/// What a tool answers when the call that wrote `content` to a file was cut off.
-fn cut_off(shown: &str, content: &[u8]) -> String {
+/// What a tool answers when the call that wrote `content` to a file was
+/// cut off; `begun`: the line that was not saved.
+fn cut_off(shown: &str, content: &[u8], begun: &[u8]) -> String {
     let lines = content.split(|&c| c == b'\n').filter(|l| !l.is_empty());
+    let begun = match begun {
+        [] => String::new(),
+        b => format!("The line after it was only begun (`{}`) and is not saved: begin with that line, whole.\n", plain_line(b)),
+    };
     format!(
-        "The answer was cut off: it was longer than one answer can be. Its first {} lines are saved in {shown}; the last saved line is:\n{}\nGo on with append_file for {shown}: give only the lines that come after that one, and do not repeat what is saved. Do not start again with write_file.",
+        "The answer was cut off: it was longer than one answer can be. Its first {} lines are saved in {shown}; the last saved line is:\n{}\n{begun}Go on with append_file for {shown}: give only the lines that come after the last saved one, and do not repeat what is saved. Do not start again with write_file.",
         content.iter().filter(|&&c| c == b'\n').count(),
         plain_line(lines.last().unwrap_or(b"")),
     )
@@ -593,6 +588,31 @@ pub fn traced() -> String {
     TRACE.try_with(|t| t.clone()).unwrap_or_default()
 }
 
+/// Apps that work, each of a kind that is asked for often: a small model
+/// changes a program that works far better than it writes one from a
+/// description. `prompts/recipes/index.txt` says which words in a request
+/// choose which (tools/llm_eval.py reads the same files).
+const RECIPES: [(&str, &str); 4] = [
+    ("keys", include_str!("prompts/recipes/keys.lua")),
+    ("board", include_str!("prompts/recipes/board.lua")),
+    ("ball", include_str!("prompts/recipes/ball.lua")),
+    ("list", include_str!("prompts/recipes/list.lua")),
+];
+const RECIPE_INDEX: &str = include_str!("prompts/recipes/index.txt");
+const RECIPE_HEAD: &str = "\n\nAn app of this kind that works on this machine, to start from: keep what fits, and change and add what the request needs.\n```lua\n";
+
+/// The recipe for a request, if its words name a kind there is one for.
+fn recipe(request: &[u8]) -> Option<&'static str> {
+    let request = String::from_utf8_lossy(request).to_lowercase();
+    for line in RECIPE_INDEX.lines() {
+        let Some((name, words)) = line.split_once(':') else { continue };
+        if words.split_whitespace().any(|w| request.contains(w)) {
+            return RECIPES.iter().find(|r| r.0 == name).map(|r| r.1);
+        }
+    }
+    None
+}
+
 /// Runs a tool. `cut`: the answer was cut off in this call.
 fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
     let Some(args) = json::parse(&call.args).filter(Json::is_object) else {
@@ -616,11 +636,12 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
         b"write_file" => match (path, args.get("content").and_then(Json::as_str)) {
             (Some(_), Some(_)) if !may("write", &shown) => denied(),
             (Some(p), Some(content)) => {
+                let (content, begun) = if cut { whole_lines(content) } else { (content, &[][..]) };
                 if fs::write(p, content) {
                     note(&format!("  [write_file] {shown} ({} bytes)", content.len()));
                     let mut said = format!("wrote {} bytes to {shown}", content.len());
                     if cut {
-                        said = cut_off(&shown, content);
+                        said = cut_off(&shown, content, begun);
                     } else {
                         tried(p, &mut said);
                     }
@@ -637,6 +658,7 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
             (Some(p), Some(content)) => match fs::read(p) {
                 None => format!("error: no such file: {shown} (the first part of a file is written with write_file)").into_bytes(),
                 Some(mut text) => {
+                    let (content, begun) = if cut { whole_lines(content) } else { (content, &[][..]) };
                     if !text.is_empty() && !text.ends_with(b"\n") {
                         text.push(b'\n');
                     }
@@ -645,7 +667,7 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
                         note(&format!("  [append_file] {shown} ({} bytes more, {} now)", content.len(), text.len()));
                         let mut said = format!("added {} bytes to {shown}; it is {} bytes now", content.len(), text.len());
                         if cut {
-                            said = cut_off(&shown, &text);
+                            said = cut_off(&shown, &text, begun);
                         } else {
                             tried(p, &mut said);
                         }
@@ -853,7 +875,16 @@ fn show_waiting() {
 
 fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
     let mark = conv.len();
-    conv.push(Message { role: "user", content: Some(user_text.to_vec()), calls: Vec::new(), tool_call_id: None });
+    let mut asked = user_text.to_vec();
+    if mark == 0 || conv.iter().all(|m| m.role != "user") {
+        // (with the first request only: later ones change what is there)
+        if let Some(recipe) = recipe(user_text).filter(|_| wm::active()) {
+            asked.extend_from_slice(RECIPE_HEAD.as_bytes());
+            asked.extend_from_slice(recipe.as_bytes());
+            asked.extend_from_slice(b"```");
+        }
+    }
+    conv.push(Message { role: "user", content: Some(asked), calls: Vec::new(), tool_call_id: None });
     crate::console::clear_break();
 
     for _ in 0..MAX_STEPS {
@@ -874,10 +905,6 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
         };
         if cut {
             note("  [the answer was cut off: it was as long as one may be]");
-            // what a file got is what was whole
-            if let Some(call) = conv.last_mut().and_then(|m| m.calls.last_mut()) {
-                keep_whole_lines(call);
-            }
         }
         let Some(reply) = conv.last() else { return };
         if let Some(text) = reply.content.as_deref().filter(|t| !t.is_empty()) {
@@ -902,6 +929,13 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
 
 /// One request from the user: the model answers, possibly through several
 /// rounds of tool calls.
+static TURN: AtomicBool = AtomicBool::new(false);
+
+/// Whether a request is being answered just now (apps stand still meanwhile).
+pub fn busy() -> bool {
+    TURN.load(Ordering::Relaxed)
+}
+
 pub fn turn(user_text: &[u8]) {
     if !connected() {
         kprint!(
@@ -913,6 +947,8 @@ pub fn turn(user_text: &[u8]) {
     }
     // the conversation leaves the cell for the turn: no borrow is held while waiting
     let mut conv = CONVERSATION.with(core::mem::take);
+    TURN.store(true, Ordering::Relaxed);
     run_turn(&mut conv, user_text);
+    TURN.store(false, Ordering::Relaxed);
     CONVERSATION.with(|c| *c = conv);
 }

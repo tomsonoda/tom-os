@@ -387,6 +387,15 @@ fn command(line: &[u8]) {
             _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
         },
         "/info" => cmd_info(),
+        // (for tests: fingers on the screen at "x,y x,y ...", in pixels;
+        // the first is the one the pointer follows; none lifts them all)
+        "/touch" => {
+            let at = |p: &str| p.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+            let all: Vec<(u8, i32, i32, bool)> = arg.split_whitespace().filter_map(at).enumerate().map(|(n, (x, y))| (n as u8, x, y, n == 0)).collect();
+            crate::wm::fingers_at(&all);
+        }
+        // (for tests: what the power button of a phone does)
+        "/screen" => crate::wm::screen_button(),
         "/wifi" => crate::arch::wifi(arg),
         "/apikey" => crate::apikey::command(arg),
         "/mirror" => crate::mirror::command(arg),

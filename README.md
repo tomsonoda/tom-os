@@ -508,6 +508,7 @@ Ready-made parts (graphical mode; written in Lua, `rust/src/prelude/kit.lua`). T
 - `ui.button(x, y, w, h, text [, color])` draws a button and returns true once when it is pressed; `ui.held(...)` is true while it is held; `ui.label(x, y, w, h, text [, color, scale])` centres text. They are drawn at `gfx.flip`, on top, whenever in the frame they were called.
 - `ui.input(x, y, w, h, text [, hint])` is a box of text the user can change: a tap on it brings the on-screen keyboard and a box with the line over the app (the same line editor as the shell's, Japanese input included), and the new text is returned. It is `tomos.readline(hint, text)`, which now works in apps that draw.
 - `ui.message(text, button)` is a panel with one button for the end of a game; true once, for a new touch.
+- `gfx.touches()` returns every finger on the app as a list of `{x = , y = }` (the phone's touch screen tells ten apart); `ui.button`, `ui.held` and `ui.pad` go by all of them, so two thumbs work on a game pad and chords on a piano. `gfx.mouse()` and the system's own gestures follow the finger that came down first.
 - `ui.pad()` draws a game pad along the bottom (`ui.pad_height` pixels) and returns `{left, right, jump, jumped}`; one finger is enough, and the arrow keys and space do the same.
 - `game.hit(a, b)`: whether two boxes (`x, y, w, h`) overlap. `game.move(o, dx, dy, solids)` moves a box and stops it at what is solid (a list of boxes, or a function of a point), setting `o.on_ground`, `o.hit_head`, `o.hit_wall`.
 

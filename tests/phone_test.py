@@ -44,6 +44,7 @@ TYPE_APP = ('local W, H = gfx.mode("typer") local name, again = "", 0 '
             'local n, changed = ui.input(20, 100, W - 40, 40, name, "name") '
             'if changed then name = n tomos.write_file("typed", name) end '
             'if ui.message("OVER", "AGAIN") then again = again + 1 tomos.write_file("again", again) end '
+            'local t = gfx.touches() if #t > 0 then tomos.write_file("touch", #t .. ":" .. t[1].x .. "," .. t[1].y) end '
             'gfx.flip() end')
 
 
@@ -94,7 +95,8 @@ def main():
 
         def chat():
             vm.send("電卓を作って\n")
-            vm.expect("echo: 電卓を作って")
+            # (a calculator is a kind of app there is a recipe for)
+            vm.expect("echo: 電卓を作って (with a recipe of 6")
             vm.expect(PROMPT)
             time.sleep(0.5)
             scr.grab()
@@ -269,6 +271,20 @@ def main():
             # the panel's button: once for a new touch
             ptr.click(W // 2, STATUS_H + 393)
             wait_file("data/typer/again", "1")
+            # every finger on the app (here: the pointer while its button is down)
+            ptr.move(W // 2, STATUS_H + 300)
+            ptr.button(True)
+            wait_file("data/typer/touch", "1:%d,300" % (W // 2))
+            ptr.button(False)
+            # two fingers (as a touch screen reports them): both are seen,
+            # and the second one coming down is a press where it is
+            vm.command("/touch %d,%d" % (W // 2, STATUS_H + 250), PROMPT)
+            wait_file("data/typer/touch", "1:%d,250" % (W // 2))
+            vm.command("/touch %d,%d 100,%d" % (W // 2, STATUS_H + 250, STATUS_H + 120), PROMPT)
+            scr.wait_pixel(5, box, HOME, "the second finger pressed the field")
+            vm.command("/touch", PROMPT)
+            mon.keys("x", "ret")
+            wait_file("data/typer/typed", "hox")
             mon.keys("alt-q")
             scr.wait_pixel(5, 400, HOME, "home after closing the app")
         step("an app that draws gets a line written by the user (ui.input), and ui.message's button", write)
@@ -281,6 +297,20 @@ def main():
             scr.wait_pixel(5, 400, HOME, "home fills the screen again")
             vm.command("/layout", "layout: full", PROMPT)
         step("/layout switches between full screen and windows", layout)
+
+        def screen():
+            # what the power button does: black, deaf to touch, and back
+            vm.command("/screen", PROMPT)
+            scr.wait_pixel(5, 400, 0x000000, "the screen is black")
+            scr.wait_pixel(300, H - 5, 0x000000, "the home bar too")
+            vm.command("/touch 180,300", PROMPT)
+            vm.command("/touch", PROMPT)
+            time.sleep(0.5)
+            scr.wait_pixel(5, 400, 0x000000, "still black after a touch")
+            vm.command("/screen", PROMPT)
+            scr.wait_pixel(300, H - 5, BAR, "home bar back")
+            scr.wait_pixel(5, 400, HOME, "the home screen back")
+        step("the power button puts the screen to sleep and wakes it (/screen)", screen)
 
         def halt():
             vm.send("/halt\n")

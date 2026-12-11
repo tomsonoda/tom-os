@@ -61,6 +61,12 @@ def main():
         step("a quit button that a tap finds is no fault", lambda: tried("quit", FINE))
         step("a ball that falls out and comes back is no fault", lambda: tried("falls", FINE))
         step("a game made of the ready-made parts (ui, game) passes", lambda: tried("kit", FINE))
+        step("a function used above the line that makes it is found by reading",
+             lambda: tried("later", "does not work yet", "line 6 uses calculate", "only made on line 9"))
+        step("a part of gfx that does not exist is found by reading",
+             lambda: tried("nopart", "does not work yet", "line 8 uses gfx.wait, which does not exist", "gfx has: box, circle"))
+        step("a function nothing calls is found by reading",
+             lambda: tried("unused", "does not work yet", "line 4 makes the function launch_ball, but nothing ever calls it"))
         def silent():
             tried("loud", FINE)
             vm.command("/lua print(sound.playing())", "false", PROMPT)

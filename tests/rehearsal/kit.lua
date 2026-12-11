@@ -33,6 +33,7 @@ while true do
   local px = math.floor(p.x) - cam
   gfx.rect(math.max(0, math.min(W - p.w, px)), math.floor(p.y), p.w, p.h, 0xE03030)
   if ui.button(8, 8, 96, 40, "Score " .. score) then score = 0 end
+  for _, f in ipairs(gfx.touches()) do assert(f.x >= 0 and f.x < W and f.y >= 0 and f.y < H) end
   -- (a text to change, and the panel a game ends with)
   local name, changed = ui.input(112, 8, W - 120, 40, "tom", "name")
   assert(name == "tom" and changed == false)

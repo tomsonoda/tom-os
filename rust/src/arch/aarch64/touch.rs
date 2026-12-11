@@ -575,11 +575,26 @@ struct Touch {
     last: [u8; 10],
     /// the screen's size in pixels
     size: (i32, i32),
-    /// the finger: where it is or was, and whether it is down
+    /// the finger the pointer follows: where it is or was, and whether it
+    /// is down
     at: (i32, i32),
     down: bool,
     read_at: u64,
-    /// when the finger was last reported down
+    /// every finger the controller tells apart: whether it is down, where,
+    /// and when it was last reported
+    fingers: [Finger; FINGERS],
+    /// which of them the pointer follows
+    first: Option<usize>,
+    /// the fingers have changed since `fingers()` was last asked
+    changed: bool,
+}
+
+const FINGERS: usize = 10;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Finger {
+    down: bool,
+    at: (i32, i32),
     seen_at: u64,
 }
 
@@ -626,15 +641,14 @@ impl Touch {
         None
     }
 
-    /// What the controller has to say about the first finger: where it is,
-    /// in pixels, if it is down, None if it was lifted, and Err(0) if
-    /// there is nothing new (the controller reports changes; asked again
-    /// before the next one, it answers with no fingers at all). Err if the
+    /// Takes in what the controller has to say about the fingers: where
+    /// each is, in pixels, and which were lifted. Ok(false) if there is
+    /// nothing new (the controller reports changes; asked again before
+    /// the next one, it answers with no fingers at all). Err if the
     /// controller's answer says nothing either way: 1 if there was none
     /// (or a damaged one), 2 if it is not ready, 3 if it is of a kind not
     /// known here.
-    fn finger(&mut self) -> Result<Option<(i32, i32)>, u8> {
-        let mut lifted = false;
+    fn read_fingers(&mut self, now: u64) -> Result<bool, u8> {
         let mut b = [0u8; TOUCH_BYTES];
         if !self.read(0x01, &mut b) {
             return Err(1);
@@ -649,21 +663,24 @@ impl Touch {
             2 => (4, 8, true),
             _ => return Err(3),
         };
+        let mut any = false;
         for p in b[first..].chunks_exact(each).take(if fine { count } else { 10 }) {
-            if p[2] >> 4 >= 10 {
+            let id = (p[2] >> 4) as usize;
+            if id >= FINGERS {
                 break; // no more fingers
             }
+            any = true;
             if p[0] >> 6 == 1 {
-                lifted = true;
+                self.fingers[id].down = false;
                 continue;
             }
             let (mut x, mut y) = ((p[0] as i32 & 0x0F) << 8 | p[1] as i32, (p[2] as i32 & 0x0F) << 8 | p[3] as i32);
             if fine {
                 (x, y) = ((x << 4 | p[4] as i32 >> 4) / 16, (y << 4 | p[4] as i32 & 0x0F) / 16);
             }
-            return Ok(Some((x, y)));
+            self.fingers[id] = Finger { down: true, at: (x, y), seen_at: now };
         }
-        if lifted { Ok(None) } else { Err(0) }
+        Ok(any)
     }
 }
 
@@ -695,7 +712,7 @@ pub fn start(size: (i32, i32)) -> Option<String> {
             return Some(report);
         }
     };
-    let mut touch = Touch { spi, last: [0; 10], size, at: (0, 0), down: false, read_at: 0, seen_at: 0 };
+    let mut touch = Touch { spi, last: [0; 10], size, at: (0, 0), down: false, read_at: 0, fingers: [Finger::default(); FINGERS], first: None, changed: false };
     // power (the boot loader leaves the controller without), then out of
     // reset, and time to start
     let mut power = String::from("power");
@@ -751,8 +768,11 @@ pub fn start(size: (i32, i32)) -> Option<String> {
     Some(report)
 }
 
-/// The finger's state if it has changed: its place on the screen, each
-/// axis 0..65535, and whether it is down.
+/// The state of the finger the pointer follows, if it has changed: its
+/// place on the screen, each axis 0..65535, and whether it is down. It is
+/// the finger that came down when no other led; when it is lifted, the
+/// pointer is up until a new finger comes down (one that was down
+/// already does not take over: that would look like a new press).
 pub fn poll() -> Option<(i32, i32, bool)> {
     TOUCH.with(|slot| {
         let touch = slot.as_mut()?;
@@ -762,24 +782,51 @@ pub fn poll() -> Option<(i32, i32, bool)> {
             return None;
         }
         touch.read_at = now;
-        let finger = touch.finger();
-        let (at, down) = match finger {
-            Ok(Some(at)) => {
-                touch.seen_at = now;
-                (at, true)
-            }
-            Ok(None) => (touch.at, false),
-            // nothing new: it stays where it is, but not for long (a
-            // finger that is down is reported again and again), in case
-            // its lifting was missed
-            Err(0) => (touch.at, touch.down && now < touch.seen_at + 200),
-            Err(_) => return None,
+        let before = touch.fingers;
+        if touch.read_fingers(now).is_err() {
+            return None;
+        }
+        // a finger that is down is reported again and again: one that is
+        // not was lifted, and its lifting was missed
+        for f in &mut touch.fingers {
+            f.down &= now < f.seen_at + 200;
+        }
+        let same = |a: &Finger, b: &Finger| (a.down, a.at) == (b.down, b.at);
+        touch.changed |= !touch.fingers.iter().zip(&before).all(|(a, b)| same(a, b));
+        if touch.first.is_some_and(|i| !touch.fingers[i].down) {
+            touch.first = None;
+        }
+        if touch.first.is_none() {
+            touch.first = (0..FINGERS).find(|&i| touch.fingers[i].down && !before[i].down);
+        }
+        let (at, down) = match touch.first {
+            Some(i) => (touch.fingers[i].at, true),
+            None => (touch.at, false),
         };
         if (at, down) == (touch.at, touch.down) {
             return None;
         }
         (touch.at, touch.down) = (at, down);
-        let scaled = |v: i32, size: i32| (((v.clamp(0, size - 1) * 2 + 1) << 15) / size.max(1)).min(65535);
         Some((scaled(at.0, touch.size.0), scaled(at.1, touch.size.1), down))
+    })
+}
+
+fn scaled(v: i32, size: i32) -> i32 {
+    (((v.clamp(0, size - 1) * 2 + 1) << 15) / size.max(1)).min(65535)
+}
+
+/// All the fingers that are down, if any of them has changed since this
+/// was asked last: which finger (the controller's number for it), its
+/// place on the screen, each axis 0..65535, and whether the pointer
+/// follows it.
+pub fn fingers() -> Option<alloc::vec::Vec<(u8, i32, i32, bool)>> {
+    TOUCH.with(|slot| {
+        let touch = slot.as_mut()?;
+        if !core::mem::take(&mut touch.changed) {
+            return None;
+        }
+        let size = touch.size;
+        let all = touch.fingers.iter().enumerate().filter(|(_, f)| f.down);
+        Some(all.map(|(i, f)| (i as u8, scaled(f.at.0, size.0), scaled(f.at.1, size.1), touch.first == Some(i))).collect())
     })
 }

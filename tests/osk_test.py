@@ -37,7 +37,7 @@ def key(name):
             return at(row.index(name) * 2 + 1, r)
     if name in "zxcvbnm":
         return at(3 + "zxcvbnm".index(name) * 2 + 1, 3)
-    halves, row = {"shift": (1.5, 3), "back": (18.5, 3), "signs": (1.5, 4), "stop": (4.5, 4), "/": (7, 4),
+    halves, row = {"shift": (1.5, 3), "back": (19, 2), "signs": (1.5, 4), "stop": (4.5, 4), "/": (7, 4),
                    "space": (10.5, 4), ".": (14, 4), "enter": (17.5, 4),
                    "esc": (2, 5), "left": (6, 5), "up": (10, 5), "down": (14, 5), "right": (18, 5)}[name]
     return at(halves, row)

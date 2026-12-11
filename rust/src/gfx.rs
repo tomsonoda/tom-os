@@ -63,6 +63,17 @@ impl Surface {
         }
     }
 
+    /// A veil over a rectangle: every pixel half way to `c`.
+    pub fn veil(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        let Some((x0, y0, x1, y1)) = self.visible(x, y, w, h) else { return };
+        let half = (c >> 1) & 0x7F7F7F;
+        for yy in y0..y1 {
+            for p in self.row(yy, x0, x1) {
+                *p = ((*p >> 1) & 0x7F7F7F) + half;
+            }
+        }
+    }
+
     /// A filled rectangle with rounded corners.
     pub fn round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
         let r = r.min(h / 2).min(w / 2);
@@ -299,6 +310,41 @@ pub fn font_wide(cp: u32) -> Option<&'static [u8; 32]> {
 /// The screen; set by `fb_init` only.
 static SCREEN: KCell<Surface> = KCell::new(Surface::empty());
 
+/// The screen is asleep: black, and nothing is drawn on it.
+static ASLEEP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn asleep() -> bool {
+    ASLEEP.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Puts the screen to sleep (all of it black: a screen whose pixels make
+/// their own light, like a phone's, then uses next to no power) or lets
+/// it be drawn on again; the caller then draws everything anew.
+pub fn sleep(on: bool) {
+    ASLEEP.store(on, core::sync::atomic::Ordering::Relaxed);
+    if !on {
+        return;
+    }
+    let words = display::uncached();
+    SCREEN.with(|fb| {
+        if fb.px.is_null() {
+            return;
+        }
+        for y in 0..fb.h as usize {
+            let out = fb.row(y, 0, fb.w as usize);
+            if words {
+                for o in out.iter_mut() {
+                    // SAFETY: an element of the row
+                    unsafe { core::ptr::write_volatile(o, 0xFF00_0000) };
+                }
+            } else {
+                out.fill(0xFF00_0000);
+            }
+        }
+        display::present(0, 0, fb.w as usize, fb.h as usize);
+    });
+}
+
 /// The screen's size in pixels (0 x 0 before `fb_init`).
 pub fn screen_size() -> (i32, i32) {
     SCREEN.with(|s| (s.w, s.h))
@@ -311,7 +357,7 @@ pub fn show(src: &[u32], sw: usize, (x0, y0, x1, y1): (usize, usize, usize, usiz
     let words = display::uncached();
     SCREEN.with(|fb| {
         let (fw, fh) = (fb.w as usize, fb.h as usize);
-        if fb.px.is_null() || x0 >= x1 || x1 > sw || x1 * scale > fw {
+        if fb.px.is_null() || x0 >= x1 || x1 > sw || x1 * scale > fw || asleep() {
             return;
         }
         for y in y0..y1 {

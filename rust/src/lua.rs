@@ -514,6 +514,24 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         let (x, y, left, right) = wm::app_mouse().map_err(gfx_error)?;
         Ok(vec![Value::Int(x as i64), Value::Int(y as i64), Value::Bool(left), Value::Bool(right)])
     })?;
+    lua.register("gfx.touches", |lua, _| {
+        // every finger on the app: a list of {x = , y = }
+        let all = if run::rehearsing() {
+            let (x, y, down) = run::rehearsal_mouse();
+            if down { vec![(x, y)] } else { Vec::new() }
+        } else {
+            wm::app_touches().map_err(gfx_error)?
+        };
+        let list = lua.create_table()?;
+        for (n, (x, y)) in all.into_iter().enumerate() {
+            let one = lua.create_table()?;
+            let (kx, ky) = (lua.create_string("x")?, lua.create_string("y")?);
+            lua.table_set(one, kx, Value::Int(x as i64))?;
+            lua.table_set(one, ky, Value::Int(y as i64))?;
+            lua.table_set(list, Value::Int(n as i64 + 1), Value::Table(one))?;
+        }
+        Ok(vec![Value::Table(list)])
+    })?;
     lua.register("gfx.tap", |_, _| {
         // the place of a new touch, once: (x, y), or nothing
         // (presses are remembered one by one: none is lost between two
@@ -667,6 +685,12 @@ fn register_sound(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
 
 /// Ready-made parts for apps (`ui`, `game`): see the file.
 const KIT: &str = include_str!("prelude/kit.lua");
+/// Reads a program before it is tried: what cannot work whatever the user
+/// does (a name that is nothing, a part of gfx that does not exist).
+const LINT: &str = include_str!("prelude/lint.lua");
+/// A program that can be read at all (one that cannot is told so by
+/// running it) is looked through; what is found stops the test run.
+const LINT_RUN: &str = "local src = tomos.__source() tomos.__source = nil local found = load(src) and lint(src, _G) lint = nil if found then error(found, 0) end";
 
 fn setup(lua: &mut Lua) -> Result<(), Error> {
     let intr = lua.interrupt_handle();
@@ -702,6 +726,13 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
         lua.register("sound.melody", |_, _| Ok(vec![Value::Int(0)]))?;
         lua.register("sound.playing", |_, _| Ok(vec![Value::Bool(false)]))?;
     }
+    if run::rehearsing() {
+        // (the kit tells where its buttons are, and takes this away again)
+        lua.register("gfx.__target", |lua, a| {
+            run::rehearsal_target(int(lua, a, 0)? as i32, int(lua, a, 1)? as i32);
+            Ok(vec![])
+        })?;
+    }
     lua.exec(PRELUDE, "=prelude")?;
     lua.exec(KIT, "=kit")?;
     let gui = Value::Bool(wm::active());
@@ -725,6 +756,21 @@ fn describe(e: &Error) -> String {
 pub fn exec(name: &str, code: &[u8], mem_limit: usize) -> Result<(), String> {
     let limits = Limits::unmetered().memory(mem_limit).native_depth(200).stack_bytes(400 << 10);
     let mut lua = Lua::new(limits, Libs::ALL | Libs::IO | Libs::REQUIRE | Libs::DEBUG_INFO);
+    if run::rehearsing() {
+        let looked = setup(&mut lua).and_then(|()| {
+            let src = code.to_vec();
+            lua.register("tomos.__source", move |lua, _| Ok(vec![lua.create_string(&src)?]))?;
+            lua.exec(LINT, "=lint")?;
+            lua.exec(LINT_RUN, "=lint").map(|_| ())
+        });
+        return match looked.and_then(|()| lua.exec(code, &format!("@{name}"))) {
+            Ok(_) => Ok(()),
+            // (what the look found is one sentence; where it was found in
+            // the looking is of no use to the writer)
+            Err(Error::Runtime { message, traceback }) if traceback.contains("lint") && !message.contains(name) => Err(message),
+            Err(e) => Err(describe(&e)),
+        };
+    }
     match setup(&mut lua).and_then(|()| lua.exec(code, &format!("@{name}"))) {
         Ok(_) => Ok(()),
         Err(e) => Err(describe(&e)),

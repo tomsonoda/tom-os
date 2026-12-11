@@ -242,6 +242,29 @@ pub fn poll(mix: &mut dyn FnMut(&mut [i16])) {
     }
 }
 
+// ------------------------------------------------------- the power button
+
+/// The power button, newly pressed: the "KPDPWR" input of the PMK8550
+/// (chip 0, register 0x1310, bit 7; volume down is bit 6 of the same).
+/// Looked at every 30 ms.
+pub fn power_pressed() -> bool {
+    static POWER: KCell<Option<(Option<usize>, bool, u64)>> = KCell::new(None);
+    POWER
+        .try_with(|p| {
+            let (channel, held, looked) = p.get_or_insert_with(|| (Keys::new().channels[0], true, 0));
+            let now = cpu::time_ms();
+            if now < *looked + 30 {
+                return false;
+            }
+            *looked = now;
+            let Some(v) = channel.and_then(|c| Keys::read(c, 0x10)) else { return false };
+            let down = v & 0x80 != 0;
+            // (held at the start: the press that switched the phone on)
+            !core::mem::replace(held, down) && down
+        })
+        .unwrap_or(false)
+}
+
 // ----------------------------------------------------- the volume buttons
 
 /// The two buttons, read from the power management chips over their bus

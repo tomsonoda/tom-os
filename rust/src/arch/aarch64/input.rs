@@ -157,9 +157,20 @@ pub fn poll() {
         }
         out
     });
+    if touch::present() && super::audio::power_pressed() {
+        wm::screen_button();
+    }
+    // (a screen that is asleep is still read, so that nothing waits in
+    // it, and what it says is dropped)
+    let awake = !crate::gfx::asleep();
     if let Some((x, y, down)) = touch::poll() {
-        if wm::active() {
+        if wm::active() && awake {
             wm::mouse_abs(x, y, down as i32, 0);
+        }
+    }
+    if let Some(all) = touch::fingers() {
+        if wm::active() && awake {
+            wm::fingers(&all);
         }
     }
     for e in events {

@@ -8,16 +8,32 @@ local function inside(px, py, x, y, w, h)
   return px and px >= x and px < x + w and py >= y and py < y + h
 end
 
+-- Whether a finger is in the box: any of them, where the screen tells
+-- several apart (two thumbs on a game pad).
+local function finger_in(x, y, w, h)
+  for _, f in ipairs(gfx.touches()) do
+    if inside(f.x, f.y, x, y, w, h) then return true end
+  end
+  return false
+end
+
 -- What ui draws is kept until gfx.flip and drawn then, on top of all
 -- else: so it shows whether the app calls ui before or after gfx.clear
 -- and its own drawing.
 local later = {}
 local flip = gfx.flip
+local frame = 0
 function gfx.flip(...)
   for i = 1, #later do later[i]() end
   later = {}
+  frame = frame + 1
   return flip(...)
 end
+
+-- (When a program is tried out of sight, the taps are told where the
+-- buttons are, so that each one is pressed.)
+local target = gfx.__target
+gfx.__target = nil
 
 local function label(x, y, w, h, text, color, scale)
   text = tostring(text or "")
@@ -35,9 +51,8 @@ end
 -- Draws a button and returns true once when it is pressed.
 function ui.button(x, y, w, h, text, color, text_color)
   local tx, ty = gfx.tap()
-  local _, _, down = gfx.mouse()
-  local mx, my = gfx.mouse()
-  local on = down and inside(mx, my, x, y, w, h)
+  local on = finger_in(x, y, w, h)
+  if target then target(x + w // 2, y + h // 2) end
   color = color or 0x3A4A6A
   later[#later + 1] = function()
     gfx.rect(x, y, w, h, on and 0xFFFFFF or color)
@@ -53,8 +68,7 @@ end
 
 -- Draws a button and returns true while a finger is on it.
 function ui.held(x, y, w, h, text, color)
-  local mx, my, down = gfx.mouse()
-  local on = down and inside(mx, my, x, y, w, h)
+  local on = finger_in(x, y, w, h)
   later[#later + 1] = function()
     gfx.rect(x, y, w, h, on and 0xFFFFFF or (color or 0x3A4A6A))
     gfx.box(x, y, w, h, 0x000000)
@@ -110,6 +124,7 @@ end
 -- button is pressed (a new touch: a finger still down from the game
 -- does not count).
 --   if over then if ui.message("GAME OVER  " .. score, "PLAY AGAIN") then reset() end end
+local message_at = -9
 function ui.message(text, button)
   local W, H = gfx.size()
   local w, h = math.min(W - 32, 320), 150
@@ -118,14 +133,28 @@ function ui.message(text, button)
     gfx.rect(x, y, w, h, 0x101820)
     gfx.box(x, y, w, h, 0xFFFFFF)
   end
-  ui.label(x, y + 12, w, 60, text, 0xFFFFFF, (#tostring(text or "") * 16 <= w - 16) and 2 or 1)
-  return ui.button(x + 24, y + h - 64, w - 48, 48, button or "OK", 0x0E9F8E)
+  -- (a text of several lines: each on its own, up to three)
+  local lines = {}
+  for line in (tostring(text or "") .. "\n"):gmatch("(.-)\n") do
+    if line ~= "" and #lines < 3 then lines[#lines + 1] = line end
+  end
+  if #lines == 0 then lines[1] = "" end
+  local each = 60 // #lines
+  for i, line in ipairs(lines) do
+    ui.label(x, y + 12 + (i - 1) * each, w, each, line, 0xFFFFFF, (#lines == 1 and #line * 16 <= w - 16) and 2 or 1)
+  end
+  -- (in the frame the panel comes up, a press is one that was made on
+  -- the game, where the button is now)
+  local new = message_at ~= frame - 1 and message_at ~= frame
+  message_at = frame
+  return ui.button(x + 24, y + h - 64, w - 48, 48, button or "OK", 0x0E9F8E) and not new
 end
 
 -- A game pad along the bottom of the screen: call it once a frame.
 -- Returns a table with left, right, jump (true while held) and jumped
--- (true in the frame the jump begins). One finger is enough: going from
--- an arrow to the jump button keeps the direction while jumping. The
+-- (true in the frame the jump begins). Two thumbs work, one on an arrow
+-- and one on the jump button; one finger is enough too: going from an
+-- arrow to the jump button keeps the direction while jumping. The
 -- arrow keys and the space bar do the same where there is a keyboard.
 -- ui.pad_height is how much of the bottom it takes.
 ui.pad_height = 96

@@ -1,0 +1,4 @@
+keys: calculator calc 電卓 計算機
+board: tic-tac-toe tictactoe tic tac 三目 ○× マルバツ memory card pairs 神経衰弱 puzzle board othello reversi minesweeper 2048 chess
+ball: pong breakout ブロック崩し ball arkanoid ピンポン ホッケー hockey
+list: to-do todo list memo note notepad メモ リスト 日記 diary

@@ -555,6 +555,9 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
     let req = json::parse(request).ok_or("the request is not JSON")?;
     let text = chat::render(&req);
     let ids = e.tok.encode(&text);
+    // (a conversation that goes on from what was read, though its tokens
+    // as a whole are others where the two meet)
+    let ids = kept::go_on(&e.seen, ids.clone(), &text, |t| e.tok.decode(t), |t| e.tok.encode(t)).unwrap_or(ids);
     // a conversation in ASCII alone is answered in ASCII: about half the
     // vocabulary need not be scored (the screen shows nothing else but
     // Japanese, and a conversation with any of that scores everything)
