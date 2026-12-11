@@ -38,6 +38,14 @@ SMALL_APP = ('gfx.mode(320, 200, "small") while true do local x, y, l = gfx.mous
              'if l then tomos.write_file("small", x .. "," .. y) end '
              'gfx.clear(0x000080) gfx.rect(0, 0, 10, 10, 0xFFFF00) gfx.flip() end')
 
+# A field to write in, and a panel with a button (the ready-made parts).
+TYPE_APP = ('local W, H = gfx.mode("typer") local name, again = "", 0 '
+            'while true do gfx.clear(0x205020) '
+            'local n, changed = ui.input(20, 100, W - 40, 40, name, "name") '
+            'if changed then name = n tomos.write_file("typed", name) end '
+            'if ui.message("OVER", "AGAIN") then again = again + 1 tomos.write_file("again", again) end '
+            'gfx.flip() end')
+
 
 def main():
     _, port = mock_llm.start()
@@ -240,6 +248,30 @@ def main():
             time.sleep(0.3)
             vm.command("/ps", "(no apps are running)", PROMPT)
         step("closing an app returns home; flicking a card up closes it", close)
+
+        def write():
+            vm.command('/lua tomos.write_file("apps/typer/main.lua", [[%s]])' % TYPE_APP, PROMPT)
+            vm.command("/run typer", "running", PROMPT)
+            scr.wait_pixel(5, 400, APP_BG, "the app is shown")
+            box = H - BAR_H - 30   # where the line is written, when no keyboard is shown under it
+            scr.grab()
+            assert scr.pixel(5, box) == APP_BG, "no box before the field is touched"
+            ptr.click(100, STATUS_H + 120)
+            scr.wait_pixel(5, box, HOME, "a box for the line, over the app")
+            mon.keys("h", "i", "ret")
+            wait_file("data/typer/typed", "hi")
+            scr.wait_pixel(5, box, APP_BG, "the box goes when the line is written")
+            # the line begins with what the field holds
+            ptr.click(100, STATUS_H + 120)
+            scr.wait_pixel(5, box, HOME, "the box again")
+            mon.keys("backspace", "o", "ret")
+            wait_file("data/typer/typed", "ho")
+            # the panel's button: once for a new touch
+            ptr.click(W // 2, STATUS_H + 393)
+            wait_file("data/typer/again", "1")
+            mon.keys("alt-q")
+            scr.wait_pixel(5, 400, HOME, "home after closing the app")
+        step("an app that draws gets a line written by the user (ui.input), and ui.message's button", write)
 
         def layout():
             vm.command("/layout windows", PROMPT)

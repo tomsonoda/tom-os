@@ -789,6 +789,9 @@ struct Editor {
     back: i32,
     /// the home screen shows the line in its input box
     home: bool,
+    /// an app that draws asked for the line: it is shown in a box over
+    /// the app, with this in it while it is empty
+    over_app: Option<Vec<u8>>,
 }
 
 impl Editor {
@@ -841,6 +844,9 @@ impl Editor {
         if self.home {
             let comp = self.composition();
             home::with(|v| v.set_input(&self.buf, self.cur, &comp, self.converted));
+        }
+        if let Some(hint) = &self.over_app {
+            wm::app_ask(Some(wm::Ask { hint: hint.clone(), text: self.buf.clone(), cursor: self.cur, comp: self.composition(), converted: self.converted }));
         }
     }
 
@@ -1024,11 +1030,23 @@ pub fn read_secret(max: usize) -> Option<Vec<u8>> {
 /// Ctrl-W removes a word, and with `use_history` up/down or Ctrl-P/N walk
 /// the earlier lines.
 pub fn readline(max: usize, use_history: bool) -> Option<Vec<u8>> {
+    readline_from(max, use_history, b"", b"")
+}
+
+/// The same, beginning with `start` in the line. In an app that draws,
+/// the line is written in a box over the app, which shows `hint` while
+/// the line is empty.
+pub fn readline_from(max: usize, use_history: bool, start: &[u8], hint: &[u8]) -> Option<Vec<u8>> {
     let id = current();
     let set_mute = |on: bool| CONSOLE.with(|c| c.tty(id).map(|t| core::mem::replace(&mut t.home_mute, on)));
     let muted = set_mute(true);
     let home = has_home(id);
-    let mut e = Editor { buf: Vec::new(), cur: 0, max, pre: Vec::new(), rom: Vec::new(), cand: Vec::new(), converted: false, back: 0, home };
+    let start = &start[..start.len().min(max)];
+    let over_app = wm::app_draws().then(|| hint.to_vec());
+    let mut e = Editor { buf: start.to_vec(), cur: start.len(), max, pre: Vec::new(), rom: Vec::new(), cand: Vec::new(), converted: false, back: 0, home, over_app };
+    if !e.buf.is_empty() {
+        e.draw(b"");
+    }
     let history_len = HISTORY_LINES.with(|h| h.len());
     let mut hpos = history_len;
     // what was being written when the history was looked at: it comes back
@@ -1185,6 +1203,9 @@ pub fn readline(max: usize, use_history: bool) -> Option<Vec<u8>> {
     }
     if home {
         home::with(|v| v.set_input(b"", 0, b"", false));
+    }
+    if e.over_app.is_some() {
+        wm::app_ask(None);
     }
     result
 }

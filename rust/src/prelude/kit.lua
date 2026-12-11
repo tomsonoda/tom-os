@@ -63,6 +63,65 @@ function ui.held(x, y, w, h, text, color)
   return on and true or false
 end
 
+-- A box of text the user can change. Draws the box with `text` in it
+-- (`hint`, in grey, while it is empty) and returns the text: a tap on
+-- the box brings the keyboard, the user writes (Japanese too) and
+-- presses Enter, and the new text is returned, with true after it.
+--   name = ui.input(10, 10, W - 20, 40, name, "your name")
+function ui.input(x, y, w, h, text, hint)
+  text = tostring(text or "")
+  hint = tostring(hint or "")
+  later[#later + 1] = function()
+    gfx.rect(x, y, w, h, 0xFFFFFF)
+    gfx.box(x, y, w, h, 0x0E9F8E)
+    if text == "" then
+      gfx.text(x + 8, h >= 32 and h < 64 and y + (h - 16) // 2 or y + 6, hint, 0x9AA5A8)
+      return
+    end
+    -- in lines as wide as the box; of a text too long for it, the end
+    local lines, line, tw = {}, {}, 0
+    for _, c in utf8.codes(text) do
+      local cw = c < 128 and 8 or 16
+      if tw + cw > w - 16 then
+        lines[#lines + 1] = table.concat(line)
+        line, tw = {}, 0
+      end
+      line[#line + 1] = utf8.char(c)
+      tw = tw + cw
+    end
+    lines[#lines + 1] = table.concat(line)
+    local fit = math.max(1, (h - 8) // 20)
+    local first = math.max(1, #lines - fit + 1)
+    local ty = (fit == 1 and h >= 32) and y + (h - 16) // 2 or y + 6
+    for i = first, #lines do
+      gfx.text(x + 8, ty + (i - first) * 20, lines[i], 0x000000)
+    end
+  end
+  local tx, ty = gfx.tap()
+  if inside(tx, ty, x, y, w, h) then
+    local new = tomos.readline(hint, text)
+    if new and new ~= text then return new, true end
+  end
+  return text, false
+end
+
+-- What a game shows when it is won or over: a panel in the middle of
+-- the screen with `text` and one button. Returns true once, when the
+-- button is pressed (a new touch: a finger still down from the game
+-- does not count).
+--   if over then if ui.message("GAME OVER  " .. score, "PLAY AGAIN") then reset() end end
+function ui.message(text, button)
+  local W, H = gfx.size()
+  local w, h = math.min(W - 32, 320), 150
+  local x, y = (W - w) // 2, (H - h) // 2
+  later[#later + 1] = function()
+    gfx.rect(x, y, w, h, 0x101820)
+    gfx.box(x, y, w, h, 0xFFFFFF)
+  end
+  ui.label(x, y + 12, w, 60, text, 0xFFFFFF, (#tostring(text or "") * 16 <= w - 16) and 2 or 1)
+  return ui.button(x + 24, y + h - 64, w - 48, 48, button or "OK", 0x0E9F8E)
+end
+
 -- A game pad along the bottom of the screen: call it once a frame.
 -- Returns a table with left, right, jump (true while held) and jumped
 -- (true in the frame the jump begins). One finger is enough: going from

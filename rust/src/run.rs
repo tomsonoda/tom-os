@@ -422,11 +422,11 @@ pub enum Line {
 }
 
 /// A line of input, edited by the user.
-pub fn readline() -> Line {
+pub fn readline(start: &[u8], hint: &[u8]) -> Line {
     if !interactive() {
         return Line::EndOfInput;
     }
-    match console::readline(1023, false) {
+    match console::readline_from(1023, false, start, hint) {
         Some(text) => Line::Text(text),
         None => {
             set_break();

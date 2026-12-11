@@ -33,5 +33,9 @@ while true do
   local px = math.floor(p.x) - cam
   gfx.rect(math.max(0, math.min(W - p.w, px)), math.floor(p.y), p.w, p.h, 0xE03030)
   if ui.button(8, 8, 96, 40, "Score " .. score) then score = 0 end
+  -- (a text to change, and the panel a game ends with)
+  local name, changed = ui.input(112, 8, W - 120, 40, "tom", "name")
+  assert(name == "tom" and changed == false)
+  if frames > 60 and ui.message("GAME OVER  " .. score, "PLAY AGAIN") then frames = 0 end
   gfx.flip()
 end

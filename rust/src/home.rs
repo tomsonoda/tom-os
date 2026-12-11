@@ -488,67 +488,6 @@ impl HomeView {
         }
     }
 
-    fn draw_input(&mut self, s: &mut Surface, col_x: i32, col_w: i32, box_y: i32, box_h: i32, inner_w: i32) {
-        s.round(col_x, box_y, col_w, box_h, 16, C_BOX_LINE);
-        s.round(col_x + 1, box_y + 1, col_w - 2, box_h - 2, 15, C_BOX);
-        let (tx, ty) = (col_x + 18, box_y + 12);
-        if self.input.is_empty() && self.comp.is_empty() {
-            // on a narrow screen only the first part of the hint fits
-            let full = display::INPUT_HINT;
-            let short = full.split("   ").next().unwrap_or(full);
-            let placeholder = if text_w(full.as_bytes()) <= inner_w { full } else { short };
-            s.text(tx, ty + 2, placeholder.as_bytes(), C_MUTED, None, 1);
-            s.fill(tx, ty, 2, 18, C_ACCENT);
-        } else {
-            // the line with the composition (highlighted) and the caret at the cursor
-            let mut all = self.input[..self.cursor].to_vec();
-            let comp_from = all.len();
-            all.extend_from_slice(&self.comp);
-            let caret = all.len();
-            all.extend_from_slice(&self.input[self.cursor..]);
-            // a text longer than the box: its end is shown
-            let hidden = (count_lines(&all, inner_w) - (box_h - 24) / LINE_H).max(0);
-            let clip = (s.cy0, s.cy1);
-            (s.cy0, s.cy1) = (s.cy0.max(box_y + 6), s.cy1.min(box_y + box_h - 6));
-            let (mut pos, mut y) = (0, ty - hidden * LINE_H);
-            let (mut cx, mut cy) = (tx, y);
-            while let Some((start, len)) = next_line(&all, &mut pos, inner_w) {
-                let end = start + len;
-                let (mut x, mut i) = (tx, start);
-                while i < end {
-                    let (cp, used) = utf8_decode(&all[i..end]);
-                    let w = char_w(cp);
-                    if i == caret {
-                        (cx, cy) = (x, y);
-                    }
-                    if i >= comp_from && i < caret {
-                        s.fill(x, y, w, 20, if self.converted { C_CONV } else { C_COMP });
-                    }
-                    s.text(x, y + 2, &all[i..i + used], C_TEXT, None, 1);
-                    x += w;
-                    i += used;
-                }
-                if caret >= end {
-                    (cx, cy) = (x, y); // at or after the end of this line
-                }
-                y += LINE_H;
-            }
-            s.fill(cx, cy, 2, 18, C_ACCENT);
-            (s.cy0, s.cy1) = clip;
-        }
-        // language and send buttons
-        let r = 14;
-        let (sx, sy) = (col_x + col_w - 12 - r, box_y + box_h - 8 - r);
-        self.send = (sx, sy, r);
-        s.circle(sx, sy, r, if self.input.is_empty() { C_SEND_OFF } else { C_ACCENT }, true);
-        s.text(sx - 8, sy - 8, "↑".as_bytes(), WHITE, None, 1);
-        if console::ime_enabled() {
-            s.text(sx - r - 26, sy - 8, "あ".as_bytes(), C_ACCENT, None, 1);
-        } else {
-            s.text(sx - r - 22, sy - 8, b"A", C_MUTED, None, 1);
-        }
-    }
-
     pub fn render(&mut self, s: &mut Surface) {
         self.dirty = false;
         s.fill(0, 0, s.w, s.h, C_BG);
@@ -617,8 +556,88 @@ impl HomeView {
                 s.text((s.w - text_w(more)) / 2, bottom - 25, more, WHITE, None, 1);
             }
         }
-        self.draw_input(s, col_x, col_w, box_y, box_h, inner_w);
+        self.send = draw_line_box(s, (col_x, col_w, box_y, box_h, inner_w), display::INPUT_HINT.as_bytes(), &self.input, self.cursor, &self.comp, self.converted);
     }
+}
+
+/// A box with a line being written in it: the text, the composition at the
+/// cursor (highlighted), and the send and language signs. `hint` shows
+/// while it is empty. Returns the send button's x, y and radius.
+#[allow(clippy::too_many_arguments)]
+fn draw_line_box(s: &mut Surface, (col_x, col_w, box_y, box_h, inner_w): (i32, i32, i32, i32, i32), hint: &[u8], input: &[u8], cursor: usize, comp: &[u8], converted: bool) -> (i32, i32, i32) {
+    s.round(col_x, box_y, col_w, box_h, 16, C_BOX_LINE);
+    s.round(col_x + 1, box_y + 1, col_w - 2, box_h - 2, 15, C_BOX);
+    let (tx, ty) = (col_x + 18, box_y + 12);
+    if input.is_empty() && comp.is_empty() {
+        // on a narrow screen only the first part of the hint fits
+        let full = core::str::from_utf8(hint).unwrap_or("");
+        let short = full.split("   ").next().unwrap_or(full);
+        let placeholder = if text_w(full.as_bytes()) <= inner_w { full } else { short };
+        s.text(tx, ty + 2, placeholder.as_bytes(), C_MUTED, None, 1);
+        s.fill(tx, ty, 2, 18, C_ACCENT);
+    } else {
+        // the line with the composition (highlighted) and the caret at the cursor
+        let mut all = input[..cursor].to_vec();
+        let comp_from = all.len();
+        all.extend_from_slice(comp);
+        let caret = all.len();
+        all.extend_from_slice(&input[cursor..]);
+        // a text longer than the box: its end is shown
+        let hidden = (count_lines(&all, inner_w) - (box_h - 24) / LINE_H).max(0);
+        let clip = (s.cy0, s.cy1);
+        (s.cy0, s.cy1) = (s.cy0.max(box_y + 6), s.cy1.min(box_y + box_h - 6));
+        let (mut pos, mut y) = (0, ty - hidden * LINE_H);
+        let (mut cx, mut cy) = (tx, y);
+        while let Some((start, len)) = next_line(&all, &mut pos, inner_w) {
+            let end = start + len;
+            let (mut x, mut i) = (tx, start);
+            while i < end {
+                let (cp, used) = utf8_decode(&all[i..end]);
+                let w = char_w(cp);
+                if i == caret {
+                    (cx, cy) = (x, y);
+                }
+                if i >= comp_from && i < caret {
+                    s.fill(x, y, w, 20, if converted { C_CONV } else { C_COMP });
+                }
+                s.text(x, y + 2, &all[i..i + used], C_TEXT, None, 1);
+                x += w;
+                i += used;
+            }
+            if caret >= end {
+                (cx, cy) = (x, y); // at or after the end of this line
+            }
+            y += LINE_H;
+        }
+        s.fill(cx, cy, 2, 18, C_ACCENT);
+        (s.cy0, s.cy1) = clip;
+    }
+    // language and send buttons
+    let r = 14;
+    let (sx, sy) = (col_x + col_w - 12 - r, box_y + box_h - 8 - r);
+    s.circle(sx, sy, r, if input.is_empty() { C_SEND_OFF } else { C_ACCENT }, true);
+    s.text(sx - 8, sy - 8, "↑".as_bytes(), WHITE, None, 1);
+    if console::ime_enabled() {
+        s.text(sx - r - 26, sy - 8, "あ".as_bytes(), C_ACCENT, None, 1);
+    } else {
+        s.text(sx - r - 22, sy - 8, b"A", C_MUTED, None, 1);
+    }
+    (sx, sy, r)
+}
+
+/// How high the box of `draw_ask` is for this text.
+pub fn ask_height(w: i32, input: &[u8], comp: &[u8]) -> i32 {
+    let all = [input, comp].concat();
+    let lines = if all.is_empty() { 1 } else { count_lines(&all, w - 24 - 36 - 60).min(4) };
+    lines * LINE_H + 24 + 16
+}
+
+/// The line an app asks for (tomos.readline in an app that draws), in a
+/// box across the screen with its bottom at `bottom`.
+pub fn draw_ask(s: &mut Surface, bottom: i32, hint: &[u8], input: &[u8], cursor: usize, comp: &[u8], converted: bool) {
+    let h = ask_height(s.w, input, comp);
+    s.fill(0, bottom - h, s.w, h, C_BG);
+    draw_line_box(s, (12, s.w - 24, bottom - h + 8, h - 16, s.w - 24 - 36 - 60), hint, input, cursor, comp, converted);
 }
 
 // ---------------------------------------------------------- the one view

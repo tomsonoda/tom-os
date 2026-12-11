@@ -74,7 +74,7 @@ fn color(lua: &Lua, a: &[Value], i: usize, default: u32) -> Result<u32, Error> {
 fn bytes(lua: &Lua, a: &[Value], i: usize) -> Result<Vec<u8>, Error> {
     match a.get(i) {
         Some(v @ Value::Str(_)) => Ok(lua.str_bytes(*v).unwrap_or_default().to_vec()),
-        Some(v @ (Value::Int(_) | Value::Num(_))) => Ok(lua.to_string_lossy(*v).unwrap_or_default().into_bytes()),
+        Some(v @ (Value::Int(_) | Value::Num(_))) => Ok(display(lua, Some(v))),
         other => Err(bad(i, "string", other)),
     }
 }
@@ -85,6 +85,9 @@ fn display(lua: &Lua, v: Option<&Value>) -> Vec<u8> {
         None | Some(Value::Nil) => b"nil".to_vec(),
         Some(Value::Bool(b)) => if *b { b"true".to_vec() } else { b"false".to_vec() },
         Some(v @ Value::Str(_)) => lua.str_bytes(*v).unwrap_or_default().to_vec(),
+        // numbers as Lua writes them: 3, 3.0, 0.5
+        Some(Value::Int(i)) => alloc::format!("{i}").into_bytes(),
+        Some(Value::Num(n)) => alloc::format!("{n:?}").into_bytes(),
         Some(v) => lua.to_string_lossy(*v).map(String::into_bytes).unwrap_or_else(|| v.type_name().as_bytes().to_vec()),
     }
 }
@@ -151,7 +154,7 @@ struct ConsoleIn {
 impl Stream for ConsoleIn {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         if self.pos >= self.line.len() {
-            match run::readline() {
+            match run::readline(b"", b"") {
                 Line::Text(text) => self.line = text,
                 Line::EndOfInput => return Ok(0),
                 Line::Stopped => {
@@ -362,10 +365,14 @@ fn register_tomos(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     })?;
     let i = intr.clone();
     lua.register("tomos.readline", move |lua, a| {
-        if is_given(a, 0) {
-            show(&bytes(lua, a, 0)?);
+        // (in an app that draws, the line is written in a box over the
+        // app: what it is for shows in the box while it is empty)
+        let hint = if is_given(a, 0) { bytes(lua, a, 0)? } else { Vec::new() };
+        let start = if is_given(a, 1) { bytes(lua, a, 1)? } else { Vec::new() };
+        if !wm::app_draws() {
+            show(&hint);
         }
-        match run::readline() {
+        match run::readline(&start, &hint) {
             Line::Stopped => stop(&i),
             Line::EndOfInput => Ok(vec![Value::Nil]),
             Line::Text(text) => Ok(vec![lua.create_string(text)?]),

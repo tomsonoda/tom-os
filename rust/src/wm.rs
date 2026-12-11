@@ -137,6 +137,9 @@ struct Window {
     asks_keys: bool,
     /// it asks where the pointer (a finger) is: it can do without keys
     asks_mouse: bool,
+    /// a line the app's user is writing (tomos.readline in an app that
+    /// draws): shown in a box over the app, with the on-screen keyboard
+    ask: Option<Ask>,
     tty: TtyId,
     /// the thread stopped when the window is closed; 0 = not closable
     owner: ThreadId,
@@ -612,6 +615,17 @@ fn title_fitting(title: &str, width: i32) -> &[u8] {
     &title.as_bytes()[..end]
 }
 
+/// The line being written for an app: what it is for, the text, the
+/// cursor in it, the input method's composition, and whether that is a
+/// conversion.
+pub struct Ask {
+    pub hint: Vec<u8>,
+    pub text: Vec<u8>,
+    pub cursor: usize,
+    pub comp: Vec<u8>,
+    pub converted: bool,
+}
+
 impl Wm {
     fn win(&self, id: Id) -> Option<&Window> {
         self.windows.iter().find(|w| w.id == id)
@@ -630,14 +644,38 @@ impl Wm {
     }
 
     fn area_h(&self) -> i32 {
-        self.sh - STATUS_H - BAR_H - if self.osk_shown() { OSK_H } else { 0 }
+        // (a line asked for is written over the app, which keeps its room)
+        self.sh - STATUS_H - BAR_H - if self.osk_shown() && self.asking().is_none() { OSK_H } else { 0 }
     }
 
     /// Not under an app that draws and goes by the pointer, or never asks
     /// about keys (a game for fingers): it gets the room.
     fn osk_shown(&self) -> bool {
-        let unused = self.focused().and_then(|id| self.win(id)).is_some_and(|w| w.canvas && (w.asks_mouse || !w.asks_keys));
+        let unused = self.focused().and_then(|id| self.win(id)).is_some_and(|w| w.canvas && w.ask.is_none() && (w.asks_mouse || !w.asks_keys));
         self.osk && self.layout == LAYOUT_FULL && !unused
+    }
+
+    /// The line the app in front is asking for.
+    fn asking(&self) -> Option<&Ask> {
+        self.focused().and_then(|id| self.win(id)).filter(|w| w.canvas).and_then(|w| w.ask.as_ref())
+    }
+
+    /// Where the box with that line ends: above the on-screen keyboard,
+    /// or at the bottom of the screen.
+    fn ask_bottom(&self) -> i32 {
+        if self.osk_shown() {
+            self.osk_y()
+        } else if self.layout == LAYOUT_FULL {
+            self.sh - BAR_H
+        } else {
+            self.sh
+        }
+    }
+
+    fn draw_ask(&self, s: &mut Surface) {
+        if let Some(a) = self.asking().filter(|_| !self.overview) {
+            home::draw_ask(s, self.ask_bottom(), &a.hint, &a.text, a.cursor, &a.comp, a.converted);
+        }
     }
 
     fn osk_y(&self) -> i32 {
@@ -926,6 +964,7 @@ impl Wm {
             canvas: false,
             asks_keys: false,
             asks_mouse: false,
+            ask: None,
             tty,
             owner,
             keys: [false; 256],
@@ -1364,6 +1403,7 @@ impl Wm {
         if self.osk_shown() {
             self.draw_osk(s);
         }
+        self.draw_ask(s);
         self.draw_home_bar(s);
     }
 
@@ -1383,6 +1423,7 @@ impl Wm {
                 self.compose_full(s);
             } else {
                 self.compose_windows(s);
+                self.draw_ask(s);
             }
             // no arrow where there is nothing to move it with (a phone)
             let arrow = if crate::arch::input::has_pointer() { &CURSOR[..] } else { &[][..] };
@@ -2127,6 +2168,26 @@ pub fn app_tap() -> Result<Option<(i32, i32)>, GfxError> {
         w.asks_mouse = true;
         Ok(if w.taps.is_empty() { None } else { Some(w.taps.remove(0)) })
     })
+}
+
+/// Whether the calling app draws (a line it asks for is shown by `app_ask`).
+pub fn app_draws() -> bool {
+    active() && WM.with(|wm| app_window(wm).is_ok_and(|w| w.canvas))
+}
+
+/// The line the calling app's user is writing, as it is now; None when
+/// it is written. Presses the app was not told of yet are forgotten then:
+/// they were made while the line was written.
+pub fn app_ask(ask: Option<Ask>) {
+    WM.with(|wm| {
+        let Ok(w) = app_window(wm) else { return };
+        if ask.is_none() {
+            w.taps.clear();
+            w.mb_latch = 0;
+        }
+        w.ask = ask;
+        wm.damage_all();
+    });
 }
 
 /// The app reads keys: it gets the on-screen keyboard.
