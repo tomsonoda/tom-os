@@ -96,6 +96,62 @@ def main():
             vm.command("/info", "graphical (full screen)", "absolute pointer", PROMPT)
         step("the home screen is a chat: bubbles and replies", chat)
 
+        def throw():
+            for i in range(12):
+                vm.send("line %d\n" % i)
+                vm.expect("echo: line %d" % i)
+                vm.expect(PROMPT)
+            time.sleep(0.5)
+
+            def text():
+                scr.grab()
+                # (left of where the pointer is)
+                return b"".join(scr.data[(y * W + 60) * 3:(y * W + 440) * 3] for y in range(60, 500))
+
+            def settled(timeout=6):
+                deadline, last = time.time() + timeout, text()
+                while True:
+                    time.sleep(0.3)
+                    now = text()
+                    if now == last:
+                        return now
+                    assert time.time() < deadline, "the text keeps moving"
+                    last = now
+            rest = settled()
+            # pulled past the newest text: it follows the finger, and goes
+            # back when the finger lets go
+            ptr.move(500, 400)
+            ptr.button(True)
+            for y in range(380, 240, -20):
+                ptr.move(500, y)
+            time.sleep(0.3)
+            assert text() != rest, "the text follows a pull past its end"
+            ptr.button(False)
+            assert settled() == rest, "the text goes back to its end"
+            # thrown: it goes on after the finger has left, then stops
+            ptr.move(500, 200)
+            ptr.button(True)
+            for y in range(260, 520, 60):
+                ptr.move(500, y)
+            ptr.button(False)
+            first = text()
+            time.sleep(0.3)
+            assert text() != first, "thrown text goes on moving"
+            assert settled() != rest, "and stops further back"
+            # a finger that stops first throws nothing
+            ptr.move(500, 300)
+            ptr.button(True)
+            ptr.move(500, 280)
+            time.sleep(0.3)
+            held = text()
+            ptr.button(False)
+            time.sleep(0.3)
+            assert text() == held, "the text stays where a resting finger left it"
+            vm.send("back\n")
+            vm.expect("echo: back")
+            vm.expect(PROMPT)
+        step("the chat can be thrown, slows down, and springs back from its ends", throw)
+
         def run_app():
             vm.command('/lua tomos.write_file("apps/clicker/main.lua", [[%s]])' % CLICK_APP, PROMPT)
             vm.command("/run clicker", "running", PROMPT)

@@ -26,6 +26,17 @@ enum Kind {
 }
 
 const MAX_ENTRIES: usize = 200;
+/// How the text moves under a finger and after it (pixels, milliseconds):
+/// a throw keeps SLOWING of its speed each millisecond and ends below
+/// SLOWEST; a pull PULL pixels past an end moves the text half as far as
+/// the finger; SPRING is how fast the text is drawn back from there; a
+/// finger that rested for PAUSE before it left throws nothing.
+const SLOWING: f32 = 0.998;
+const SLOWEST: f32 = 0.02;
+const FASTEST: f32 = 5.0;
+const PULL: f32 = 120.0;
+const SPRING: f32 = 0.012;
+const PAUSE: u64 = 150;
 const LINE_H: i32 = 20;
 const GAP: i32 = 14;
 const MAX_COL: i32 = 760;
@@ -74,8 +85,17 @@ pub struct HomeView {
     cursor: usize,
     converted: bool,
     /// pixels scrolled back from the newest text
-    scroll: i32,
+    /// (it may pass either end a little while a finger pulls it there or
+    /// a throw carries it: `step` brings it back)
+    scroll: f32,
     max_scroll: i32,
+    /// a finger is on the text
+    held: bool,
+    /// pixels each millisecond the text moves at, of the finger's or its own
+    speed: f32,
+    /// when the finger last moved the text, and when `step` last ran
+    moved_at: u64,
+    stepped_at: u64,
     dirty: bool,
     send: (i32, i32, i32), // x, y, radius of the send button
 }
@@ -254,8 +274,12 @@ impl HomeView {
             comp: Vec::new(),
             cursor: 0,
             converted: false,
-            scroll: 0,
+            scroll: 0.0,
             max_scroll: 0,
+            held: false,
+            speed: 0.0,
+            moved_at: 0,
+            stepped_at: 0,
             dirty: true,
             send: (0, 0, 0),
         }
@@ -276,7 +300,7 @@ impl HomeView {
         }
         self.entries.push_back(Entry { kind, text: Vec::new() });
         self.open = true;
-        self.scroll = 0; // new text: back to the bottom
+        (self.scroll, self.speed) = (0.0, 0.0); // new text: back to the bottom
         &mut self.entries.back_mut().unwrap().text
     }
 
@@ -370,7 +394,78 @@ impl HomeView {
     }
 
     pub fn scroll_by(&mut self, dy: i32) {
-        self.scroll = self.scroll.saturating_add(dy).clamp(0, self.max_scroll);
+        self.scroll = (self.scroll + dy as f32).clamp(0.0, self.max_scroll as f32);
+        self.speed = 0.0;
+        self.dirty = true;
+    }
+
+    /// How far the text is past an end: above 0 past the oldest, below
+    /// past the newest.
+    fn over(&self) -> f32 {
+        let most = self.max_scroll as f32;
+        if self.scroll > most { self.scroll - most } else { self.scroll.min(0.0) }
+    }
+
+    /// A finger came down on the text: what was moving stops under it.
+    pub fn touch(&mut self) {
+        (self.held, self.speed) = (true, 0.0);
+    }
+
+    /// The finger moved `dy` pixels, at `now` (milliseconds): the text goes
+    /// with it, and less and less the further it is pulled past an end.
+    pub fn drag(&mut self, dy: i32, now: u64) {
+        let over = self.over();
+        let pulling = (over > 0.0 && dy > 0) || (over < 0.0 && dy < 0);
+        let by = if pulling { dy as f32 / (1.0 + over.abs() / PULL) } else { dy as f32 };
+        self.scroll += by;
+        // the finger's speed, evened out over its last few movements
+        let dt = now.saturating_sub(self.moved_at).clamp(1, 100) as f32;
+        let fresh = self.held && now.saturating_sub(self.moved_at) < PAUSE;
+        self.speed = if fresh { self.speed * 0.4 + by / dt * 0.6 } else { 0.0 };
+        (self.held, self.moved_at, self.dirty) = (true, now, true);
+    }
+
+    /// The finger left: the text goes on at the speed it had, unless the
+    /// finger had stopped first.
+    pub fn release(&mut self, now: u64) {
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        if now.saturating_sub(self.moved_at) >= PAUSE || self.speed.abs() < SLOWEST * 8.0 {
+            self.speed = 0.0;
+        }
+        self.speed = self.speed.clamp(-FASTEST, FASTEST);
+        self.stepped_at = now;
+    }
+
+    /// Moves the text on its own up to `now`: a throw slows down evenly,
+    /// and past an end the text is drawn back like on a spring.
+    pub fn step(&mut self, now: u64) {
+        let dt = now.saturating_sub(self.stepped_at).min(100);
+        self.stepped_at = now;
+        if self.held || (self.speed == 0.0 && self.over() == 0.0) {
+            return;
+        }
+        for _ in 0..dt {
+            let over = self.over();
+            if over == 0.0 {
+                self.speed *= SLOWING;
+                if self.speed.abs() < SLOWEST {
+                    self.speed = 0.0;
+                    break;
+                }
+            } else {
+                // a spring that does not swing back and forth
+                self.speed -= SPRING * SPRING * over + 2.0 * SPRING * self.speed;
+                if over.abs() < 0.5 && self.speed.abs() < SLOWEST {
+                    self.scroll = if over > 0.0 { self.max_scroll as f32 } else { 0.0 };
+                    self.speed = 0.0;
+                    break;
+                }
+            }
+            self.scroll += self.speed;
+        }
         self.dirty = true;
     }
 
@@ -490,9 +585,10 @@ impl HomeView {
                 total += count_lines(doing, doing_w).max(1) * LINE_H + GAP;
             }
             self.max_scroll = (total - bottom + 16).max(0);
-            self.scroll = self.scroll.min(self.max_scroll);
-            // few messages: start at the top
-            let mut y = (bottom - total + self.scroll).min(16);
+            // few messages: start at the top; past an end, all of it moves
+            let (over, most) = (self.over(), self.max_scroll as f32);
+            let whole = |v: f32| (v + if v < 0.0 { -0.5 } else { 0.5 }) as i32;
+            let mut y = (bottom - total + whole(self.scroll.clamp(0.0, most))).min(16) + whole(over);
             let clip = s.cy1;
             s.cy1 = s.cy1.min(bottom);
             for e in &self.entries {
@@ -514,7 +610,7 @@ impl HomeView {
                 }
             }
             s.cy1 = clip;
-            if self.scroll != 0 {
+            if self.scroll >= 1.0 {
                 // there is newer text below
                 let more = b"v newer messages (scroll down / PageDown)";
                 s.round((s.w - 360) / 2, bottom - 30, 360, 26, 13, C_TEXT);

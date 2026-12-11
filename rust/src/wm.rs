@@ -1091,7 +1091,7 @@ impl Wm {
     }
 
     fn render_home(&mut self, id: Id) {
-        if now() - self.last_home_render < 30 {
+        if now() - self.last_home_render < 16 {
             return;
         }
         let Some(w) = self.win_mut(id) else { return };
@@ -1443,6 +1443,7 @@ impl Wm {
                 continue;
             }
             if self.home_is_chat(id) {
+                home::with(|view| view.step(now()));
                 self.render_home(id);
             } else {
                 self.render_term(id);
@@ -1842,11 +1843,17 @@ impl Wm {
         }
         let in_area = my >= self.area_y() && my < self.area_y() + self.area_h();
         if let Some(tty) = f.filter(|&f| self.home_is_chat(f)).and_then(|f| self.win(f)).map(|w| w.tty) {
-            // dragging moves the text along
+            // dragging moves the text along, and letting go throws it
             if buttons & 1 == 0 {
-                self.chat_drag = None;
-            } else if let Some(last) = self.chat_drag.replace(my).filter(|&last| !click && last != my) {
-                home::with(|view| view.scroll_by(my - last));
+                if self.chat_drag.take().is_some() {
+                    home::with(|view| view.release(now()));
+                }
+            } else {
+                match self.chat_drag.replace(my) {
+                    Some(last) if !click && last != my => _ = home::with(|view| view.drag(my - last, now())),
+                    Some(_) if !click => {}
+                    _ => _ = home::with(|view| view.touch()),
+                }
             }
             if click && in_area {
                 if let Some(typed) = home::with(|view| view.click(mx, my - self.area_y())).flatten() {
