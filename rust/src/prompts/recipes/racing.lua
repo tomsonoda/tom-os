@@ -48,7 +48,7 @@ while true do
       c.at = c.at + c.speed * 0.1
       local ahead = (c.at - dist) % LENGTH
       -- close in front, in the same place across: a crash
-      if ahead < 1.2 and crash == 0 and math.abs(c.lane * 0.5 - x) < 0.35 then
+      if ahead < 1.0 and crash == 0 and math.abs(c.lane * 0.5 - x) < 0.35 then
         crash = 40
         sound.tone(120, 200, "noise")
       end
@@ -63,20 +63,27 @@ while true do
     end
   end
 
+  -- a row of the road from x1 to x2, the part that is on the screen
+  local function span(x1, x2, y, c)
+    x1, x2 = math.max(0, x1), math.min(W, x2)
+    if x2 > x1 then gfx.rect(x1, y, x2 - x1, 2, c) end
+  end
   gfx.clear(0x60A0F0)
   gfx.rect(0, HORIZON, W, VH - HORIZON, 0x308030)
   -- the road, row by row from the horizon down: near rows are wide
-  local shift = 0
+  local shift, rowcx = 0, {}
   for y = VH - 1, HORIZON, -2 do
     local z = (y - HORIZON) / (VH - HORIZON)  -- 1 near, 0 far
     local depth = 1 / (z + 0.05)               -- how far away the row is
     shift = shift + curve_at(dist + depth) * (1 - z) * 2
     local half = math.floor(W * 0.45 * z + 2)
-    local cx = W // 2 + math.floor((shift - x * W * 0.45) * z)
+    -- the bend grows with distance; the car's place across shifts the near rows most
+    local cx = W // 2 + math.floor(shift * 0.5 - x * W * 0.45 * z)
+    rowcx[y] = cx
     local stripe = math.floor(dist + depth) % 2 == 0
-    gfx.rect(cx - half - half // 8, y, half * 2 + half // 4, 2, stripe and 0xE0E0E0 or 0xC03030)
-    gfx.rect(cx - half, y, half * 2, 2, stripe and 0x606060 or 0x686868)
-    if stripe then gfx.rect(cx - 1, y, 3, 2, 0xFFFFFF) end
+    span(cx - half - half // 8, cx + half + half // 8, y, stripe and 0xE0E0E0 or 0xC03030)
+    span(cx - half, cx + half, y, stripe and 0x606060 or 0x686868)
+    if stripe then span(cx - 1, cx + 2, y, 0xFFFFFF) end
   end
   -- the other cars, far ones first, at the size and place of their row
   table.sort(cars, function(a, b) return (a.at - dist) % LENGTH > (b.at - dist) % LENGTH end)
@@ -87,9 +94,10 @@ while true do
       if z > 0 and z <= 1 then
         local y = HORIZON + math.floor(z * (VH - HORIZON))
         local half = W * 0.45 * z
-        local cx = W // 2 + math.floor((c.lane * 0.5 - x) * half)
+        local road = rowcx[y - (y - VH + 1) % 2] or W // 2 -- the middle of the road on that row
+        local cx = road + math.floor((c.lane * 0.5) * half)
         local w = math.max(4, math.floor(60 * z))
-        gfx.rect(cx - w // 2, y - w // 2, w, w // 2, 0x2040C0)
+        if cx - w // 2 >= 0 and cx + w // 2 <= W then gfx.rect(cx - w // 2, y - w // 2, w, w // 2, 0x2040C0) end
       end
     end
   end

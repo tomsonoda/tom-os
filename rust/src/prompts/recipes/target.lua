@@ -5,7 +5,9 @@ local W, H = gfx.mode("Gallery")
 local targets, round, hits, shots, need, timer, score, state, flash
 
 local function new_round()
-  targets, hits, shots, need, timer, flash = {}, 0, 12, 6 + round, 0, nil
+  -- (more hits are needed each round, with some shots to spare)
+  need = math.min(6 + round, 12)
+  targets, hits, shots, timer, flash = {}, 0, need + 4, 0, nil
 end
 
 local function reset()
@@ -21,7 +23,8 @@ while true do
     -- a new target now and then, from the left or the right, on a curve
     if #targets < 3 and timer % math.max(20, 70 - round * 8) == 0 then
       local from = math.random(2) == 1 and -30 or W + 30
-      targets[#targets + 1] = { x = from, y = math.random(80, H // 2), vx = (from < 0 and 1 or -1) * (1.5 + round * 0.4), t = 0, r = 18 }
+      local y = math.random(100, H // 2)
+      targets[#targets + 1] = { x = from, y = y, y0 = y, vx = (from < 0 and 1 or -1) * (1.5 + round * 0.4), t = 0, r = 18 }
     end
     if tx and shots > 0 then
       shots = shots - 1
@@ -41,14 +44,14 @@ while true do
       local t = targets[i]
       t.t = t.t + 1
       t.x = t.x + t.vx
-      t.y = t.y + math.sin(t.t / 12) * 2
+      t.y = t.y0 + math.sin(t.t / 12) * 24 -- up and down about its line
       if t.x < -40 or t.x > W + 40 then table.remove(targets, i) end
     end
     if hits >= need then
       round = round + 1
       sound.melody("C5:100 E5:100 G5:200")
       new_round()
-    elseif shots == 0 and #targets == 0 or shots == 0 and hits < need and timer % 120 == 0 then
+    elseif shots == 0 then
       state = "over"
       sound.melody("E4:150 C4:150 A3:300")
     end

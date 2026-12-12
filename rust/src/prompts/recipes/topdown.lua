@@ -1,4 +1,5 @@
--- An action game seen from above: the hero walks in eight directions
+-- An action game seen from above: the hero walks in four directions (eight
+-- with two fingers on two arrows)
 -- through a world of rooms, one screen each; leaving a room at an edge
 -- shows the next one. Enemies wander, a sword hits what is in front, and
 -- hearts are the life. For one large scrolling map instead of rooms,
@@ -36,13 +37,22 @@ local function build_room()
     end
   end
   for _ = 1, 2 + (rx + ry) // 2 do
-    enemies[#enemies + 1] = { x = math.random(2 * T, RW - 3 * T), y = math.random(2 * T, RH - 3 * T), w = 20, h = 20, dx = 1, dy = 0, turn = 0, hp = 2 }
+    -- a place that is not in a rock, nor near the middle (where the hero may stand)
+    local e
+    repeat
+      e = { x = math.random(2 * T, RW - 3 * T), y = math.random(2 * T, RH - 3 * T), w = 20, h = 20, dx = 1, dy = 0, turn = 0, hp = 2 }
+      local free = math.abs(e.x - RW // 2) > 3 * T or math.abs(e.y - RH // 2) > 3 * T
+      for _, w in ipairs(walls) do
+        if game.hit(e, w) then free = false end
+      end
+    until free
+    enemies[#enemies + 1] = e
   end
 end
 
 local function reset()
   rx, ry = 2, 2
-  hero = { x = RW // 2 - 10, y = RH // 2 - 10, w = 20, h = 20, fx = 0, fy = 1, hearts = 5, safe = 0 }
+  hero = { x = RW // 2 - 10, y = RH // 2 - 10, w = 20, h = 20, fx = 0, fy = 1, hearts = 5, safe = 60 }
   -- a key lies in each corner room: all four win the game
   keys = { ["1,1"] = true, ["3,1"] = true, ["1,3"] = true, ["3,3"] = true }
   got, state, swing = 0, "play", 0
@@ -93,7 +103,7 @@ while true do
       e.y = math.max(T, math.min(RH - T - e.h, e.y))
       if swing == 11 and game.hit(sword(), e) then
         e.hp = e.hp - 1
-        e.x, e.y = e.x + hero.fx * 16, e.y + hero.fy * 16
+        game.move(e, hero.fx * 16, hero.fy * 16, walls) -- knocked back, but not into a rock
         sound.tone(250, 60, "noise")
         if e.hp <= 0 then table.remove(enemies, i) end
       elseif hero.safe == 0 and game.hit(hero, e) then

@@ -78,7 +78,10 @@ local function near(a, b) return math.abs(a.x - b.x) + math.abs(a.y - b.y) == 1 
 
 -- the computer: each unit walks towards the nearest enemy and attacks if it can
 local function enemy_turn()
-  for _, u in ipairs(units) do
+  -- (a list of its own: a unit that falls is taken out of units meanwhile)
+  local reds = {}
+  for _, u in ipairs(units) do if u.side == 2 then reds[#reds + 1] = u end end
+  for _, u in ipairs(reds) do
     if u.side == 2 and u.hp > 0 then
       local target, far = nil, 99
       for _, o in ipairs(units) do
@@ -99,7 +102,7 @@ local function enemy_turn()
       if target and near(u, target) then attack(u, target) end
     end
   end
-  for _, u in ipairs(units) do u.done = false end
+  for _, u in ipairs(units) do u.done, u.moved = false, false end
   if count(1) == 0 then state = "lost" end
 end
 
@@ -112,19 +115,20 @@ while true do
     if tx >= OX and gx < COLS and ty >= OY and gy < ROWS then
       local u = unit_at(gx, gy)
       if u and u.side == 1 and not u.done then
-        chosen, reach = u, reachable(u)
+        -- a unit that has moved can still attack, but not move again
+        chosen, reach = u, (not u.moved) and reachable(u) or {}
         sound.tone(660, 20)
       elseif chosen and u and u.side == 2 and near(chosen, u) then
         attack(chosen, u)
         chosen, reach = nil, nil
         if count(2) == 0 then state = "won" sound.melody("C5:100 E5:100 G5:200 C6:300") end
-      elseif chosen and reach[gy * COLS + gx] then
-        chosen.x, chosen.y = gx, gy
+      elseif chosen and reach and reach[gy * COLS + gx] then
+        chosen.x, chosen.y, chosen.moved = gx, gy, true
         reach = nil
         -- after moving, an enemy next to it can still be attacked; otherwise it is done
         local any = false
         for _, o in ipairs(units) do if o.side == 2 and near(chosen, o) then any = true end end
-        if not any then chosen.done, chosen = true, nil end
+        if any then msg = "Tap a red unit to attack" else chosen.done, chosen = true, nil end
       else
         chosen, reach = nil, nil
       end

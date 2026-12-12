@@ -592,7 +592,7 @@ pub fn traced() -> String {
 /// changes a program that works far better than it writes one from a
 /// description. `prompts/recipes/index.txt` says which words in a request
 /// choose which (tools/llm_eval.py reads the same files).
-const RECIPES: [(&str, &str); 26] = [
+const RECIPES: [(&str, &str); 27] = [
     ("keys", include_str!("prompts/recipes/keys.lua")),
     ("breakout", include_str!("prompts/recipes/breakout.lua")),
     ("pinball", include_str!("prompts/recipes/pinball.lua")),
@@ -612,6 +612,7 @@ const RECIPES: [(&str, &str); 26] = [
     ("platform", include_str!("prompts/recipes/platform.lua")),
     ("topdown", include_str!("prompts/recipes/topdown.lua")),
     ("ladders", include_str!("prompts/recipes/ladders.lua")),
+    ("piano", include_str!("prompts/recipes/piano.lua")),
     ("rhythm", include_str!("prompts/recipes/rhythm.lua")),
     ("batting", include_str!("prompts/recipes/batting.lua")),
     ("shop", include_str!("prompts/recipes/shop.lua")),

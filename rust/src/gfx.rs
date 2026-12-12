@@ -225,6 +225,27 @@ impl Surface {
     }
 
     /// Draws an image stretched to dw x dh with nearest-neighbour sampling.
+    /// Like blit_resize, but turned a quarter: the top of `src` goes to the
+    /// right of the rectangle, its left side to the top (a picture made to
+    /// be seen with the phone held sideways, its top edge to the left).
+    pub fn blit_turned(&mut self, dx: i32, dy: i32, dw: i32, dh: i32, src: &[u32], sw: i32) {
+        if dw <= 0 || dh <= 0 || sw <= 0 {
+            return;
+        }
+        let sh = (src.len() / sw as usize) as i64;
+        if sh == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.visible(dx, dy, dw, dh) else { return };
+        for y in y0..y1 {
+            let sx = ((y as i64 - dy as i64) * sw as i64 / dh as i64) as usize;
+            for (i, p) in self.row(y, x0, x1).iter_mut().enumerate() {
+                let sy = sh - 1 - (x0 as i64 + i as i64 - dx as i64) * sh / dw as i64;
+                *p = src[sy as usize * sw as usize + sx];
+            }
+        }
+    }
+
     pub fn blit_resize(&mut self, dx: i32, dy: i32, dw: i32, dh: i32, src: &[u32], sw: i32) {
         if dw <= 0 || dh <= 0 || sw <= 0 {
             return;

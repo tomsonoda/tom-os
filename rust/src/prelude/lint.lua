@@ -13,7 +13,7 @@ for w in ("and break do else elseif end false for function goto if in local nil 
 end
 -- the tables whose parts are checked
 local PARTS = { gfx = true, ui = true, game = true, tomos = true, sound = true, math = true, string = true, table = true, utf8 = true, os = true }
-local WAVES = { square = true, sine = true, triangle = true, saw = true, noise = true }
+local WAVES = { square = true, sine = true, triangle = true, saw = true, noise = true, piano = true }
 
 -- The program as a list of tokens {kind, text, line}: kind is "name",
 -- "key" (a keyword), "str", "num" or "op".
@@ -226,7 +226,7 @@ function lint(src, env)
         if is(j, "op", "(") then depth = depth + 1
         elseif is(j, "op", ")") then depth = depth - 1
         elseif depth == 1 and t[j][1] == "str" and not WAVES[t[j][2]] and (is(j - 1, "op", ",") and (is(j + 1, "op", ",") or is(j + 1, "op", ")"))) and not t[j][2]:match("^[A-G][#b]?%d$") then
-          return ("line %d: sound.%s has no wave '%s'. The waves are 'square', 'sine', 'triangle', 'saw' and 'noise'."):format(t[j][3], t[i + 2][2], t[j][2])
+          return ("line %d: sound.%s has no wave '%s'. The waves are 'square', 'sine', 'triangle', 'saw', 'noise' and 'piano'."):format(t[j][3], t[i + 2][2], t[j][2])
         end
         j = j + 1
       end

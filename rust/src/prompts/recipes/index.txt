@@ -17,6 +17,7 @@ brawler: brawler beat_'em_up beat-'em-up ベルトスクロール 喧嘩 くに�
 platform: mario マリオ platform 横スクロール jump ジャンプ side-scrolling side_scrolling metroid ロックマン megaman rockman
 topdown: zelda ゼルダ action_adventure 見下ろし action_rpg アクションrpg top-down topdown
 ladders: ladder はしご ハシゴ donkey_kong ドンキーコング lode_runner ロードランナー
+piano: piano ピアノ 鍵盤 keyboard_instrument organ オルガン synthesizer シンセ 楽器 instrument xylophone 木琴
 rhythm: rhythm リズム 音ゲー music_game 太鼓 dance_game ダンス
 batting: baseball 野球 batting バッティング sports スポーツ soccer サッカー tennis テニス golf ゴルフ basketball バスケ
 shop: management 経営 shop_game お店 tycoon 育成 lemonade

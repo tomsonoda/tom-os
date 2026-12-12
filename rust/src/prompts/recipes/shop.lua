@@ -21,11 +21,13 @@ local function open_shop()
   money = money + sold * price
   stock = 0 -- what is left goes bad over night
   history[#history + 1] = sold * price
-  report = string.format("Day %d (%s): sold %d of %d wanted, +%d", day, weather[1], sold, math.max(0, want), sold * price)
+  report = string.format("Day %d (%s): sold %d of %d, +%d", day, weather[1], sold, math.max(0, want), sold * price)
   sound.tone(sold > 0 and 880 or 220, 80)
   day = day + 1
   if money >= GOAL then state = "won" sound.melody("C5:100 E5:100 G5:100 C6:300")
-  elseif day > DAYS or money < 2 then state = "lost" sound.melody("E4:150 C4:300")
+  elseif day > DAYS or money < 20 then -- (less than 10 cups cost: nothing more can be done)
+    state, report = "lost", day > DAYS and ("Day " .. DAYS .. " is over: " .. money) or ("Out of money: " .. money)
+    sound.melody("E4:150 C4:300")
   else weather = WEATHER[math.random(3)] end
 end
 
@@ -63,6 +65,6 @@ while true do
     if ui.button(16, y + 140, W - 32, 64, "OPEN THE SHOP", 0x0E9F8E) then open_shop() end
   end
   if state == "won" and ui.message("You reached " .. GOAL .. " on day " .. (day - 1) .. "!", "PLAY AGAIN") then reset() end
-  if state == "lost" and ui.message("Day " .. DAYS .. " is over: " .. money, "TRY AGAIN") then reset() end
+  if state == "lost" and ui.message(report, "TRY AGAIN") then reset() end
   gfx.flip()
 end

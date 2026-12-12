@@ -57,7 +57,7 @@ end
 load(1)
 while true do
   gfx.clear(0x202020)
-  local s, x, y = 64, W // 2 - 96, H - 220
+  local s, x, y = 64, W // 2 - 96, H - 64 - 3 * 64 - 8 -- the arrows end above UNDO
   if state == "play" then
     if ui.button(x + s, y, s, s, "^") then go(0, -1) end
     if ui.button(x, y + s, s, s, "<") then go(-1, 0) end

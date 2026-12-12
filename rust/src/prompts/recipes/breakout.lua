@@ -50,7 +50,7 @@ while true do
       if ball.vy > 0 and game.hit(ball, paddle) then
         -- where it hits the paddle decides the angle
         local where = (ball.x + 5 - paddle.x - paddle.w / 2) / (paddle.w / 2)
-        ball.vx, ball.vy = where * 5, -math.abs(ball.vy)
+        ball.vx, ball.vy = where * 5 + (where >= 0 and 0.5 or -0.5), -math.abs(ball.vy) -- never straight up
         sound.tone(660, 30)
       end
       for i = #bricks, 1, -1 do
@@ -84,7 +84,7 @@ while true do
   gfx.rect(paddle.x, paddle.y, paddle.w, paddle.h, 0xFFFFFF)
   if state == "play" then gfx.rect(math.floor(ball.x), math.floor(ball.y), ball.w, ball.h, 0xFFFFFF) end
   gfx.text(8, 10, "SCORE " .. score .. "  LIVES " .. lives .. "  LEVEL " .. level, 0xFFFFFF)
-  if ball.stuck and state == "play" then gfx.text(W // 2 - 60, H // 2, "TAP TO SERVE", 0xFFFF80) end
+  if ball.stuck and state == "play" then gfx.text(W // 2 - 48, H // 2, "TAP TO SERVE", 0xFFFF80) end
   if state == "over" and ui.message("GAME OVER  " .. score, "PLAY AGAIN") then reset() end
   gfx.flip()
 end

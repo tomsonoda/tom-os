@@ -9,7 +9,12 @@ local bumpers = {
   { x = W * 0.3, y = H * 0.25, r = 22 }, { x = W * 0.7, y = H * 0.25, r = 22 },
   { x = W * 0.5, y = H * 0.4, r = 26 }, { x = W * 0.25, y = H * 0.55, r = 16 }, { x = W * 0.75, y = H * 0.55, r = 16 },
 }
-local FL = { { x = W * 0.18, y = BOTTOM - 90, len = W * 0.3, side = 1 }, { x = W * 0.82, y = BOTTOM - 90, len = W * 0.3, side = -1 } }
+-- a flipper turns about its pivot (x, y): angle a goes from DOWN (at rest)
+-- to UP (held), quickly up and slower down; a flipper that is turning up
+-- strikes the ball, harder the nearer its tip
+local DOWN, UP = 0.5, -0.45
+local FL = { { x = W * 0.18, y = BOTTOM - 90, len = W * 0.3, side = 1, a = DOWN }, { x = W * 0.82, y = BOTTOM - 90, len = W * 0.3, side = -1, a = DOWN } }
+local STEPS = 4 -- small steps a frame: a fast ball or flipper does not pass through things
 local ball, score, balls, state
 
 local function launch()
@@ -21,7 +26,8 @@ local function reset()
   launch()
 end
 
--- bounce the ball off a line segment (a flipper or a slope); `push` is an extra kick
+-- bounce the ball off a line segment (a flipper or a slope); `push(t)` is an
+-- extra kick, t being where it hits (0 at the start of the segment, 1 at its end)
 local function segment(x1, y1, x2, y2, push)
   local dx, dy = x2 - x1, y2 - y1
   local t = math.max(0, math.min(1, ((ball.x - x1) * dx + (ball.y - y1) * dy) / (dx * dx + dy * dy)))
@@ -35,7 +41,10 @@ local function segment(x1, y1, x2, y2, push)
     if v < 0 then
       ball.vx, ball.vy = ball.vx - 1.8 * v * nx, ball.vy - 1.8 * v * ny
     end
-    if push then ball.vx, ball.vy = ball.vx + nx * push, ball.vy + ny * push end
+    if push then
+      local p = push(t)
+      ball.vx, ball.vy = ball.vx + nx * p, ball.vy + ny * p
+    end
   end
 end
 
@@ -45,9 +54,9 @@ while true do
   local held = { false, false }
   for _, f in ipairs(gfx.touches()) do held[f.x < W // 2 and 1 or 2] = true end
   if state == "play" then
-    for _ = 1, 2 do -- two small steps a frame: a fast ball does not pass through things
-      ball.vy = ball.vy + 0.12
-      ball.x, ball.y = ball.x + ball.vx / 2, ball.y + ball.vy / 2
+    for _ = 1, STEPS do
+      ball.vy = ball.vy + 0.24 / STEPS
+      ball.x, ball.y = ball.x + ball.vx / STEPS, ball.y + ball.vy / STEPS
       if ball.x < ball.r then ball.x, ball.vx = ball.r, math.abs(ball.vx) * 0.9 end
       if ball.x > W - ball.r then ball.x, ball.vx = W - ball.r, -math.abs(ball.vx) * 0.9 end
       if ball.y < ball.r + 30 then ball.y, ball.vy = ball.r + 30, math.abs(ball.vy) * 0.9 end
@@ -66,10 +75,11 @@ while true do
       segment(0, BOTTOM - 160, FL[1].x, FL[1].y)
       segment(W, BOTTOM - 160, FL[2].x, FL[2].y)
       for i, f in ipairs(FL) do
-        local up = held[i]
-        local ex, ey = f.x + f.side * f.len * 0.95, f.y + (up and -f.len * 0.35 or f.len * 0.45)
-        segment(f.x, f.y, ex, ey, up and 0.9 or nil)
-        f.ex, f.ey = ex, ey
+        local was = f.a
+        if held[i] then f.a = math.max(UP, f.a - 0.28 / STEPS) else f.a = math.min(DOWN, f.a + 0.12 / STEPS) end
+        local rising = f.a < was
+        f.ex, f.ey = f.x + f.side * f.len * math.cos(f.a), f.y + f.len * math.sin(f.a)
+        segment(f.x, f.y, f.ex, f.ey, rising and function(t) return 1 + 3 * t end or nil)
       end
     end
     for _, b in ipairs(bumpers) do b.lit = math.max(0, (b.lit or 0) - 1) end

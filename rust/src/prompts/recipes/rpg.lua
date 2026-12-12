@@ -41,7 +41,7 @@ local hero, moving, mode, text, enemy, won
 local function reset()
   hero = { x = 2, y = 2, px = 2 * T, py = 2 * T, hp = 30, max = 30, level = 1, exp = 0, dx = 0, dy = 1 }
   moving, mode, text, enemy, won = false, "walk", nil, nil, false
-  things[3].gone = false
+  for _, t in ipairs(things) do t.gone = false end
 end
 
 local function thing_at(tx, ty)
@@ -78,7 +78,7 @@ local function walk(dx, dy, a)
     local t = thing_at(hero.x + hero.dx, hero.y + hero.dy)
     if t then
       mode, text = "talk", t.say
-      if t.heal then hero.hp = hero.max end
+      if t.heal then hero.hp, t.gone = hero.max, true end -- (an open chest is empty)
       if t.boss then start_battle("Dragon", 40, 7, true) end
     end
   elseif dx ~= 0 or dy ~= 0 then
@@ -150,7 +150,7 @@ end
 reset()
 while true do
   gfx.clear(0x000000)
-  if mode == "walk" then
+  if mode == "walk" and not won then
     walk(controls())
   elseif mode == "talk" then
     if ui.button(W - 104, H - PAD + 50, 88, 88, "OK", 0x8A3A3A) then mode, text = "walk", nil end

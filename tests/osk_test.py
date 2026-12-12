@@ -7,6 +7,7 @@ pointer, type into the shell: letters, a capital, a sign, Enter.
     make ARCH=aarch64 && TOMOS_ARCH=aarch64 python3 tests/osk_test.py
 """
 import os
+import re
 import sys
 import tempfile
 import time
@@ -22,6 +23,7 @@ PROMPT = boot_test.PROMPT
 # phone-sized where the machine's display can be that narrow
 W, H = (360, 800) if os.environ.get("TOMOS_ARCH") == "aarch64" else (800, 600)
 BAR_H, ROW, ROWS = 28, 40, 6
+STATUS_H = 24
 TOP = H - BAR_H - (ROWS * ROW + 8) + 4   # of the first row of keys
 WHITE, PANEL, MARK = 0xFFFFFF, 0xDDE8E6, 0x1E2B2E
 LETTERS = ["1234567890", "qwertyuiop", "asdfghjkl-"]
@@ -156,6 +158,29 @@ def main():
             time.sleep(0.3)
             assert not marked(), "dragged up: the newest text again"
         step("dragging the chat scrolls it", scroll)
+
+        def sideways():
+            # an app for the phone held sideways (gfx.landscape): its top-left
+            # corner is at the screen's top right, and taps are turned too
+            app = ('local w, h = gfx.landscape("wide") tomos.write_file("size", w .. "x" .. h) '
+                   'while true do local x, y, l = gfx.mouse() if l then tomos.write_file("at", x .. "," .. y) end '
+                   'gfx.clear(0x000080) gfx.rect(0, 0, 40, 40, 0xFF0000) gfx.rect(w - 40, h - 40, 40, 40, 0x00FF00) '
+                   'gfx.flip() end')
+            vm.command('/lua tomos.write_file("apps/wide/main.lua", [[%s]])' % app, PROMPT)
+            vm.command("/run wide", "running", PROMPT)
+            scr.wait_pixel(W - 20, STATUS_H + 20, 0xFF0000, "the app's top-left corner, top right")
+            scr.wait_pixel(20, H - BAR_H - 20, 0x00FF00, "its bottom-right corner, bottom left")
+            vm.command("/cat data/wide/size", "%dx%d" % (H - STATUS_H - BAR_H, W), PROMPT)
+            ptr.click(100, STATUS_H + 300)
+            time.sleep(0.5)
+            vm.command("/cat data/wide/at", PROMPT)
+            out = vm.out.rsplit("/cat data/wide/at", 1)[1]
+            x, y = [int(v) for v in re.search(r"(\d+),(\d+)", out).groups()]
+            assert abs(x - 300) <= 2 and abs(y - (W - 1 - 100)) <= 2, "a tap turned into the app's own place: %d,%d" % (x, y)
+            mon.keys("alt-q")
+            scr.wait_pixel(2, 100, 0xF2F6F5, "home again")
+        if W < H:
+            step("an app made for the phone held sideways is shown turned, and taps on it too", sideways)
 
         def halt():
             vm.send("/halt\n")

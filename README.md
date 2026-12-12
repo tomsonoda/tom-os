@@ -494,11 +494,14 @@ Sound (when `sound.available()` is true). Every call except `wait` returns at on
 - `sound.note("C5", ms [, wave, volume])`, `sound.melody("C4:200 E4 G4:400 R:100 C5" [, default_ms [, wave, volume]])` (`R` is a rest, `#` and `b` raise and lower)
 - `sound.play(samples, rate [, volume])` plays a table of numbers between -1 and 1
 - `sound.beep()`, `sound.stop()`, `sound.playing()`, `sound.wait()`
+- `sound.freq(note)`: the exact frequency of a note, by name (`"C#5"`, `"Eb3"`) or MIDI number (60 is middle C, 69 is A4 at 440 Hz)
+- The wave `'piano'` is a struck note: a tone with two overtones that fades to half every 0.35 s
 
 Graphics (graphical mode only; `tomos.gui` tells an app whether it is available):
 
 - `gfx.mode([title])` turns the app's screen into a pixel canvas as large as possible; `gfx.mode(width, height [, title])` asks for a size (small canvases are shown enlarged in full-screen layout)
 - `gfx.clear([color])` `gfx.rect(x, y, w, h, color)` `gfx.box(x, y, w, h, color)` `gfx.line(x1, y1, x2, y2, color)` `gfx.circle(x, y, r, color [, filled])` `gfx.pixel(x, y, color)` `gfx.text(x, y, string, color [, scale])`
+- `gfx.landscape([title])` is `gfx.mode` for the phone held sideways: the canvas is wider than tall (W is the screen's long side) and shown turned a quarter, with touches turned to match. On a screen that is itself wide it is an ordinary wide canvas.
 - `gfx.flip([fps])` shows the frame and waits for the next one (60 per second by default)
 - `gfx.key(name)` is true while a key is held (`'left'`, `'space'`, `'a'`, ...); `gfx.mouse()` returns x, y and the two buttons in canvas coordinates (a short click counts as down for at least one call)
 - `gfx.rgb(r, g, b)` `gfx.size()`; colors are integers `0xRRGGBB`
@@ -512,7 +515,7 @@ Ready-made parts (graphical mode; written in Lua, `rust/src/prelude/kit.lua`). T
 - `ui.pad()` draws a game pad along the bottom (`ui.pad_height` pixels) and returns `{left, right, jump, jumped}`; one finger is enough, and the arrow keys and space do the same.
 - `game.hit(a, b)`: whether two boxes (`x, y, w, h`) overlap. `game.move(o, dx, dy, solids)` moves a box and stops it at what is solid (a list of boxes, or a function of a point), setting `o.on_ground`, `o.hit_head`, `o.hit_wall`.
 
-Apps to start from: when the first request names a kind of app or game there is one for, the agent puts a whole working program of that kind after it, for the model to change rather than write from nothing (`rust/src/prompts/recipes/`, chosen by the words in `index.txt`). There are 26, one for each kind of screen that Famicom games have (all 1,052 of them were sorted; see `docs/game-screens.md`): a level wider than the screen seen from the side, a map larger than the screen in every direction with menu battles, rooms seen from above, a road going into the distance, a dungeon seen with one's own eyes, shooters, fights, puzzles, strategy on a map, an adventure in pictures and words, sports, cards, a slot machine, pinball, a rhythm game, and the calculator, list, board game and pong from before. A program with a camera (a name like `cam` or `scroll`) draws its world beyond the screen's edges, and the test run takes that as meant.
+Apps to start from: when the first request names a kind of app or game there is one for, the agent puts a whole working program of that kind after it, for the model to change rather than write from nothing (`rust/src/prompts/recipes/`, chosen by the words in `index.txt`). There are 27: a piano (on the phone held sideways, as many keys as fit, chords with several fingers), and one for each kind of screen that Famicom games have (all 1,052 of them were sorted; see `docs/game-screens.md`): a level wider than the screen seen from the side, a map larger than the screen in every direction with menu battles, rooms seen from above, a road going into the distance, a dungeon seen with one's own eyes, shooters, fights, puzzles, strategy on a map, an adventure in pictures and words, sports, cards, a slot machine, pinball, a rhythm game, and the calculator, list, board game and pong from before. A program with a camera (a name like `cam` or `scroll`) draws its world beyond the screen's edges, and the test run takes that as meant.
 
 ```lua
 gfx.mode(640, 480, "Demo")

@@ -39,6 +39,8 @@ pub enum Wave {
     Triangle,
     Saw,
     Noise,
+    /// a struck string: a tone and two overtones that fade away
+    Piano,
 }
 
 /// What a voice plays.
@@ -57,6 +59,8 @@ struct Voice {
     pos: i64,
     /// peak amplitude
     amp: i32,
+    /// frames in which it fades to half (0: it does not fade)
+    half: i64,
     /// groups sounds for `stop` and `busy`
     owner: usize,
 }
@@ -74,6 +78,10 @@ impl Source {
                 *phase = p.wrapping_add(*step);
                 match wave {
                     Wave::Sine => sine[(p >> 24) as usize] as i32,
+                    Wave::Piano => {
+                        let at = |m: u32| sine[(p.wrapping_mul(m) >> 24) as usize] as i32;
+                        (at(1) * 4 + at(2) * 2 + at(3)) * 4 / 7 * 3 / 4
+                    }
                     Wave::Triangle => {
                         let t = (p >> 16) as i32; // 0..65535
                         if t < 32768 { t * 2 - 32768 } else { 98303 - t * 2 }
@@ -159,6 +167,12 @@ impl Synth {
                 }
                 if release < 480 {
                     env = env.min(release * 256 / 480);
+                }
+                if v.half > 0 {
+                    // halves every `half` frames, in straight steps between
+                    let n = v.pos / v.half;
+                    let (a, b) = (256 >> n.min(9), 256 >> (n + 1).min(9));
+                    env = env * (a - (a - b) * (v.pos % v.half) / v.half) / 256;
                 }
                 *slot += ((s * v.amp) >> 15) * env as i32 >> 8;
                 v.pos += 1;
@@ -260,7 +274,8 @@ pub fn tone(freq: f64, ms: i32, vol: f64, wave: Wave, delay_ms: i32, owner: usiz
     let step = (freq / RATE as f64 * 4294967296.0) as u32;
     let noise = 0x9E37_79B9 ^ cpu::time_ms() as u32 ^ step;
     let source = Source::Wave { wave, phase: 0, step, noise };
-    with_synth(|s| s.add(Voice { source, delay: frames(delay_ms), len: frames(ms), pos: 0, amp: amplitude(vol), owner })) == Some(true)
+    let half = if matches!(wave, Wave::Piano) { RATE * 35 / 100 } else { 0 };
+    with_synth(|s| s.add(Voice { source, delay: frames(delay_ms), len: frames(ms), pos: 0, amp: amplitude(vol), half, owner })) == Some(true)
 }
 
 /// Plays samples (-1..1) recorded at `rate` Hz.
@@ -278,7 +293,7 @@ pub fn pcm(samples: &[f32], rate: i32, vol: f64, delay_ms: i32, owner: usize) ->
     data.extend(samples.iter().map(|f| (f.clamp(-1.0, 1.0) * 32767.0) as i16));
     let len = samples.len() as i64 * RATE / rate as i64;
     let source = Source::Samples { data, pos: 0, step: (rate as u64 * 65536 / RATE as u64) as u32 };
-    with_synth(|s| s.add(Voice { source, delay: frames(delay_ms), len, pos: 0, amp: amplitude(vol) * 2, owner })) == Some(true)
+    with_synth(|s| s.add(Voice { source, delay: frames(delay_ms), len, pos: 0, amp: amplitude(vol) * 2, half: 0, owner })) == Some(true)
 }
 
 /// Silences the sounds of `owner`; 0 means everything.
@@ -300,6 +315,34 @@ pub fn fade(owner: usize) {
 /// Is a sound of `owner` (0: any) playing or waiting to play?
 pub fn busy(owner: usize) -> bool {
     with_synth(|s| s.voices.iter().any(|v| owner == 0 || v.owner == owner)) == Some(true)
+}
+
+/// The frequency of a note such as "A4", "C#5" or "Eb3" (octave 4 if none
+/// is given), or None if it is not one.
+pub fn note_hz(name: &[u8]) -> Option<f64> {
+    const SEMITONES: [i32; 7] = [9, 11, 0, 2, 4, 5, 7]; // A B C D E F G
+    let letter = name.first()?.to_ascii_uppercase();
+    if !(b'A'..=b'G').contains(&letter) {
+        return None;
+    }
+    let mut semitone = SEMITONES[(letter - b'A') as usize];
+    let mut rest = &name[1..];
+    match rest.first() {
+        Some(b'#') => (semitone, rest) = (semitone + 1, &rest[1..]),
+        Some(b'b') => (semitone, rest) = (semitone - 1, &rest[1..]),
+        _ => {}
+    }
+    let octave = match rest {
+        [] => 4,
+        [d] if d.is_ascii_digit() => (d - b'0') as i32,
+        _ => return None,
+    };
+    Some(midi_hz(12 * (octave + 1) + semitone))
+}
+
+/// The frequency of a MIDI note number (69 is A4, 440 Hz; 60 is middle C).
+pub fn midi_hz(midi: i32) -> f64 {
+    440.0 * libm::pow(2.0, (midi - 69) as f64 / 12.0)
 }
 
 /// Plays notes such as "C4:200 E4 G4:400 R:100 C#5" one after the other
@@ -339,7 +382,7 @@ pub fn melody(notes: &[u8], default_ms: i32, vol: f64, wave: Wave, owner: usize)
         }
         let octave = rest.first().filter(|b| (b'0'..=b'8').contains(b)).map_or(4, |b| (b - b'0') as i32);
         let midi = 12 * (octave + 1) + semitone;
-        tone(440.0 * libm::pow(2.0, (midi - 69) as f64 / 12.0), ms * 9 / 10, vol, wave, at, owner);
+        tone(midi_hz(midi), ms * 9 / 10, vol, wave, at, owner);
         at += ms;
     }
     at

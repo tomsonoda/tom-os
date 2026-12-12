@@ -95,6 +95,14 @@ while true do
         break
       end
     end
+    if phase == "fly" and landed then
+      for _, f in ipairs(fielders) do
+        if math.abs(ball.x - f.x) < 30 and math.abs(ball.y - f.y) < 30 then
+          out("GROUND OUT") -- a fielder was there when it landed
+          break
+        end
+      end
+    end
     if phase == "fly" then
       if ball.x < 0 or ball.x > W then out("FOUL - OUT")
       elseif ball.y < 30 then safe(4) -- over the fence
@@ -114,7 +122,7 @@ while true do
   for i = 0, 2 do -- the bases, lit when a runner is on
     gfx.rect(W - 80 + i * 22, 30, 16, 16, (bases >> i) & 1 == 1 and 0xFFFF00 or 0x405040)
   end
-  if msg then gfx.text(8, H - 60, msg, 0xFFFFFF, 2) end
+  if msg then gfx.text(8, H - 60, msg, 0xFFFFFF, #msg * 16 > W - 16 and 1 or 2) end
   if phase == "over" and ui.message(runs .. " RUNS", "PLAY AGAIN") then reset() end
   gfx.flip()
 end

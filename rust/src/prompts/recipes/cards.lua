@@ -25,15 +25,22 @@ local function total(hand)
   return sum
 end
 
+-- a card from the deck (a new deck when it is used up)
+local function card()
+  if #deck == 0 then deck = shuffled() end
+  return table.remove(deck)
+end
+
 local function deal()
   if #deck < 15 then deck = shuffled() end
-  you, dealer = { table.remove(deck), table.remove(deck) }, { table.remove(deck), table.remove(deck) }
+  you, dealer = { card(), card() }, { card(), card() }
   state, msg = "you", nil
   sound.tone(600, 30)
 end
 
 local function finish()
-  while total(dealer) < 17 do dealer[#dealer + 1] = table.remove(deck) end
+  -- the dealer draws only if the player is not already over
+  while total(you) <= 21 and total(dealer) < 17 do dealer[#dealer + 1] = card() end
   local a, b = total(you), total(dealer)
   if a > 21 then msg, chips = "Over 21: you lose", chips - bet
   elseif b > 21 or a > b then msg, chips = "You win!", chips + bet
@@ -49,8 +56,9 @@ local function reset()
 end
 
 local function draw_hand(hand, y, hide)
+  local step = math.min(56, (W - 66) // math.max(#hand - 1, 1)) -- many cards overlap to fit
   for i, c in ipairs(hand) do
-    local x = 16 + (i - 1) * 56
+    local x = 16 + (i - 1) * step
     gfx.rect(x, y, 50, 72, 0xFFFFFF)
     gfx.box(x, y, 50, 72, 0x000000)
     if hide and i == 2 then
@@ -75,13 +83,13 @@ while true do
   local y = H - 140
   if state == "you" then
     if ui.button(16, y, (W - 40) // 2, 60, "HIT") then
-      you[#you + 1] = table.remove(deck)
+      you[#you + 1] = card()
       sound.tone(600, 30)
       if total(you) > 21 then finish() end
     end
     if ui.button(24 + (W - 40) // 2, y, (W - 40) // 2, 60, "STAND") then finish() end
   elseif state == "done" and chips > 0 then
-    if ui.button(16, y, (W - 40) // 2, 60, "BET " .. (bet == 10 and 20 or 10)) then bet = bet == 10 and 20 or 10 end
+    if ui.button(16, y, (W - 40) // 2, 60, "BET -> " .. (bet == 10 and 20 or 10)) then bet = bet == 10 and 20 or 10 end
     if ui.button(24 + (W - 40) // 2, y, (W - 40) // 2, 60, "DEAL", 0x0E9F8E) then bet = math.min(bet, chips) deal() end
   end
   if state == "done" and chips <= 0 and ui.message("No chips left", "START AGAIN") then reset() end

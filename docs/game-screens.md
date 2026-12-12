@@ -38,8 +38,9 @@ a climb up the front of a building, and games made of several kinds of screen in
 patterns (a role-playing game whose battles are cards, a shooter that scrolls both ways); they are under the one
 their main screen is.
 
-Besides these, two recipes are for kinds the Famicom hardly had: `rhythm` (notes falling onto a line, played
-with several fingers) and `pinball`. The recipes that came before are `keys` (a calculator), `board`
+Besides these, three recipes are for kinds the Famicom hardly had: `rhythm` (notes falling onto a line, played
+with several fingers), `pinball`, and `piano` (an instrument on the phone held sideways, `gfx.landscape`, its
+pitches from `sound.freq`). The recipes that came before are `keys` (a calculator), `board`
 (tic-tac-toe), `ball` (pong for two) and `list` (a to-do list).
 
 Which words of a request choose which recipe is `rust/src/prompts/recipes/index.txt` (a request whose words

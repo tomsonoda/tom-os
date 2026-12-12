@@ -20,18 +20,31 @@ local function reset()
   scene, items, said = "hall", {}, nil
 end
 
--- text broken into lines that fit
+-- text broken into lines that fit (a letter is 8 wide, a Japanese
+-- character 16; a line breaks at a space if there is one, else anywhere);
+-- returns where the next line would go
 local function write(s, x, y, w)
-  local per = (w - 8) // 8
   for line in s:gmatch("[^\n]+") do
-    while #line > per do
-      local cut = line:sub(1, per + 1):match(".*() ") or per
-      gfx.text(x, y, line:sub(1, cut - 1), 0xFFFFFF)
-      line, y = line:sub(cut + 1), y + 18
+    local start, width, space, i = 1, 0, nil, 1
+    while i <= #line do
+      local b = line:byte(i)
+      local len = b < 0x80 and 1 or b < 0xE0 and 2 or b < 0xF0 and 3 or 4
+      local cw = len == 1 and 8 or 16
+      if b == 32 then space = i end
+      if width + cw > w then
+        local cut = space or i -- the line ends before the space, or before this character
+        gfx.text(x, y, line:sub(start, cut - 1), 0xFFFFFF)
+        y = y + 18
+        start = space and space + 1 or i
+        i, width, space = start, 0, nil
+      else
+        width, i = width + cw, i + len
+      end
     end
-    gfx.text(x, y, line, 0xFFFFFF)
+    gfx.text(x, y, line:sub(start), 0xFFFFFF)
     y = y + 18
   end
+  return y
 end
 
 reset()
@@ -43,8 +56,8 @@ while true do
   gfx.rect(8, 8, W - 16, ph, s.pic[1])
   gfx.rect(8, 8 + ph * 2 // 3, W - 16, ph // 3, s.pic[2])
   gfx.box(8, 8, W - 16, ph, 0xFFFFFF)
-  write(s.text, 16, ph + 24, W - 32)
-  if said then write(said, 16, ph + 100, W - 32) end
+  local y = write(s.text, 16, ph + 24, W - 32)
+  if said then y = write(said, 16, y + 10, W - 32) end
   local held = {}
   for k in pairs(items) do held[#held + 1] = k end
   table.sort(held)
@@ -53,7 +66,8 @@ while true do
     if ui.message("THE END", "PLAY AGAIN") then reset() end
   else
     for i, c in ipairs(s.choices) do
-      if ui.button(16, ph + 150 + (i - 1) * 58, W - 32, 50, c[1]) then
+      -- the buttons from the bottom up, so that long text does not reach them
+      if ui.button(16, H - 40 - (#s.choices - i + 1) * 58, W - 32, 50, c[1]) then
         if c.need and not items[c.need] then
           said = c.no
           sound.tone(150, 80)

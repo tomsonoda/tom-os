@@ -22,7 +22,7 @@ local px, py, face, hp, seen, msg, foe, state
 
 local function wall(x, y)
   local row = MAP[y + 1]
-  return not row or row:sub(x + 1, x + 1) == "#"
+  return not row or x < 0 or x >= #row or row:sub(x + 1, x + 1) == "#"
 end
 
 local function reset()
@@ -62,8 +62,7 @@ local function draw_view()
     end
     local fx, fy = at(d + 1, 0)
     if wall(fx, fy) then gfx.rect(cx - far // 2, cy - far // 2, far, far, shade) end
-    local ex, ey = at(d + 1, 0)
-    if not wall(ex, ey) and MAP[ey + 1]:sub(ex + 1, ex + 1) == "E" then
+    if not wall(fx, fy) and MAP[fy + 1]:sub(fx + 1, fx + 1) == "E" then
       gfx.rect(cx - far // 4, cy, far // 2, far // 2, 0x40C0FF) -- the stairs
     end
   end
@@ -77,6 +76,7 @@ local function step(dir)
     return
   end
   px, py = px + f[1], py + f[2]
+  hp = math.min(20, hp + 1) -- a little health comes back with each step
   seen[py * 100 + px] = true
   msg = nil
   if MAP[py + 1]:sub(px + 1, px + 1) == "E" then
@@ -94,8 +94,8 @@ while true do
   gfx.clear(0)
   local y = VH + 12
   if state == "walk" then
-    if ui.button(W // 2 - 50, y, 100, 56, "^") then step(1) end
-    if ui.button(W // 2 - 50, y + 64, 100, 56, "v") then step(3) end
+    if ui.button(W // 2 - 50, y, 100, 56, "^") then step(0) end -- 0: ahead
+    if ui.button(W // 2 - 50, y + 64, 100, 56, "v") then step(2) end -- 2: back
     if ui.button(16, y + 32, 100, 56, "TURN L") then face = (face + 2) % 4 + 1 end
     if ui.button(W - 116, y + 32, 100, 56, "TURN R") then face = face % 4 + 1 end
   elseif state == "fight" then

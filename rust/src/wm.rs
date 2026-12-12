@@ -117,6 +117,27 @@ fn has_view(tty: TtyId) -> bool {
 
 // ----------------------------------------------------------------- state
 
+/// How a point on the screen becomes one on an app's canvas.
+struct PointMap {
+    id: Id,
+    vx: i32,
+    vy: i32,
+    k: i32,
+    turned: bool,
+    /// the canvas's height
+    h: i32,
+}
+
+impl PointMap {
+    fn at(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.turned {
+            ((y - self.vy) / self.k, self.h - 1 - (x - self.vx) / self.k)
+        } else {
+            ((x - self.vx) / self.k, (y - self.vy) / self.k)
+        }
+    }
+}
+
 struct Window {
     id: Id,
     /// content rectangle on screen (windows layout)
@@ -133,6 +154,9 @@ struct Window {
     back: Vec<u32>,
     /// false: shows the tty's terminal, true: shows the canvas
     canvas: bool,
+    /// the canvas is wider than tall and shown turned a quarter, for the
+    /// phone held sideways (gfx.landscape)
+    turned: bool,
     /// the app has asked about keys: it gets the on-screen keyboard
     asks_keys: bool,
     /// it asks where the pointer (a finger) is: it can do without keys
@@ -823,9 +847,21 @@ impl Wm {
         if self.layout == LAYOUT_WINDOWS {
             return (w.x, w.y, w.w, w.h, 1);
         }
-        let k = (self.sw / w.w.max(1)).min(self.area_h() / w.h.max(1)).max(1);
-        let (vw, vh) = (w.w * k, w.h * k);
+        // (a turned canvas is as wide on the screen as it is tall)
+        let (cw, ch) = if w.turned { (w.h, w.w) } else { (w.w, w.h) };
+        let k = (self.sw / cw.max(1)).min(self.area_h() / ch.max(1)).max(1);
+        let (vw, vh) = (cw * k, ch * k);
         ((self.sw - vw) / 2, self.area_y() + (self.area_h() - vh) / 2, vw, vh, k)
+    }
+
+    /// A point on the screen in the app's own coordinates.
+    fn app_point(&self, w: &Window, x: i32, y: i32) -> (i32, i32) {
+        self.point_map(w).at(x, y)
+    }
+
+    fn point_map(&self, w: &Window) -> PointMap {
+        let (vx, vy, _, _, k) = self.view_rect(w);
+        PointMap { id: w.id, vx, vy, k, turned: w.turned && self.layout != LAYOUT_WINDOWS, h: w.h }
     }
 
     /// The home screen in full-screen layout is the chat view, not the terminal.
@@ -848,8 +884,12 @@ impl Wm {
         } else if self.overview || self.sliding() {
             self.damage(0, self.area_y(), self.sw, self.area_h()); // thumbnails or moving pictures
         } else if self.focused() == Some(id) {
-            let (vx, vy, _, _, k) = self.view_rect(w);
-            self.damage(vx + x * k, vy + y * k, ww * k, hh * k);
+            let (vx, vy, vw, vh, k) = self.view_rect(w);
+            if w.turned {
+                self.damage(vx, vy, vw, vh);
+            } else {
+                self.damage(vx + x * k, vy + y * k, ww * k, hh * k);
+            }
         }
     }
 
@@ -980,6 +1020,7 @@ impl Wm {
             front,
             back: Vec::new(),
             canvas: false,
+            turned: false,
             asks_keys: false,
             asks_mouse: false,
             ask: None,
@@ -1066,6 +1107,7 @@ impl Wm {
         w.w = width;
         w.h = height;
         w.canvas = canvas;
+        w.turned = false;
         // keep the title bar reachable
         if w.x + width > sw {
             w.x = (sw - width).max(0);
@@ -1222,7 +1264,9 @@ impl Wm {
         s.cy1 = s.cy1.min(self.area_y() + self.area_h());
         let bg = if self.home_is_chat(id) { COL_BAR } else { COL_APP_BG };
         s.fill(sx, self.area_y() + sy, self.sw, self.area_h(), bg);
-        if k == 1 {
+        if w.turned {
+            s.blit_turned(vx + sx, vy + sy, vw, vh, &w.front, w.w);
+        } else if k == 1 {
             s.blit(vx + sx, vy + sy, &w.front, w.w);
         } else {
             s.blit_resize(vx + sx, vy + sy, vw, vh, &w.front, w.w);
@@ -1382,7 +1426,12 @@ impl Wm {
             // the app as it looks full screen, shrunk into the card
             let (vx, vy, vw, vh, _) = self.view_rect(w);
             let (sw, ah) = (self.sw.max(1), self.area_h().max(1));
-            s.blit_resize(cx + vx * cw / sw, y + (vy - self.area_y()) * ch / ah, vw * cw / sw, vh * ch / ah, &w.front, w.w);
+            let (tx, ty, tw, th) = (cx + vx * cw / sw, y + (vy - self.area_y()) * ch / ah, vw * cw / sw, vh * ch / ah);
+            if w.turned {
+                s.blit_turned(tx, ty, tw, th, &w.front, w.w);
+            } else {
+                s.blit_resize(tx, ty, tw, th, &w.front, w.w);
+            }
             if w.owner != 0 && waiting {
                 // an app stands still while an answer is written: said on its card
                 s.veil(cx, y, cw, ch, COL_OVERVIEW);
@@ -1732,8 +1781,8 @@ impl Wm {
     /// Gives the focused app the pointer position in its own coordinates.
     fn feed_app(&mut self, buttons: i32, pressed: i32) {
         let Some(f) = self.focused().and_then(|id| self.win(id)) else { return };
-        let (vx, vy, _, _, k) = self.view_rect(f);
-        let (id, mx, my) = (f.id, (self.mouse_x - vx) / k, (self.mouse_y - vy) / k);
+        let (mx, my) = self.app_point(f, self.mouse_x, self.mouse_y);
+        let id = f.id;
         if let Some(w) = self.win_mut(id) {
             (w.mx, w.my, w.mb) = (mx, my, buttons);
             w.mb_latch |= pressed;
@@ -1751,7 +1800,7 @@ impl Wm {
         let to_app = self.layout == LAYOUT_FULL && !self.overview && !self.gesture;
         let (top, bottom) = (self.area_y(), if self.asking().is_some() { self.ask_bottom() } else { self.area_y() + self.area_h() });
         let Some(f) = self.focused().and_then(|id| self.win(id)).filter(|w| w.canvas) else { return };
-        let (vx, vy, _, _, k) = self.view_rect(f);
+        let f = self.point_map(f);
         let id = f.id;
         let mut on_app = Vec::new();
         let mut presses = Vec::new();
@@ -1760,7 +1809,7 @@ impl Wm {
             if y < top || y >= bottom {
                 continue;
             }
-            let at = ((x - vx) / k, (y - vy) / k);
+            let at = f.at(x, y);
             on_app.push(at);
             if !first && !was.contains(&n) {
                 presses.push(at);
@@ -2129,14 +2178,22 @@ pub fn canvas_limit() -> (i32, i32) {
     WM.with(|wm| wm.canvas_max())
 }
 
-pub fn app_mode(size: Option<(i32, i32)>, title: Option<&[u8]>) -> Result<(i32, i32), GfxError> {
+/// `sideways`: the canvas is for the phone held sideways (gfx.landscape),
+/// wider than tall; on a screen that is itself wider it is an ordinary one.
+pub fn app_mode(size: Option<(i32, i32)>, title: Option<&[u8]>, sideways: bool) -> Result<(i32, i32), GfxError> {
     WM.with(|wm| {
         let id = app_window(wm)?.id;
         let (max_w, max_h) = wm.canvas_max();
-        let (w, h) = size.unwrap_or((max_w, max_h));
+        let turn = sideways && wm.layout == LAYOUT_FULL && max_w < max_h;
+        let (max_w, max_h) = if turn { (max_h, max_w) } else { (max_w, max_h) };
+        let whole = if sideways && !turn { (max_w, max_h.min(max_w * 9 / 16)) } else { (max_w, max_h) };
+        let (w, h) = size.unwrap_or(whole);
         let (w, h) = (w.max(64).min(max_w), h.max(32).min(max_h));
         if !wm.resize(id, w, h, true) {
             return Err(GfxError::OutOfMemory);
+        }
+        if let Some(win) = wm.win_mut(id) {
+            win.turned = turn;
         }
         if let Some(t) = title {
             wm.set_title(id, t);

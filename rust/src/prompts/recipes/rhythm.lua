@@ -17,7 +17,8 @@ local SONG = { -- beat, lane, note
 local start, notes, score, combo, judged, state, was
 
 local function reset()
-  start, score, combo, state, was = tomos.time_ms() + 1500, 0, 0, "play", {}
+  -- (was, the fingers already down, is kept: the one on PLAY AGAIN is no tap)
+  start, score, combo, state, was = tomos.time_ms() + 1500, 0, 0, "play", was or {}
   notes = {}
   for i, n in ipairs(SONG) do notes[i] = { t = n[1] * MS, lane = n[2], pitch = n[3] } end
   judged = nil

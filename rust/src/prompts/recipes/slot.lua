@@ -24,7 +24,7 @@ while true do
   local rw, rh = (W - 64) // 3, 200
   if not spinning and coins > 0 and ui.button(16, H - 200, W - 32, 64, "SPIN (1 coin)", 0x0E9F8E) then
     coins, spinning, msg = coins - 1, true, nil
-    for i, r in ipairs(reels) do r.speed, r.stopped = 0.3 + i * 0.05, false end
+    for i, r in ipairs(reels) do r.speed, r.stopped = 0.12 + i * 0.03, false end
     save()
   end
   for i, r in ipairs(reels) do
@@ -38,10 +38,11 @@ while true do
     end
     -- the symbol in the middle and the ones above and below
     gfx.rect(x, 120, rw, rh, 0xFFFFFF)
-    for k = -1, 1 do
+    -- the symbols move up as pos grows: symbol pos is on the line, pos + 1 below it
+    for k = -1, 2 do
       local s = SYMBOLS[REEL[(math.floor(r.pos) + k) % #REEL + 1]]
       local shift = math.floor((r.pos % 1) * 60)
-      local y = 120 + rh // 2 - 20 + k * 60 + shift
+      local y = 120 + rh // 2 - 20 + k * 60 - shift
       if y > 112 and y < 120 + rh - 24 then gfx.text(x + rw // 2 - #s[1] * 8, y, s[1], s[2], 2) end
     end
   end
@@ -61,7 +62,7 @@ while true do
   gfx.text(16, 40, "COINS " .. coins, 0xFFFF80, 2)
   if msg then gfx.text(16, 80, msg, 0xFFFFFF) end
   if coins <= 0 and not spinning and ui.message("No coins left", "50 MORE COINS") then
-    coins = 50
+    coins, msg = 50, "1 coin a play"
     save()
   end
   gfx.flip()

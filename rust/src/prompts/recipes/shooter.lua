@@ -9,7 +9,7 @@ local ship, shots, enemies, bullets, stars, score, lives, over, frame
 local function reset()
   ship = { x = W // 2 - 12, y = H - 120, w = 24, h = 24, safe = 0 }
   shots, enemies, bullets, stars = {}, {}, {}, {}
-  for i = 1, 40 do stars[i] = { x = math.random(0, W), y = math.random(0, H), v = math.random(1, 3) } end
+  for i = 1, 40 do stars[i] = { x = math.random(0, W - 1), y = math.random(0, H - 1), v = math.random(1, 3) } end
   score, lives, over, frame = 0, 3, false, 0
 end
 
@@ -32,7 +32,8 @@ while true do
     -- more enemies as the score grows; each kind moves its own way
     if frame % math.max(15, 45 - score // 100) == 0 then
       local kind = math.random(3)
-      enemies[#enemies + 1] = { x = math.random(0, W - 24), y = -24, w = 24, h = 24, kind = kind, t = 0, hp = kind == 3 and 3 or 1 }
+      local x = math.random(40, W - 64)
+      enemies[#enemies + 1] = { x = x, x0 = x, y = -24, w = 24, h = 24, kind = kind, t = 0, hp = kind == 3 and 3 or 1 }
     end
     for i = #shots, 1, -1 do
       shots[i].y = shots[i].y - 10
@@ -42,10 +43,10 @@ while true do
       local e = enemies[i]
       e.t = e.t + 1
       e.y = e.y + (e.kind == 3 and 1 or 2)
-      if e.kind == 2 then e.x = e.x + math.sin(e.t / 15) * 3 end   -- weaves
+      if e.kind == 2 then e.x = e.x0 + math.sin(e.t / 15) * 40 end -- weaves about where it came in
       if e.kind == 3 and e.t % 60 == 0 then                        -- shoots at the ship
         local dx, dy = ship.x - e.x, ship.y - e.y
-        local d = math.sqrt(dx * dx + dy * dy)
+        local d = math.max(1, math.sqrt(dx * dx + dy * dy))
         bullets[#bullets + 1] = { x = e.x + 10, y = e.y + 20, w = 6, h = 6, vx = dx / d * 3, vy = dy / d * 3 }
       end
       local gone = e.y > H

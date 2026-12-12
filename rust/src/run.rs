@@ -232,6 +232,18 @@ pub fn rehearsal_mode(size: Option<(i32, i32)>) -> (i32, i32) {
     .unwrap_or((0, 0))
 }
 
+/// gfx.landscape in a rehearsal: the canvas turned, the long side across.
+pub fn rehearsal_turn() -> (i32, i32) {
+    with_run(|r| {
+        let Some(re) = r.rehearsal.as_mut() else { return (0, 0) };
+        if re.size.0 < re.size.1 {
+            re.size = (re.size.1, re.size.0);
+        }
+        re.size
+    })
+    .unwrap_or((0, 0))
+}
+
 /// gfx.flip in a rehearsal; true when it has run long enough.
 pub fn rehearsal_flip() -> bool {
     with_run(|r| {

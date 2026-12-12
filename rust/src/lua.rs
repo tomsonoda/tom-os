@@ -424,6 +424,16 @@ fn register_os(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
 }
 
 fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
+    lua.register("gfx.landscape", |lua, a| {
+        // the whole screen with the phone held sideways: W is the long side
+        let title = if matches!(a.first(), Some(Value::Str(_))) { Some(bytes(lua, a, 0)?) } else { None };
+        if run::rehearsing() {
+            let (w, h) = run::rehearsal_turn();
+            return Ok(vec![Value::Int(w as i64), Value::Int(h as i64)]);
+        }
+        let (w, h) = wm::app_mode(None, title.as_deref(), true).map_err(gfx_error)?;
+        Ok(vec![Value::Int(w as i64), Value::Int(h as i64)])
+    })?;
     lua.register("gfx.mode", |lua, a| {
         // gfx.mode() or gfx.mode(title): the whole screen; gfx.mode(w, h [, title])
         let whole = !is_given(a, 0) || matches!(a.first(), Some(Value::Str(_)));
@@ -434,7 +444,7 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
             let (w, h) = run::rehearsal_mode(size);
             return Ok(vec![Value::Int(w as i64), Value::Int(h as i64)]);
         }
-        let (w, h) = wm::app_mode(size, title.as_deref()).map_err(gfx_error)?;
+        let (w, h) = wm::app_mode(size, title.as_deref(), false).map_err(gfx_error)?;
         Ok(vec![Value::Int(w as i64), Value::Int(h as i64)])
     })?;
     lua.register("gfx.clear", |lua, a| {
@@ -573,13 +583,19 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     Ok(())
 }
 
-const WAVES: [(&str, Wave); 5] =
-    [("square", Wave::Square), ("sine", Wave::Sine), ("triangle", Wave::Triangle), ("saw", Wave::Saw), ("noise", Wave::Noise)];
+const WAVES: [(&str, Wave); 6] = [
+    ("square", Wave::Square),
+    ("sine", Wave::Sine),
+    ("triangle", Wave::Triangle),
+    ("saw", Wave::Saw),
+    ("noise", Wave::Noise),
+    ("piano", Wave::Piano),
+];
 
 fn wave_named(lua: &Lua, v: Value, i: usize) -> Result<Wave, Error> {
     let name = lua.to_string_lossy(v).unwrap_or_default();
     WAVES.iter().find(|w| w.0 == name).map(|w| w.1).ok_or_else(|| {
-        Error::runtime(format!("bad argument #{} (invalid wave '{}': square, sine, triangle, saw or noise)", i + 1, name))
+        Error::runtime(format!("bad argument #{} (invalid wave '{}': square, sine, triangle, saw, noise or piano)", i + 1, name))
     })
 }
 
@@ -628,6 +644,15 @@ fn register_sound(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         spec.extend_from_slice(format!(":{ms}").as_bytes());
         sound::melody(&spec, ms, vol, wave, run::owner());
         Ok(vec![])
+    })?;
+    lua.register("sound.freq", |lua, a| {
+        // sound.freq("C#5") or sound.freq(61): the note's frequency in Hz
+        let hz = match a.first() {
+            Some(Value::Int(m)) => Some(sound::midi_hz(*m as i32)),
+            Some(Value::Num(m)) => Some(sound::midi_hz(*m as i32)),
+            _ => sound::note_hz(&bytes(lua, a, 0)?),
+        };
+        Ok(vec![hz.map_or(Value::Nil, Value::Num)])
     })?;
     lua.register("sound.melody", |lua, a| {
         let mut notes = bytes(lua, a, 0)?;
