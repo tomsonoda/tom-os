@@ -73,10 +73,34 @@ static QUIT: KCell<bool> = KCell::new(false);
 /// What the last rehearsal drew where nobody can see it.
 static BEYOND: KCell<Option<String>> = KCell::new(None);
 
+/// The rehearsed program draws a world larger than the screen: it has
+/// drawn a shape a whole screen or more beyond an edge (a map, a level, a
+/// road at x - camera). Its shapes over the edges are then taken as meant.
+static WORLD: KCell<bool> = KCell::new(false);
+
+/// The rehearsed program has a camera (see lua.rs): its shapes over the
+/// edges are a world that scrolls.
+pub fn rehearsal_world() {
+    WORLD.with(|w| *w = true);
+}
+
+/// Whether a shape (`at`, `size` along one axis of a canvas `span` long)
+/// says nothing about the layout: it is part of a world that scrolls, or
+/// reaches over both edges (a background, a near wall seen in depth).
+fn shape_meant(at: i32, size: i32, span: i32) -> bool {
+    if at >= 2 * span || at + size <= -span {
+        WORLD.with(|w| *w = true);
+    }
+    (at < 0 && at + size > span) || WORLD.with(|w| *w)
+}
+
 /// A rehearsed program draws something `w` wide at x (text: `what` is it).
 pub fn rehearsal_drawn(what: &str, x: i32, w: i32) {
     let Some(width) = with_run(|r| r.rehearsal.map(|re| re.size.0)).flatten() else { return };
     let text = what.starts_with("the text");
+    if !text && shape_meant(x, w, width) {
+        return;
+    }
     // text that is cut off, or a shape that starts beyond the edge or
     // reaches far over it (a paddle under a finger may reach a little)
     let mut lost = if text { x < width && x + w > width + 8 } else { w > 0 && (x >= width || x + w > width + width / 4) };
@@ -111,7 +135,7 @@ static CROSSING_Y: KCell<Vec<(i32, i32, u32)>> = KCell::new(Vec::new());
 /// falls out is there for a moment only).
 pub fn rehearsal_drawn_y(what: &str, y: i32, h: i32) {
     let Some(height) = with_run(|r| r.rehearsal.map(|re| re.size.1)).flatten() else { return };
-    if h <= 0 || (y >= -2 && y + h <= height + 2) {
+    if h <= 0 || (y >= -2 && y + h <= height + 2) || (!what.starts_with("the text") && shape_meant(y, h, height)) {
         return;
     }
     let lost = CROSSING_Y.with(|c| {
@@ -169,6 +193,7 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     BEYOND.with(|b| *b = None);
     CROSSING.with(|c| c.clear());
     CROSSING_Y.with(|c| c.clear());
+    WORLD.with(|w| *w = false);
     QUIT.with(|q| *q = false);
     TAPPED.with(|t| *t = false);
     let result = lua_run(name, code, access, false, 8_000).0;

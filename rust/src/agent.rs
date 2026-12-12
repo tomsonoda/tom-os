@@ -592,10 +592,32 @@ pub fn traced() -> String {
 /// changes a program that works far better than it writes one from a
 /// description. `prompts/recipes/index.txt` says which words in a request
 /// choose which (tools/llm_eval.py reads the same files).
-const RECIPES: [(&str, &str); 4] = [
+const RECIPES: [(&str, &str); 26] = [
     ("keys", include_str!("prompts/recipes/keys.lua")),
-    ("board", include_str!("prompts/recipes/board.lua")),
+    ("breakout", include_str!("prompts/recipes/breakout.lua")),
+    ("pinball", include_str!("prompts/recipes/pinball.lua")),
     ("ball", include_str!("prompts/recipes/ball.lua")),
+    ("falling", include_str!("prompts/recipes/falling.lua")),
+    ("push", include_str!("prompts/recipes/push.lua")),
+    ("dungeon", include_str!("prompts/recipes/dungeon.lua")),
+    ("rpg", include_str!("prompts/recipes/rpg.lua")),
+    ("tactics", include_str!("prompts/recipes/tactics.lua")),
+    ("story", include_str!("prompts/recipes/story.lua")),
+    ("topracer", include_str!("prompts/recipes/topracer.lua")),
+    ("racing", include_str!("prompts/recipes/racing.lua")),
+    ("shooter", include_str!("prompts/recipes/shooter.lua")),
+    ("target", include_str!("prompts/recipes/target.lua")),
+    ("fighter", include_str!("prompts/recipes/fighter.lua")),
+    ("brawler", include_str!("prompts/recipes/brawler.lua")),
+    ("platform", include_str!("prompts/recipes/platform.lua")),
+    ("topdown", include_str!("prompts/recipes/topdown.lua")),
+    ("ladders", include_str!("prompts/recipes/ladders.lua")),
+    ("rhythm", include_str!("prompts/recipes/rhythm.lua")),
+    ("batting", include_str!("prompts/recipes/batting.lua")),
+    ("shop", include_str!("prompts/recipes/shop.lua")),
+    ("cards", include_str!("prompts/recipes/cards.lua")),
+    ("slot", include_str!("prompts/recipes/slot.lua")),
+    ("board", include_str!("prompts/recipes/board.lua")),
     ("list", include_str!("prompts/recipes/list.lua")),
 ];
 const RECIPE_INDEX: &str = include_str!("prompts/recipes/index.txt");
@@ -606,7 +628,8 @@ fn recipe(request: &[u8]) -> Option<&'static str> {
     let request = String::from_utf8_lossy(request).to_lowercase();
     for line in RECIPE_INDEX.lines() {
         let Some((name, words)) = line.split_once(':') else { continue };
-        if words.split_whitespace().any(|w| request.contains(w)) {
+        // (in a phrase of several words, _ stands for the space)
+        if words.split_whitespace().any(|w| request.contains(&w.replace('_', " "))) {
             return RECIPES.iter().find(|r| r.0 == name).map(|r| r.1);
         }
     }

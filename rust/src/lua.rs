@@ -753,10 +753,24 @@ fn describe(e: &Error) -> String {
 
 /// Runs a program in a fresh Lua state that may use up to `mem_limit`
 /// bytes; an error comes back as its message with a traceback.
+/// Whether a program has a camera (a name cam, camx, cam_y, camera,
+/// scroll...): it draws its world at x - cam, larger than the screen.
+fn camera(code: &[u8]) -> bool {
+    let mut words = code.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+    words.any(|w| {
+        let w = w.to_ascii_lowercase();
+        w.starts_with(b"cam") && (w.len() <= 5 || w.starts_with(b"camera") || w.starts_with(b"cam_")) && !w.starts_with(b"came") || w.starts_with(b"scroll") || w == b"camera"
+    })
+}
+
 pub fn exec(name: &str, code: &[u8], mem_limit: usize) -> Result<(), String> {
     let limits = Limits::unmetered().memory(mem_limit).native_depth(200).stack_bytes(400 << 10);
     let mut lua = Lua::new(limits, Libs::ALL | Libs::IO | Libs::REQUIRE | Libs::DEBUG_INFO);
     if run::rehearsing() {
+        // a program with a camera draws a world larger than its screen
+        if camera(code) {
+            run::rehearsal_world();
+        }
         let looked = setup(&mut lua).and_then(|()| {
             let src = code.to_vec();
             lua.register("tomos.__source", move |lua, _| Ok(vec![lua.create_string(&src)?]))?;

@@ -44,6 +44,8 @@ def main():
         step("one that ends by itself is sent back", lambda: tried("ends", "does not work yet", "ended by itself"))
         step("bricks over the right edge are sent back",
              lambda: tried("wide", "does not work yet", "a rectangle drawn at x =", "the canvas goes only from 0 to"))
+        step("a level wider than the screen, drawn at x - cam, passes",
+             lambda: tried("world", FINE))
         step("a row above the top is sent back",
              lambda: tried("high", "does not work yet", "a rectangle drawn at y = -", "y grows downwards"))
         def meant():

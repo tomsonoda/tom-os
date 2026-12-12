@@ -1,4 +1,26 @@
-keys: calculator calc 電卓 計算機
-board: tic-tac-toe tictactoe tic tac 三目 ○× マルバツ memory card pairs 神経衰弱 puzzle board othello reversi minesweeper 2048 chess
-ball: pong breakout ブロック崩し ball arkanoid ピンポン ホッケー hockey
-list: to-do todo list memo note notepad メモ リスト 日記 diary
+keys: calculator 電卓 計算機
+breakout: breakout ブロック崩し ブロックくずし arkanoid アルカノイド brick
+pinball: pinball ピンボール billiard ビリヤード pool_table
+ball: pong ピンポン hockey ホッケー
+falling: tetris テトリス falling_block 落ち物 落ちもの puyo ぷよ コラムス
+push: sokoban 倉庫番 push_box push_the_box 箱押し 箱を押す
+dungeon: dungeon ダンジョン 3d_maze 迷宮 wizardry ウィザードリィ first-person 一人称
+rpg: rpg ロールプレイング ドラクエ ドラゴンクエスト dragon_quest final_fantasy ファイナルファンタジー 勇者 role-playing role_playing
+tactics: strategy シミュレーション 戦略 戦術 tactics 陣取り war_game ウォーゲーム ファイアーエムブレム 信長 三国志
+story: adventure アドベンチャー 推理 mystery 探偵 detective visual_novel ノベル 謎解き
+topracer: top-down_race overhead_race 見下ろしレース circuit サーキット ミニ四駆
+racing: racing レース race_car car_race カーレース ドライブ driving f1 バイク motorcycle skiing スキー
+shooter: shooter シューティング shooting shmup spaceship space_ship 宇宙船 戦闘機 invaders インベーダー galaga ギャラガ xevious ゼビウス gradius グラディウス
+target: shooting_gallery 射的 duck_hunt ダックハント light_gun 光線銃 whack モグラ もぐら 的当て
+fighter: fighting 格闘 street_fighter ストリートファイター boxing ボクシング karate 空手 プロレス wrestling 相撲 sumo
+brawler: brawler beat_'em_up beat-'em-up ベルトスクロール 喧嘩 くにお kunio double_dragon ダブルドラゴン
+platform: mario マリオ platform 横スクロール jump ジャンプ side-scrolling side_scrolling metroid ロックマン megaman rockman
+topdown: zelda ゼルダ action_adventure 見下ろし action_rpg アクションrpg top-down topdown
+ladders: ladder はしご ハシゴ donkey_kong ドンキーコング lode_runner ロードランナー
+rhythm: rhythm リズム 音ゲー music_game 太鼓 dance_game ダンス
+batting: baseball 野球 batting バッティング sports スポーツ soccer サッカー tennis テニス golf ゴルフ basketball バスケ
+shop: management 経営 shop_game お店 tycoon 育成 lemonade
+cards: card_game カードゲーム トランプ blackjack ブラックジャック poker ポーカー 大富豪 ババ抜き
+slot: slot_machine スロット pachinko パチンコ casino カジノ
+board: tic-tac-toe tictactoe 三目 ○× マルバツ memory_card pairs 神経衰弱 board_game othello reversi オセロ minesweeper マインスイーパー 2048 chess チェス 将棋 shogi 囲碁 gomoku 五目
+list: to-do todo to_do_list memo notepad メモ 日記 diary
