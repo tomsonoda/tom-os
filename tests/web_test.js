@@ -328,7 +328,9 @@ async function open(browser, url, options) {
     // changed after it was signed, with the check values made again: only
     // the signature finds it
     const sha = (b) => require("crypto").createHash("sha256").update(b).digest();
-    const seals = 4 + 4 + 7 + 4 + 96;
+    // (one seal, "ml-dsa-87+ed25519": the Ed25519 and ML-DSA-87 public keys
+    // and signatures, package.rs)
+    const seals = 4 + 4 + 17 + 4 + (32 + 2592 + 64 + 4627);
     const content = Buffer.from(file.subarray(0, file.length - 32 - seals - 32));
     if (!sha(content).equals(file.subarray(content.length, content.length + 32))) throw new Error("not one signature as expected");
     content[content.indexOf("6 * 7")] = "7".charCodeAt(0);

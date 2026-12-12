@@ -71,7 +71,7 @@ def main():
 
         # (no model is given on a phone's command line: its first start asks for one)
         step("starts at EL2 with PSCI by smc and GICv3, and asks which model writes the apps",
-             lambda: wait_for("Number (/llm asks again later)"))
+             lambda: wait_for("tom-os>"))
         time.sleep(1)
         px = pixels()
 

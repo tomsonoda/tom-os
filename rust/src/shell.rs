@@ -6,6 +6,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::apps::{self, Started};
 use crate::rt::{self, console, lossy, plain, plain_line, ui};
@@ -281,7 +282,7 @@ pub fn console_yes(question: &str) -> bool {
 
 // ------------------------------------------------------ choosing the model
 
-/// Should the user be asked which model to use, before the first prompt?
+/// Should the user be asked which model to use, at the first prompt?
 /// Yes when none was chosen before (and kept) and none was given at boot.
 /// (A browser's page asks by itself, on the first visit.)
 pub fn llm_unchosen() -> bool {
@@ -318,54 +319,102 @@ fn ask_server(question: &str, start: &str) -> bool {
     }
 }
 
-/// Asks which model writes the apps, and keeps the answer. `first`: at the
-/// start, before the first prompt; otherwise from /llm.
+/// The choices of the model are on the screen: a line "1", "2" or "3" at
+/// the prompt answers them. At the first start nothing but commands (such
+/// as /wifi, which 2 and 3 may need first) is taken until then.
+static CHOOSING: AtomicU8 = AtomicU8::new(0);
+const SHOWN: u8 = 1;
+const FIRST: u8 = 2;
+
+/// Shows which models can write the apps; the answer is a line typed at
+/// the prompt. `first`: at the start; otherwise from /llm.
 pub fn choose_llm(first: bool) {
     if cfg!(target_arch = "wasm32") {
         return console(b"In a browser the page chooses the model: the gear at the top right.\n");
     }
-    let own = crate::arch::llm::available();
-    let not_here = if own {
+    let not_here = if crate::arch::llm::available() {
         ""
     } else if cfg!(target_arch = "aarch64") {
         "  (not on this phone: no model on its userdata partition, see docs/phone-llm.md)"
     } else {
         "  (not on this machine: only on a phone that has it)"
     };
-    let current = agent::setting("llm");
-    // what a server in the network is offered as at first: the one used now
-    let server = if current == b"phone" || agent::direct() { String::from("10.0.2.2:8080") } else { lossy(&current) };
+    let how = if first {
+        "Type 1, 2 or 3. 2 and 3 need a network first: /wifi lists the Wi-Fi networks, /wifi <name> joins one (or the USB cable)."
+    } else {
+        "Type 1, 2 or 3 (anything else: no change)."
+    };
     kprint!(
         "\x1b[1mWhich model should write the apps?\x1b[0m\n  \
          1  Qwen4-35B-A3B on this phone: no network or account needed; 4 to 5 tokens a second{not_here}\n  \
          2  Claude, by the Anthropic API directly (over TLS; needs the Internet, Wi-Fi on a phone, and an API key)\n  \
-         3  An LLM server in the same network (llama.cpp, Ollama, LM Studio, or tools/claude_gateway.py)\n"
+         3  An LLM server in the same network (llama.cpp, Ollama, LM Studio, or tools/claude_gateway.py)\n\
+         {how}\n"
     );
-    let choice = loop {
-        let hint = if first { "Number (/llm asks again later): " } else { "Number (empty: no change): " };
-        let Some(answer) = ask_line(hint, "") else { return };
-        match answer.as_str() {
-            "" if !first => return,
-            "1" if !own => kprint!("There is no model on this machine; choose 2 or 3.\n"),
-            "1" | "2" | "3" => break answer,
-            _ => kprint!("1, 2 or 3\n"),
+    CHOOSING.store(if first { FIRST } else { SHOWN }, Ordering::Relaxed);
+}
+
+/// A line typed at the prompt while the choices are shown: true if it was
+/// taken here (an answer, or a request that has to wait for one).
+fn choice_line(line: &[u8]) -> bool {
+    let state = CHOOSING.load(Ordering::Relaxed);
+    if state == 0 {
+        return false;
+    }
+    match line.trim_ascii() {
+        &[n @ b'1'..=b'3'] => {
+            home::add_user_line(line);
+            if choose(n - b'0') {
+                CHOOSING.store(0, Ordering::Relaxed);
+            }
+            true
         }
-    };
-    match choice.as_str() {
-        "1" => {
+        // commands go on as always (/wifi first, for instance)
+        [b'/', ..] => false,
+        _ if state == FIRST => {
+            home::add_user_line(line);
+            kprint!("First choose which model writes the apps: type 1, 2 or 3 (/llm shows them again).\n");
+            true
+        }
+        _ => {
+            CHOOSING.store(0, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// Takes choice `n` and keeps it; false if it could not be taken (the
+/// choices stay open).
+fn choose(n: u8) -> bool {
+    if n == 1 && !crate::arch::llm::available() {
+        kprint!("There is no model on this machine; choose 2 or 3.\n");
+        return false;
+    }
+    if n != 1 && !crate::net::up() {
+        kprint!(
+            "There is no network yet: /wifi lists the Wi-Fi networks, /wifi <name> joins one (or connect the USB cable). \
+             Then type {n} again.\n"
+        );
+        return false;
+    }
+    let current = agent::setting("llm");
+    // what a server in the network is offered as at first: the one used now
+    let server = if current == b"phone" || agent::direct() { String::from("10.0.2.2:8080") } else { lossy(&current) };
+    match n {
+        1 => {
             if !keep_setting("llm", "phone") {
-                return;
+                return false;
             }
             kprint!("The model on this phone writes the apps. It is read in now (a few minutes the first time).\n");
         }
-        "2" => {
+        2 => {
             if crate::apikey::kept().is_none() {
                 kprint!(
                     "No Anthropic API key is kept here (console.anthropic.com makes one).\n\
                      Type it, or leave the line empty to take it from a computer connected to this machine\n\
                      (python3 tools/give_key.py there; nothing to type here).\n"
                 );
-                let Some(key) = ask_line("API key (sk-ant-...): ", "") else { return };
+                let Some(key) = ask_line("API key (sk-ant-...): ", "") else { return false };
                 if key.is_empty() {
                     crate::apikey::command("new");
                 } else if !crate::apikey::keep(key.as_bytes()) {
@@ -374,13 +423,10 @@ pub fn choose_llm(first: bool) {
             }
             // ("default": Claude Opus 5.5)
             if !keep_setting("llm", "anthropic") || !keep_setting("model", "default") {
-                return;
+                return false;
             }
             if crate::apikey::kept().is_none() {
                 kprint!("Still no key: /apikey new (from a computer) or /set key sk-ant-... before asking.\n");
-            }
-            if !crate::net::up() {
-                kprint!("There is no network yet: /wifi <name> joins one.\n");
             }
         }
         _ => {
@@ -390,13 +436,13 @@ pub fn choose_llm(first: bool) {
                  Claude through a computer: python3 tools/claude_gateway.py --bind 0.0.0.0 there (port 8080; the key stays there).\n"
             );
             if !ask_server("The server's address and port: ", &server) {
-                return;
+                return false;
             }
             let model = lossy(&agent::setting("model"));
-            let Some(model) = ask_line("Model name (as the server knows it; llama.cpp takes any): ", &model) else { return };
+            let Some(model) = ask_line("Model name (as the server knows it; llama.cpp takes any): ", &model) else { return false };
             let model = if model.is_empty() { String::from("default") } else { model };
             if !keep_setting("model", &model) || !keep_setting("path", "/v1/chat/completions") {
-                return;
+                return false;
             }
         }
     }
@@ -406,6 +452,7 @@ pub fn choose_llm(first: bool) {
         kprint!("Nothing is kept on this machine: after a restart you will be asked again.\n");
     }
     crate::arch::llm::warm();
+    true
 }
 
 fn command(line: &[u8]) {
@@ -587,6 +634,9 @@ pub fn run() -> ! {
         console(ui::END.as_bytes());
         let Some(line) = line.filter(|l| !l.is_empty()) else { continue };
         let line = line.as_slice();
+        if choice_line(line) {
+            continue;
+        }
         home::add_user_line(line);
         if line[0] == b'/' {
             command(line);

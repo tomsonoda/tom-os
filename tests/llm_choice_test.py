@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Choosing the model: with none given at boot, tom-os asks which one writes
-the apps before the first prompt; /llm asks again."""
+"""Choosing the model: with none given at boot, tom-os shows which ones can
+write the apps, and a number typed at the prompt chooses; commands (/wifi)
+work before that. /llm shows them again."""
 import os
 import sys
 
@@ -26,12 +27,16 @@ def main():
         def asked():
             vm.expect("Which model should write the apps?", 60)
             vm.expect("3  An LLM server in the same network")
-            vm.expect("Number")
-        step("the first start asks which model writes the apps", asked)
+            vm.expect("Type 1, 2 or 3. 2 and 3 need a network first")
+            vm.expect(PROMPT)
+        step("the first start shows which models can write the apps, at the prompt", asked)
+
+        step("until one is chosen, commands work (/wifi, /info) and requests wait", lambda: (
+            vm.command("/info", "display: text", PROMPT),
+            vm.command("make a game", "First choose which model writes the apps", PROMPT)))
 
         step("the phone's own model cannot be chosen where there is none", lambda: (
-            vm.command("1", "There is no model on this machine", "Number"),
-            vm.command("7", "1, 2 or 3", "Number")))
+            vm.command("1", "There is no model on this machine", PROMPT)))
 
         def server():
             vm.command("3", "Usual ports", "address and port: ")
@@ -43,23 +48,23 @@ def main():
         step("the agent then uses that server", lambda: vm.command("hello there", "echo: hello there", PROMPT))
 
         def again():
-            vm.command("/llm", "Which model should write the apps?", "Number (empty: no change)")
-            vm.command("", PROMPT)
+            vm.command("/llm", "Which model should write the apps?", "anything else: no change", PROMPT)
             vm.command("/info", "http://10.0.2.2:%d/v1/chat/completions  model=mock" % port, PROMPT)
-        step("/llm asks again; empty changes nothing", again)
+            vm.command("hello again", "echo: hello again", PROMPT)
+        step("/llm shows them again; anything but a number changes nothing", again)
 
         def direct():
-            vm.command("/llm", "Number (empty: no change)")
+            vm.command("/llm", "anything else: no change", PROMPT)
             vm.command("2", "No Anthropic API key is kept", "API key (sk-ant-...): ")
             vm.command("sk-ant-not-a-real-key-0000wxyz", "llm = anthropic, model = default", PROMPT)
             vm.command("/info", "https://api.anthropic.com/v1/messages  model=claude-opus-5-5  key=...wxyz", PROMPT)
             vm.command("/apikey", "it ends in ...wxyz", PROMPT)
             # with a key kept, it is not asked for again; the gateway is a server in the network
-            vm.command("/llm", "Number (empty: no change)")
+            vm.command("/llm", "anything else: no change", PROMPT)
             vm.command("3", "tools/claude_gateway.py --bind 0.0.0.0", "address and port: ")
             vm.command(CLEAR + "10.0.2.2:%d" % port, "Model name")
             vm.command(CLEAR + "mock", "llm = 10.0.2.2:%d, model = mock" % port, PROMPT)
-            vm.command("/llm", "Number (empty: no change)")
+            vm.command("/llm", "anything else: no change", PROMPT)
             vm.command("2", "llm = anthropic, model = default", PROMPT)
         step("Claude directly: the API key is typed or kept by /apikey; the gateway is option 3", direct)
     finally:
