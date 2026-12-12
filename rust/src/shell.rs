@@ -332,12 +332,14 @@ pub fn choose_llm(first: bool) {
     if cfg!(target_arch = "wasm32") {
         return console(b"In a browser the page chooses the model: the gear at the top right.\n");
     }
-    let not_here = if crate::arch::llm::available() {
-        ""
+    // (the model is not part of tom-os: it is downloaded on a computer and
+    // written to the phone first, once)
+    let here = if crate::arch::llm::available() {
+        "its model is on this phone"
     } else if cfg!(target_arch = "aarch64") {
-        "  (not on this phone: no model on its userdata partition, see docs/phone-llm.md)"
+        "its model is not on this phone yet"
     } else {
-        "  (not on this machine: only on a phone that has it)"
+        "only on a phone that has its model"
     };
     let how = if first {
         "Type 1, 2 or 3. 2 and 3 need a network first: /wifi lists the Wi-Fi networks, /wifi <name> joins one (or the USB cable)."
@@ -346,7 +348,8 @@ pub fn choose_llm(first: bool) {
     };
     kprint!(
         "\x1b[1mWhich model should write the apps?\x1b[0m\n  \
-         1  Qwen4-35B-A3B on this phone: no network or account needed; 4 to 5 tokens a second{not_here}\n  \
+         1  Qwen4-35B-A3B, run on this phone itself ({here}). Its model (about 20 GB) is first downloaded on a computer \
+         and written to the phone with a cable (docs/phone-llm.md); after that it needs no network or account. 4 to 5 tokens a second\n  \
          2  Claude, by the Anthropic API directly (over TLS; needs the Internet, Wi-Fi on a phone, and an API key)\n  \
          3  An LLM server in the same network (llama.cpp, Ollama, LM Studio, or tools/claude_gateway.py)\n\
          {how}\n"
@@ -387,7 +390,11 @@ fn choice_line(line: &[u8]) -> bool {
 /// choices stay open).
 fn choose(n: u8) -> bool {
     if n == 1 && !crate::arch::llm::available() {
-        kprint!("There is no model on this machine; choose 2 or 3.\n");
+        kprint!(
+            "Its model is not on this {}: it is downloaded on a computer and written to the phone first \
+             (docs/phone-llm.md). Choose 2 or 3 meanwhile.\n",
+            if cfg!(target_arch = "aarch64") { "phone" } else { "machine" }
+        );
         return false;
     }
     if n != 1 && !crate::net::up() {
