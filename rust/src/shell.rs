@@ -446,7 +446,13 @@ fn choose(n: u8) -> bool {
                 return false;
             }
             let model = lossy(&agent::setting("model"));
-            let Some(model) = ask_line("Model name (as the server knows it; llama.cpp takes any): ", &model) else { return false };
+            kprint!(
+                "The model's name, as the server lists it (GET /v1/models):\n  \
+                 LM Studio: the model's API identifier (Developer tab), such as qwen/qwen3.8-27b\n  \
+                 Ollama: a name that `ollama list` shows, such as qwen3:30b\n  \
+                 llama.cpp: any name (it answers with the model it was started with)\n"
+            );
+            let Some(model) = ask_line("Model name: ", &model) else { return false };
             let model = if model.is_empty() { String::from("default") } else { model };
             if !keep_setting("model", &model) || !keep_setting("path", "/v1/chat/completions") {
                 return false;
