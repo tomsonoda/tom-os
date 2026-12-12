@@ -31,7 +31,7 @@ Runs under QEMU as a PC (x86-64) and as a 64-bit ARM machine (aarch64, QEMU's `v
 | Several apps running at once, kept apart from each other by the Lua runtime ([Apps from others](#apps-from-others)) | Isolation by the CPU (user mode); sending apps between devices |
 | Booting from an ISO (BIOS) | UEFI boot, installing to disk |
 | In-memory filesystem; kept across restarts on the Nothing Phone (3a) if chosen when building | Storage on other machines |
-| LLM access over plain HTTP | TLS, DNS |
+| LLM access over plain HTTP, and Claude directly over TLS 1.3 with post-quantum key exchange ([below](#claude-directly-without-a-computer)) | TLS to other servers, IPv6 |
 
 ## Requirements
 
@@ -189,11 +189,11 @@ Running the ARM kernel at full speed needs the Android Virtualization Framework,
 
 tom-os calls the LLM over plain HTTP. The server is chosen with the kernel arguments `llm=IP:port` and `model=name` (`LLM=` and `MODEL=` for `make run`). Under QEMU user networking the host is reachable as `10.0.2.2`.
 
-When no model was given at boot and none was chosen before (as on the phone), tom-os asks before the first prompt which one writes the apps: (1) Qwen4-35B-A3B on the phone itself, if its model is on the userdata partition; (2) Claude, through `tools/claude_gateway.py` on a computer in the same network (tom-os has no TLS, so the API key stays on that computer); (3) another LLM server in the same network that speaks chat completions (llama.cpp, Ollama, LM Studio). The answer is kept with the settings; `/llm` asks again. Where nothing can be kept, it is asked at every start.
+When no model was given at boot and none was chosen before (as on the phone), tom-os asks before the first prompt which one writes the apps: (1) Qwen4-35B-A3B on the phone itself, if its model is on the userdata partition; (2) Claude, by the Anthropic API directly over TLS ([below](#claude-directly-without-a-computer); it asks for the API key if none is kept: typed, or given by a computer with `/apikey`); (3) an LLM server in the same network that speaks chat completions (llama.cpp, Ollama, LM Studio, or `tools/claude_gateway.py`, which keeps the API key on the computer). The answer is kept with the settings; `/llm` asks again. Where nothing can be kept, it is asked at every start.
 
 ### With Claude
 
-tom-os has no TLS, so a small gateway runs on the host. The API key stays on the host and never enters the VM.
+Through a small gateway on the host, the API key stays on the host and never enters the VM. (tom-os can also call Claude itself, with the key on the device: see the next section.)
 
 ```sh
 pip install anthropic
@@ -213,6 +213,26 @@ The default model is `claude-opus-5-5`. Change it with `--model` and `--effort`.
 The gateway prints a line when a request arrives, a progress line every 15 seconds while Claude is writing, and a line when the reply is sent. Writing a whole app can take a minute or two per reply; tom-os shows the seconds that have passed (`thinking... 42 s`). Pressing `Ctrl-C` cancels the request.
 
 The gateway streams Claude's reply and sends tom-os a space every few seconds while it waits, so a long reply never looks like a dead connection. If something fails, tom-os says at which step (connecting, sending the request, waiting for the reply) and the gateway prints the error from the Claude API.
+
+### Claude directly, without a computer
+
+tom-os can call the Messages API at `api.anthropic.com` itself, over TLS, so a phone on Wi-Fi (an iPhone's hotspot, for example) needs no computer:
+
+```
+/set llm anthropic         # or choose 2 with /llm
+/apikey new                # the key, given by a computer (python3 tools/give_key.py there)
+/set key sk-ant-...        # or typed (an API key from console.anthropic.com)
+```
+
+Both keep the same key. `/info` shows the settings (only the key's last four characters); `/set llm 10.0.2.2:8080` goes back to a gateway and `/apikey forget` (or `/set key off`) removes the key. Under QEMU the same works with user networking, which reaches the internet.
+
+What the connection uses, and nothing else (`rust/src/tls.rs`): TLS 1.3; the key exchange X25519MLKEM768, in which ML-KEM-768 (FIPS 203) is combined with X25519, so that what is recorded now cannot be decrypted by a quantum computer later, nor if one of the two turns out to be broken; ChaCha20-Poly1305; and the server's key and certificates in RSA, checked up to Google Trust Services' RSA roots (`rust/src/roots.rs`, written by `tools/make_roots.py`). Certificates on elliptic curves of 256 bits (P-256) are refused on purpose: in December 2026 the NSA, CISA and the ONCD advised moving off elliptic curves other than P-384 and P-521 after AI labs reported new results, and did not name RSA; api.anthropic.com offers both kinds, and tom-os asks for RSA. A server that cannot do this is refused rather than met halfway. All of it is written in this repository (`keccak.rs`, `mlkem.rs`, `rsa.rs`, `x509.rs`, `dns.rs`), and checked against OpenSSL by `make test-host`; `make test-host-online` also connects to api.anthropic.com and to `openssl s_server` (OpenSSL 3.5 or later).
+
+Things to know:
+
+- The key is kept in tom-os's settings. With storage (`make phone STORAGE=1`) it is saved on the phone, unencrypted, so anyone who can start their own software on the phone can read it. Use a key of its own with a low spending limit (Console -> Limits), and remove it with `/apikey forget`.
+- The phone has no clock. Certificates are then checked against the day the image was built: an expired one is still refused, but not one that is not valid yet.
+- Replies are streamed (server-sent events) and put together when complete; the model is `claude-opus-5-5` unless `/set model` names another, with adaptive thinking at medium effort.
 
 ### With a local LLM on the host
 
@@ -361,7 +381,7 @@ On macOS, `make run-gui` also starts QEMU with `-display cocoa,zoom-to-fit=on`, 
 | `/key` | The code of this device's key, with which apps made here are signed when they are passed on |
 | `/clear` | Forget the conversation |
 | `/info` | Memory, network, storage, the source of random numbers, and LLM settings |
-| `/llm` | Choose which model writes the apps: the phone's own, Claude through a gateway, or another server (asked at the first start) |
+| `/llm` | Choose which model writes the apps: the phone's own, Claude directly, or a server in the network (asked at the first start) |
 | `/set llm <IP:port>` `/set model <name>` `/set path <path>` | Change the LLM server and model after boot |
 | `/halt` `/reboot` | Power off, reboot |
 
@@ -541,8 +561,8 @@ An app somebody gave you should not be able to do more than be a good or a bad a
 - **What there is no function for.** Network, the LLM, settings, the Wi-Fi key, other apps, starting programs, native code. `load` takes source text only.
 - **Limits.** 1 MiB and 64 files of data per app, 512 KiB and 64 files of program, 16 MiB in all; 12 to 64 MiB of memory per running app; 32 open files; sounds of at most a minute.
 - **Looks.** The status bar begins with the name the kernel knows the app by, and says `(received)` for one that came with `/install`. An app can paint anything below the bar, including something that looks like the home screen: type passwords only when the bar says `tom-os`.
-- **Passing on.** Only the program is passed on, never what the app has kept. With `/send` a device answers questions from its own network, and with `/receive` another one asks; the port (UDP 7843) is open only while one of the two runs, and nothing can be pushed onto a device. Each question and each answer carries a new X25519 key, and what is passed on is encrypted (ChaCha20) and checked (HMAC-SHA256) with the keys made from them (`rust/src/pass.rs`). Others on the network can still see that something was passed on, between which devices, and about how big it was, and they can offer apps of their own. Both screens show a code that follows from the contents and from both keys: compare them before answering `y`. If somebody stands in between, the two codes differ. The code says that it is the app your friend means; it does not say who wrote it or that it is harmless (that is what the isolation is for). Networks that keep devices apart (guest Wi-Fi, schools, shops) do not let this through; pass on a file then.
-- **Signatures.** Each device makes an Ed25519 key the first time it needs one, from its source of random numbers (`/info` names it: the CPU, the phone's random number generator, the browser, or a virtual machine's entropy device; without one, no key is made and nothing is passed on over the network). Apps made or changed on a device are signed with its key when they are packed; an app passed on unchanged keeps its author's signature. When adding an app, tom-os shows the code of the key it was signed with and which apps here came with the same key; an app whose signature is not right is refused. A newer version (a higher `version`) of an app that came with the same key replaces its program and keeps what it has kept. `/key` shows a device's own code, for friends to compare once. The key is kept with the settings (on the phone only with `STORAGE=1`, in a browser in its storage); without storage, a restart makes another key. A signature shows that the app comes from the device with that key, not who that is or that the app is harmless.
+- **Passing on.** Only the program is passed on, never what the app has kept. With `/send` a device answers questions from its own network, and with `/receive` another one asks; the port (UDP 7843) is open only while one of the two runs, and nothing can be pushed onto a device. Each question carries new ML-KEM-768 and X25519 keys, the answer a ciphertext for the first and an X25519 key, and what is passed on is encrypted (ChaCha20) and checked (HMAC-SHA256) with keys made from both secrets (`rust/src/pass.rs`): the same combination as the TLS connection to Claude, so that a recording made now cannot be decrypted by a quantum computer later. Others on the network can still see that something was passed on, between which devices, and about how big it was, and they can offer apps of their own. Both screens show a code that follows from the contents and from both keys: compare them before answering `y`. If somebody stands in between, the two codes differ. The code says that it is the app your friend means; it does not say who wrote it or that it is harmless (that is what the isolation is for). Networks that keep devices apart (guest Wi-Fi, schools, shops) do not let this through; pass on a file then.
+- **Signatures.** Each device makes a signing key the first time it needs one: an ML-DSA-87 key (FIPS 204, which a quantum computer cannot forge; `rust/src/mldsa.rs`) and an Ed25519 key beside it, and an app is signed with both (`rust/src/package.rs`). Apps signed by older versions with Ed25519 alone are still checked and shown as signed with an "old Ed25519 key"; they update only apps that came with that same old key, and a device that had such a key keeps it inside its new one (its code changes). The key is made from the device's source of random numbers (`/info` names it: the CPU, the phone's random number generator, the browser, or a virtual machine's entropy device; without one, no key is made and nothing is passed on over the network). Apps made or changed on a device are signed with its key when they are packed; an app passed on unchanged keeps its author's signature. When adding an app, tom-os shows the code of the key it was signed with and which apps here came with the same key; an app whose signature is not right is refused. A newer version (a higher `version`) of an app that came with the same key replaces its program and keeps what it has kept. `/key` shows a device's own code, for friends to compare once. The key is kept with the settings (on the phone only with `STORAGE=1`, in a browser in its storage); without storage, a restart makes another key. A signature shows that the app comes from the device with that key, not who that is or that the app is harmless.
 - **The model** sees programs (not data) and can write to `apps/` only. What comes from a received app is marked as data for it, and from then on until `/clear` you are asked before the model writes, deletes or starts anything.
 - **Packages** (`/pack`, `rust/src/package.rs`) carry the program and never the data. A package has a SHA-256 check value, which finds damage and identifies the program, and the signature described above. An author can ask that an app not be passed on (`share`), which `/pack` respects; nothing can enforce that on a device its owner controls.
 

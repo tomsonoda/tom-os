@@ -29,9 +29,10 @@ downloads, online play) is decided by a server.
 
 ## Needed before anything is sold
 
-1. **Checking signatures.** There are signatures now (Ed25519, a key per
-   device, updates from the same key keep the data), but written here
-   (`rust/src/curve25519.rs`), checked only against OpenSSL's results and not
+1. **Checking signatures.** There are signatures now (ML-DSA-87 with
+   Ed25519, a key per device, updates from the same key keep the data), but
+   written here (`rust/src/mldsa.rs`, `rust/src/curve25519.rs`), checked only
+   against OpenSSL's results and not
    reviewed by anybody else; for money, a reviewed implementation (or a review
    of this one) comes first. Still missing: the shop's key in the kernel, and a
    way to replace and to revoke keys.

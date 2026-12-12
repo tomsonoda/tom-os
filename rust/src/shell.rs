@@ -47,9 +47,13 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
                  tools/give_key.py there);  /apikey forget  removes it
   /mirror <ip>   show this screen, and taps, on a computer in the same
                  network (python3 tools/mirror_view.py there); /mirror off
-  /llm           choose which model writes the apps (asked at the first start)
+  /llm           choose which model writes the apps: the phone's own, Claude
+                 directly, or a server in the network (asked at the first start)
   /set llm <ip:port> | model <name> | path <url path>
                  change which LLM server and model are used
+  /set llm anthropic, /set key <sk-ant-...>
+                 call Claude directly over TLS, with this API key
+                 (kept on this device, unencrypted); /set key off
   /reboot, /halt
 ";
 
@@ -101,7 +105,16 @@ fn cmd_info() {
     };
     kprint!("sound  : {sound}{}\n", if sound::card().is_some() && sound::available() && crate::mirror::on() { ", and where the screen is mirrored" } else { "" });
     let get = |key| lossy(&agent::setting(key));
-    kprint!("llm    : http://{}{}  model={}\n", get("llm"), get("path"), get("model"));
+    if agent::direct() {
+        kprint!(
+            "llm    : https://{}/v1/messages  model={}  key={}\n         TLS 1.3, X25519MLKEM768, ChaCha20-Poly1305, RSA certificates\n",
+            crate::claude::HOST,
+            lossy(&agent::model()),
+            agent::key_shown()
+        );
+    } else {
+        kprint!("llm    : http://{}{}  model={}\n", get("llm"), get("path"), get("model"));
+    }
 }
 
 fn cmd_display(arg: &str) {
@@ -187,6 +200,7 @@ fn signed_how(path: &str) {
     match apps::open_package(path.as_bytes()).map(|p| p.signer()) {
         Ok(package::Signer::Key(k)) if apps::own_public() == Some(k) => kprint!("signed with this device's key: {}\n", package::key_code(&k)),
         Ok(package::Signer::Key(k)) => kprint!("signed, by its author, with key {}\n", package::key_code(&k)),
+        Ok(package::Signer::Old(k)) => kprint!("signed, by its author, with an old Ed25519 key {}\n", package::key_code(&k)),
         Ok(_) => match apps::own_key() {
             Err(e) => kprint!("not signed: {e}\n"),
             Ok(_) => kprint!("not signed\n"),
@@ -207,11 +221,16 @@ fn add(p: &package::Package) {
         package::Signer::Wrong => return error("its signature is not right: it was changed after it was signed; not added"),
         package::Signer::None => String::from("not signed"),
         package::Signer::Key(k) if apps::own_public() == Some(k) => format!("signed with this device's key ({})", package::key_code(&k)),
-        package::Signer::Key(k) => {
-            let known = apps::signed_by(&k);
+        package::Signer::Key(k) | package::Signer::Old(k) => {
+            let known = apps::signed_by(signer);
             let names: Vec<String> = known.iter().map(|n| plain_line(n)).collect();
             format!(
-                "signed with key {}{}",
+                "signed with {}key {}{}",
+                if matches!(signer, package::Signer::Old(_)) {
+                    "an old Ed25519 key (a quantum computer could forge it), "
+                } else {
+                    ""
+                },
                 package::key_code(&k),
                 if names.is_empty() { String::from(" (no app here has this key yet)") } else { format!(" (the key of: {})", names.join(", ")) }
             )
@@ -315,12 +334,12 @@ pub fn choose_llm(first: bool) {
     };
     let current = agent::setting("llm");
     // what a server in the network is offered as at first: the one used now
-    let server = if current == b"phone" { String::from("10.0.2.2:8080") } else { lossy(&current) };
+    let server = if current == b"phone" || agent::direct() { String::from("10.0.2.2:8080") } else { lossy(&current) };
     kprint!(
         "\x1b[1mWhich model should write the apps?\x1b[0m\n  \
          1  Qwen4-35B-A3B on this phone: no network or account needed; 4 to 5 tokens a second{not_here}\n  \
-         2  Claude (Anthropic API), through tools/claude_gateway.py on a computer in the same network\n  \
-         3  Another LLM server in the same network (llama.cpp, Ollama, LM Studio: OpenAI-style chat completions)\n"
+         2  Claude, by the Anthropic API directly (over TLS; needs the Internet, Wi-Fi on a phone, and an API key)\n  \
+         3  An LLM server in the same network (llama.cpp, Ollama, LM Studio, or tools/claude_gateway.py)\n"
     );
     let choice = loop {
         let hint = if first { "Number (/llm asks again later): " } else { "Number (empty: no change): " };
@@ -340,25 +359,35 @@ pub fn choose_llm(first: bool) {
             kprint!("The model on this phone writes the apps. It is read in now (a few minutes the first time).\n");
         }
         "2" => {
-            kprint!(
-                "On a computer in the same network (or connected by the USB cable), with an Anthropic API key:\n  \
-                 pip install anthropic\n  \
-                 export ANTHROPIC_API_KEY=...\n  \
-                 python3 tools/claude_gateway.py --bind 0.0.0.0\n\
-                 (with the USB cable the computer is 10.0.2.2). The key stays on that computer.\n"
-            );
-            if !ask_server("The computer's address and port: ", &server) {
+            if crate::apikey::kept().is_none() {
+                kprint!(
+                    "No Anthropic API key is kept here (console.anthropic.com makes one).\n\
+                     Type it, or leave the line empty to take it from a computer connected to this machine\n\
+                     (python3 tools/give_key.py there; nothing to type here).\n"
+                );
+                let Some(key) = ask_line("API key (sk-ant-...): ", "") else { return };
+                if key.is_empty() {
+                    crate::apikey::command("new");
+                } else if !crate::apikey::keep(key.as_bytes()) {
+                    kprint!("That is not an API key. /set key sk-ant-... or /apikey new gives one later.\n");
+                }
+            }
+            // ("default": Claude Opus 5.5)
+            if !keep_setting("llm", "anthropic") || !keep_setting("model", "default") {
                 return;
             }
-            // (the gateway chooses the Claude model: --model)
-            if !keep_setting("model", "default") || !keep_setting("path", "/v1/chat/completions") {
-                return;
+            if crate::apikey::kept().is_none() {
+                kprint!("Still no key: /apikey new (from a computer) or /set key sk-ant-... before asking.\n");
+            }
+            if !crate::net::up() {
+                kprint!("There is no network yet: /wifi <name> joins one.\n");
             }
         }
         _ => {
             kprint!(
                 "The server must answer chat completions with tools (POST /v1/chat/completions).\n\
-                 Usual ports: llama.cpp 8080, Ollama 11434, LM Studio 1234; with the USB cable the computer is 10.0.2.2.\n"
+                 Usual ports: llama.cpp 8080, Ollama 11434, LM Studio 1234; with the USB cable the computer is 10.0.2.2.\n\
+                 Claude through a computer: python3 tools/claude_gateway.py --bind 0.0.0.0 there (port 8080; the key stays there).\n"
             );
             if !ask_server("The server's address and port: ", &server) {
                 return;
@@ -475,9 +504,9 @@ fn command(line: &[u8]) {
         "/install" => install(arg.as_bytes()),
         "/key" => match apps::own_key() {
             Ok(key) => kprint!(
-                "this device's key: {}\nApps made here are signed with it. A friend who has an app of yours can see \
+                "this device's key: {}\nApps made here are signed with it (ML-DSA-87 and Ed25519). A friend who has an app of yours can see \
                  whether a new one comes from the same key.{}\n",
-                package::key_code(&key.public),
+                package::key_code(&key.id()),
                 if store::kept() { "" } else { "\nNothing is kept on this machine: after a restart it has another key." }
             ),
             Err(e) => error(&e),
@@ -499,12 +528,29 @@ fn command(line: &[u8]) {
             console(b"conversation cleared\n");
         }
         "/set" => match arg.split_once(' ').map(|(key, value)| (key, value.trim())) {
+            // (the same key /apikey keeps; typing it is for a computer's keyboard)
+            Some(("key", "off")) => crate::apikey::forget(),
+            Some(("key", value)) => {
+                if crate::apikey::keep(value.as_bytes()) {
+                    let saved = if store::kept() { " (kept on this device, unencrypted)" } else { "" };
+                    kprint!("key = {}{saved}\n", agent::key_shown());
+                } else {
+                    console(b"not an API key (one line, 16 to 512 letters, digits and signs)\n");
+                }
+            }
             Some((key, value)) if agent::set(key, value.as_bytes()) => {
                 store::set(key, Some(value.as_bytes()));
                 kprint!("{key} = {}\n", lossy(&agent::setting(key)));
+                if key == "llm" && agent::direct() {
+                    kprint!(
+                        "calling Claude directly (https://{}, ML-KEM + X25519, RSA certificates); key: {}\n",
+                        crate::claude::HOST,
+                        agent::key_shown()
+                    );
+                }
             }
-            Some(("llm", value)) => kprint!("not an address: '{value}' (expected IP:port, such as 192.168.1.10:8080)\n"),
-            _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
+            Some(("llm", value)) => kprint!("not an address: '{value}' (expected IP:port, such as 192.168.1.10:8080, or anthropic)\n"),
+            _ => console(b"usage: /set llm <ip:port> | /set llm anthropic | /set key <sk-ant-...> | /set model <name> | /set path <url path>\n"),
         },
         "/info" => cmd_info(),
         "/llm" => choose_llm(false),

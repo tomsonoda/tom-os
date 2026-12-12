@@ -25,7 +25,7 @@ def main():
     try:
         def asked():
             vm.expect("Which model should write the apps?", 60)
-            vm.expect("3  Another LLM server")
+            vm.expect("3  An LLM server in the same network")
             vm.expect("Number")
         step("the first start asks which model writes the apps", asked)
 
@@ -46,10 +46,22 @@ def main():
             vm.command("/llm", "Which model should write the apps?", "Number (empty: no change)")
             vm.command("", PROMPT)
             vm.command("/info", "http://10.0.2.2:%d/v1/chat/completions  model=mock" % port, PROMPT)
+        step("/llm asks again; empty changes nothing", again)
+
+        def direct():
             vm.command("/llm", "Number (empty: no change)")
-            vm.command("2", "tools/claude_gateway.py --bind 0.0.0.0", "address and port: ")
-            vm.command(CLEAR + "10.0.2.2:%d" % port, "llm = 10.0.2.2:%d, model = default" % port, PROMPT)
-        step("/llm asks again; empty changes nothing; Claude through the gateway", again)
+            vm.command("2", "No Anthropic API key is kept", "API key (sk-ant-...): ")
+            vm.command("sk-ant-not-a-real-key-0000wxyz", "llm = anthropic, model = default", PROMPT)
+            vm.command("/info", "https://api.anthropic.com/v1/messages  model=claude-opus-5-5  key=...wxyz", PROMPT)
+            vm.command("/apikey", "it ends in ...wxyz", PROMPT)
+            # with a key kept, it is not asked for again; the gateway is a server in the network
+            vm.command("/llm", "Number (empty: no change)")
+            vm.command("3", "tools/claude_gateway.py --bind 0.0.0.0", "address and port: ")
+            vm.command(CLEAR + "10.0.2.2:%d" % port, "Model name")
+            vm.command(CLEAR + "mock", "llm = 10.0.2.2:%d, model = mock" % port, PROMPT)
+            vm.command("/llm", "Number (empty: no change)")
+            vm.command("2", "llm = anthropic, model = default", PROMPT)
+        step("Claude directly: the API key is typed or kept by /apikey; the gateway is option 3", direct)
     finally:
         vm.proc.kill()
     print("all %d steps passed" % steps)

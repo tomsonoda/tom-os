@@ -73,7 +73,18 @@ fn status() {
     }
 }
 
-fn forget() {
+/// Keeps a key typed with /set key; false if it is not one.
+pub fn keep(key: &[u8]) -> bool {
+    if !acceptable(key) {
+        return false;
+    }
+    store::set(SETTING, Some(key));
+    store::flush();
+    true
+}
+
+/// Removes the kept key (/apikey forget, /set key off).
+pub fn forget() {
     if kept().is_none() {
         return kprint!("no key is kept\n");
     }

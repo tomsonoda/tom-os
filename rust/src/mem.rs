@@ -309,6 +309,12 @@ pub fn arg(key: &str) -> Option<String> {
 /// must run once, before anything allocates.
 pub unsafe fn init(boot_arg: usize) {
     let info = unsafe { boot::info(boot_arg) };
+    // The boot loader may have left the command line where the heap begins
+    // (QEMU puts it just behind the kernel): copied away before the heap's
+    // first block is written over it.
+    let mut line = [0u8; 1024];
+    let n = info.command_line.len().min(line.len());
+    line[..n].copy_from_slice(&info.command_line[..n]);
     let h = heap();
     h.lo = (info.heap_base + 15) & !15;
     h.hi = (info.heap_base + info.heap_len) & !15;
@@ -320,5 +326,5 @@ pub unsafe fn init(boot_arg: usize) {
         h.list_insert(first);
     }
 
-    COMMAND_LINE.with(|line| *line = info.command_line.to_vec());
+    COMMAND_LINE.with(|kept| *kept = line[..n].to_vec());
 }

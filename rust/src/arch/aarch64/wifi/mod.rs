@@ -299,4 +299,8 @@ impl net::Card for Card {
     fn lease(&self) -> Option<(u32, u32, u32)> {
         STATION.with(|s| s.as_ref().and_then(Station::lease))
     }
+
+    fn dns(&self) -> Option<u32> {
+        STATION.with(|s| s.as_ref().and_then(Station::dns))
+    }
 }

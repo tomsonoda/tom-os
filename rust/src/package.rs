@@ -14,9 +14,22 @@
 //! same content. A seal is something said about the content by its SHA-256,
 //! such as a signature; it can be added without changing the content.
 //!
-//! The one kind of seal that is checked: "ed25519", an Ed25519 public key
-//! (32 bytes) and its signature (64) of "tom-os app\0" and the SHA-256 of
-//! the content. It shows that the app was packed with that key, which each
+//! The seal that apps are signed with: "ml-dsa-87+ed25519", two public keys
+//! and two signatures, by both, of the same: "tom-os app 2\0", the SHA-256
+//! of the content, and both public keys. That is, the Ed25519 public key
+//! (32 bytes), the ML-DSA-87 one (FIPS 204; 2592), the Ed25519 signature
+//! (64) and the ML-DSA-87 one (4627, with the context "tom-os app"). Both
+//! must be right. ML-DSA is there because a quantum computer could forge
+//! Ed25519 signatures (and the NSA, CISA and the ONCD advised in December
+//! 2026 to move off EdDSA); Ed25519 stays beside it while ML-DSA is new.
+//! A key is known by the SHA-256 of both public keys.
+//!
+//! Older apps carry "ed25519" only: an Ed25519 public key (32 bytes) and its
+//! signature (64) of "tom-os app\0" and the SHA-256 of the content. Those
+//! are still checked and shown, as an old key; an app signed so is never
+//! taken for one with a new key, so they cannot update each other.
+//!
+//! A signature shows that the app was packed with that key, which each
 //! device makes for itself; not who that is (people compare the key's code
 //! for that), and not that the app does no harm. The "author" fact is still
 //! whatever the sender wrote.
@@ -30,7 +43,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::curve25519::{SigningKey, verify};
+use crate::curve25519::{self, SigningKey};
+use crate::keccak::shake256;
+use crate::mldsa;
 use crate::sha256::sha256;
 use crate::vault;
 
@@ -167,7 +182,7 @@ impl Package {
         if self.files.len() > FILES || self.files.iter().map(|f| f.1.len()).sum::<usize>() > BYTES {
             return Err("it is too big");
         }
-        if self.seals.len() > SEALS || self.seals.iter().any(|s| !fine(&s.0, 32) || s.1.len() > 2000) {
+        if self.seals.len() > SEALS || self.seals.iter().any(|s| !fine(&s.0, 32) || s.1.len() > 8000) {
             return Err("its seals are not acceptable");
         }
         if !self.files.is_sorted_by(|a, b| a.0 < b.0) {
@@ -235,37 +250,93 @@ impl Package {
     }
 }
 
-pub const SIGNATURE: &[u8] = b"ed25519";
+/// The seal apps are signed with now.
+pub const SIGNATURE: &[u8] = b"ml-dsa-87+ed25519";
+/// The seal of older apps: Ed25519 alone.
+pub const OLD_SIGNATURE: &[u8] = b"ed25519";
+const CONTEXT: &[u8] = b"tom-os app";
+const HYBRID: usize = 32 + mldsa::PUBLIC + 64 + mldsa::SIGNATURE;
 
 /// Who packed it, as far as the seals show.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Signer {
     None,
+    /// ML-DSA-87 and Ed25519; what both public keys hash to
     Key([u8; 32]),
+    /// Ed25519 alone (older apps): its public key
+    Old([u8; 32]),
     /// a signature that is not right: something was changed
     Wrong,
+}
+
+/// A device's key for signing apps: an Ed25519 key and an ML-DSA-87 key,
+/// both made from one seed.
+pub struct AppKey {
+    ed: SigningKey,
+    public: Vec<u8>,
+    secret: Vec<u8>,
+}
+
+impl AppKey {
+    pub fn from_seed(seed: &[u8; 32]) -> AppKey {
+        // (the Ed25519 key is the one older versions made from this seed)
+        let (public, secret) = mldsa::key_pair(&shake256::<32>(&[b"tom-os ml-dsa\0", seed]));
+        AppKey { ed: SigningKey::from_seed(seed), public, secret }
+    }
+
+    /// What the key is known by.
+    pub fn id(&self) -> [u8; 32] {
+        key_id(&self.ed.public, &self.public)
+    }
+}
+
+fn key_id(ed: &[u8; 32], ml: &[u8]) -> [u8; 32] {
+    sha256(&[&b"tom-os key 2\0"[..], ed, ml].concat())
 }
 
 fn signed(digest: &[u8; 32]) -> Vec<u8> {
     [&b"tom-os app\0"[..], digest].concat()
 }
 
-/// Who signed the content with this digest, as the seals say.
+fn signed_hybrid(digest: &[u8; 32], ed: &[u8; 32], ml: &[u8]) -> Vec<u8> {
+    [&b"tom-os app 2\0"[..], digest, ed, ml].concat()
+}
+
+fn check_hybrid(digest: &[u8; 32], value: &[u8]) -> Option<[u8; 32]> {
+    if value.len() != HYBRID {
+        return None;
+    }
+    let (ed, rest) = value.split_first_chunk::<32>()?;
+    let (ml, rest) = rest.split_at(mldsa::PUBLIC);
+    let (ed_sig, ml_sig) = rest.split_first_chunk::<64>()?;
+    let message = signed_hybrid(digest, ed, ml);
+    (curve25519::verify(ed, &message, ed_sig) && mldsa::verify(ml, CONTEXT, &message, ml_sig)).then(|| key_id(ed, ml))
+}
+
+fn check_old(digest: &[u8; 32], value: &[u8]) -> Option<[u8; 32]> {
+    let key: [u8; 32] = value.get(..32)?.try_into().ok()?;
+    let sig: [u8; 64] = value.get(32..)?.try_into().ok()?;
+    curve25519::verify(&key, &signed(digest), &sig).then_some(key)
+}
+
+/// Who signed the content with this digest, as the seals say. Any
+/// signature that is not right spoils it; a new one counts before an old.
 pub fn signer(digest: &[u8; 32], seals: &[Pair]) -> Signer {
-    let mut found = Signer::None;
-    for (_, value) in seals.iter().filter(|s| s.0 == SIGNATURE) {
-        let key: Option<[u8; 32]> = value.get(..32).and_then(|k| k.try_into().ok());
-        let sig: Option<[u8; 64]> = value.get(32..).and_then(|s| s.try_into().ok());
-        match (key, sig) {
-            (Some(key), Some(sig)) if verify(&key, &signed(digest), &sig) => {
-                if found == Signer::None {
-                    found = Signer::Key(key);
-                }
-            }
-            _ => return Signer::Wrong,
+    let (mut new, mut old) = (None, None);
+    for (kind, value) in seals {
+        if kind == SIGNATURE {
+            let Some(id) = check_hybrid(digest, value) else { return Signer::Wrong };
+            new = new.or(Some(id));
+        } else if kind == OLD_SIGNATURE {
+            let Some(key) = check_old(digest, value) else { return Signer::Wrong };
+            old = old.or(Some(key));
         }
     }
-    found
+    match (new, old) {
+        (Some(id), _) => Signer::Key(id),
+        (None, Some(key)) => Signer::Old(key),
+        (None, None) => Signer::None,
+    }
 }
 
 /// The code of a public key, to compare: 100 bits, as 20 letters.
@@ -285,11 +356,15 @@ pub fn key_code(public: &[u8; 32]) -> String {
 }
 
 impl Package {
-    /// Signs it with the key, in place of other signatures.
-    pub fn sign(&mut self, key: &SigningKey) {
+    /// Signs it with the key, in place of other signatures (also old ones).
+    /// The ML-DSA signature is the deterministic kind.
+    pub fn sign(&mut self, key: &AppKey) {
         let digest = self.digest();
-        self.seals.retain(|s| s.0 != SIGNATURE);
-        self.seals.push((SIGNATURE.to_vec(), [&key.public[..], &key.sign(&signed(&digest))].concat()));
+        self.seals.retain(|s| s.0 != SIGNATURE && s.0 != OLD_SIGNATURE);
+        let message = signed_hybrid(&digest, &key.ed.public, &key.public);
+        let ml_sig = mldsa::sign(&key.secret, CONTEXT, &message, &[0; 32]);
+        let seal = [&key.ed.public[..], &key.public, &key.ed.sign(&message), &ml_sig].concat();
+        self.seals.push((SIGNATURE.to_vec(), seal));
     }
 
     pub fn signer(&self) -> Signer {
@@ -374,17 +449,49 @@ mod tests {
         out
     }
 
+    /// How older versions signed.
+    fn sign_old(p: &mut Package, key: &SigningKey) {
+        let digest = p.digest();
+        p.seals.push((OLD_SIGNATURE.to_vec(), [&key.public[..], &key.sign(&signed(&digest))].concat()));
+    }
+
+    #[test]
+    fn old_signatures() {
+        let key = SigningKey::from_seed(&[1; 32]);
+        let mut p = some();
+        sign_old(&mut p, &key);
+        let back = Package::unpack(&p.pack().unwrap()).unwrap();
+        assert_eq!(back.signer(), Signer::Old(key.public));
+        let mut changed = back.clone();
+        changed.files[1].1.push(b' ');
+        assert_eq!(changed.signer(), Signer::Wrong);
+        // signing again puts the new seal in place of the old one
+        let new = AppKey::from_seed(&[1; 32]);
+        let mut again = back.clone();
+        again.sign(&new);
+        assert_eq!(again.seals.len(), 1);
+        assert_eq!(again.signer(), Signer::Key(new.id()));
+        // with both, the new one counts; a wrong old one still spoils it
+        sign_old(&mut again, &key);
+        assert_eq!(again.signer(), Signer::Key(new.id()));
+        again.seals[1].1[40] ^= 1;
+        assert_eq!(again.signer(), Signer::Wrong);
+    }
+
     #[test]
     fn signatures() {
-        let key = SigningKey::from_seed(&[1; 32]);
+        let key = AppKey::from_seed(&[1; 32]);
+        assert_eq!(key.public.len(), mldsa::PUBLIC);
         let mut p = some();
         assert_eq!(p.signer(), Signer::None);
         p.sign(&key);
         p.sign(&key); // once only
         assert_eq!(p.seals.len(), 1);
+        assert_eq!(p.seals[0].1.len(), HYBRID);
         let back = Package::unpack(&p.pack().unwrap()).unwrap();
-        assert_eq!(back.signer(), Signer::Key(key.public));
-        assert_eq!(Origin::of(&back).signer(), Signer::Key(key.public));
+        assert_eq!(back.signer(), Signer::Key(key.id()));
+        assert_eq!(Origin::of(&back).signer(), Signer::Key(key.id()));
+        assert_eq!(Origin::decode(&Origin::of(&back).encode()).unwrap().signer(), Signer::Key(key.id()));
         // a changed program, with the old signature
         let mut changed = back.clone();
         changed.files[1].1.push(b' ');
@@ -392,21 +499,37 @@ mod tests {
         let mut changed = back.clone();
         changed.facts.set(b"author", b"somebody else");
         assert_eq!(changed.signer(), Signer::Wrong);
-        // another key in place of the signer's, or a broken seal
-        let mut other = back.clone();
-        other.seals[0].1[..32].copy_from_slice(&SigningKey::from_seed(&[2; 32]).public);
-        assert_eq!(other.signer(), Signer::Wrong);
+        // another key in place of either of the signer's, either signature
+        // broken, or a short seal
+        let other = AppKey::from_seed(&[2; 32]);
+        let mut swapped = back.clone();
+        swapped.seals[0].1[..32].copy_from_slice(&other.ed.public);
+        assert_eq!(swapped.signer(), Signer::Wrong);
+        let mut swapped = back.clone();
+        swapped.seals[0].1[32..32 + mldsa::PUBLIC].copy_from_slice(&other.public);
+        assert_eq!(swapped.signer(), Signer::Wrong);
+        for at in [32 + mldsa::PUBLIC + 5, HYBRID - 200] {
+            let mut broken = back.clone();
+            broken.seals[0].1[at] ^= 1;
+            assert_eq!(broken.signer(), Signer::Wrong, "{at}");
+        }
         let mut short = back.clone();
         short.seals[0].1.pop();
         assert_eq!(short.signer(), Signer::Wrong);
+        // Ed25519 alone, from the same seal, is not enough to pass for it
+        let mut stripped = back.clone();
+        let v = &stripped.seals[0].1;
+        let ed_only = [&v[..32], &v[32 + mldsa::PUBLIC..32 + mldsa::PUBLIC + 64]].concat();
+        stripped.seals[0] = (OLD_SIGNATURE.to_vec(), ed_only);
+        assert_eq!(stripped.signer(), Signer::Wrong);
         // a second signature that is not right spoils it
         let mut two = back.clone();
-        two.seals.push((SIGNATURE.to_vec(), vec![0; 96]));
+        two.seals.push((SIGNATURE.to_vec(), vec![0; HYBRID]));
         assert_eq!(two.signer(), Signer::Wrong);
         // other kinds are not looked at
         let mut odd = back.clone();
         odd.seals.push((b"other".to_vec(), vec![0; 5]));
-        assert_eq!(odd.signer(), Signer::Key(key.public));
+        assert_eq!(odd.signer(), Signer::Key(key.id()));
     }
 
     #[test]
