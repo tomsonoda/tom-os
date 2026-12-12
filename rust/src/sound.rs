@@ -39,7 +39,9 @@ pub enum Wave {
     Triangle,
     Saw,
     Noise,
-    /// a struck string: a tone and two overtones that fade away
+    /// a struck string: a tone and its octaves, fading away (only octaves:
+    /// a small speaker that loses the low tone still plays the same note,
+    /// where a third overtone, a fifth higher, would be heard instead)
     Piano,
 }
 
@@ -80,7 +82,8 @@ impl Source {
                     Wave::Sine => sine[(p >> 24) as usize] as i32,
                     Wave::Piano => {
                         let at = |m: u32| sine[(p.wrapping_mul(m) >> 24) as usize] as i32;
-                        (at(1) * 4 + at(2) * 2 + at(3)) * 4 / 7 * 3 / 4
+                        // (at most 7 times a sine: brought to the others' 24000)
+                        (at(1) * 4 + at(2) * 2 + at(4)) * 24 / (7 * 32)
                     }
                     Wave::Triangle => {
                         let t = (p >> 16) as i32; // 0..65535
@@ -143,6 +146,17 @@ pub fn card() -> Option<&'static str> {
     SYNTH.with(|s| s.as_ref().is_some_and(|s| s.card)).then(arch::sound::name)
 }
 
+/// Several loud voices together: above KNEE the sum is squeezed instead of
+/// cut off, since a wave cut flat sounds as other, wrong notes (the sum and
+/// difference of what is played).
+fn limit(s: i32) -> i16 {
+    const KNEE: i32 = 20000;
+    const ROOM: i32 = 32767 - KNEE;
+    let a = s.abs();
+    let a = if a <= KNEE { a } else { KNEE + ROOM * (a - KNEE) / (a - KNEE + ROOM) };
+    (if s < 0 { -a } else { a }) as i16
+}
+
 impl Synth {
     /// Mixes the next `out.len()` (at most MOST) frames of all voices.
     fn mix(&mut self, out: &mut [i16]) {
@@ -180,7 +194,7 @@ impl Synth {
             true
         });
         for (o, &s) in out.iter_mut().zip(acc.iter()) {
-            *o = s.clamp(-32768, 32767) as i16;
+            *o = limit(s);
         }
         if let Some(tap) = &mut self.tap
             && out.iter().any(|&s| s != 0)

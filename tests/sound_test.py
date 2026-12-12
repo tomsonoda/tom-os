@@ -25,8 +25,20 @@ SCRIPT = (
     "sound.tone(440, 600, 'sine', 0.4) sound.tone(660, 600, 'sine', 0.4) sound.wait() tomos.sleep(400) "
     "sound.tone(330, 5000, 'square') tomos.sleep(300) sound.stop() tomos.sleep(400) "
     "local s = {} for i = 1, 11025 do s[i] = math.sin(i * 2 * math.pi * 1000 / 22050) end "
-    "sound.play(s, 22050) sound.wait() print('played')"
+    "sound.play(s, 22050) sound.wait() tomos.sleep(400) "
+    # three piano keys at once, as fingers on a piano app press them
+    "for _, m in ipairs({60, 64, 67}) do sound.tone(sound.freq(m), 1200, 'piano', 0.6) end sound.wait() tomos.sleep(400) "
+    # keys of a piano one after another, each at its own pitch
+    "for _, m in ipairs(KEYS) do sound.tone(sound.freq(m), 350, 'piano', 0.6) sound.wait() tomos.sleep(300) end "
+    "print('played')"
 )
+# the keys of the last part: from a low C to a high one, black keys too
+KEYS = [48, 53, 57, 60, 61, 64, 66, 69, 70, 72, 76, 79, 81, 84]
+SCRIPT = SCRIPT.replace("ipairs(KEYS)", "ipairs({%s})" % ", ".join(map(str, KEYS)))
+
+
+def midi_hz(m):
+    return 440 * 2 ** ((m - 69) / 12)
 
 
 def goertzel(x, rate, f):
@@ -103,7 +115,7 @@ def main():
         left = data[::ch]
         segs = segments(left, rate)
         lengths = ["%.2f" % ((b - a) / rate) for a, b in segs]
-        assert len(segs) == 5, "expected 5 sounds, heard %d: %s" % (len(segs), lengths)
+        assert len(segs) == 6 + len(KEYS), "expected %d sounds, heard %d: %s" % (6 + len(KEYS), len(segs), lengths)
 
         def check_tone():
             a, b = segs[0]
@@ -139,6 +151,32 @@ def main():
             assert abs(f - 1000) < 30, "sample playback pitch %.0f Hz" % f
             assert 0.4 < (b - a) / rate < 0.65, "0.5 s of samples took %.2f s" % ((b - a) / rate)
         step("a table of samples plays at its own rate (1 kHz at 22050 Hz)", check_samples)
+
+        def check_piano_chord():
+            a, b = segs[5]
+            x = left[a + 2000: a + 2000 + 9600]
+            # not cut flat: what is cut sounds as other notes
+            assert max(abs(v) for v in left[a:b]) < 32700, "the chord is cut off at full scale"
+            keys = [goertzel(x, rate, midi_hz(m)) for m in (60, 64, 67)]
+            # (what clipping makes: the differences of the keys, and their sums)
+            wrong = [goertzel(x, rate, f) for f in (midi_hz(67) - midi_hz(64), midi_hz(64) - midi_hz(60),
+                                                    midi_hz(60) + midi_hz(64), midi_hz(64) + midi_hz(67))]
+            assert min(keys) > 8 * max(wrong), "piano chord: keys %s, other notes %s" % (
+                ["%.0f" % k for k in keys], ["%.0f" % w for w in wrong])
+        step("three piano keys at once sound as those three notes, not cut", check_piano_chord)
+
+        def check_piano_keys():
+            for (a, b), m in zip(segs[6:], KEYS):
+                x = left[a + 400: a + 400 + 4800]
+                f = midi_hz(m)
+                at, below, above = (goertzel(x, rate, g) for g in (f, f / 2 ** (1 / 12), f * 2 ** (1 / 12)))
+                assert at > 4 * below and at > 4 * above, "key %d: at %.0f Hz %.0f, a semitone below %.0f, above %.0f" % (
+                    m, f, at, below, above)
+                # no overtone of another note (a fifth up, 3 times the pitch): a
+                # speaker that loses the low tone would play that note instead
+                fifth = goertzel(x, rate, 3 * f)
+                assert fifth * 8 < at, "key %d has a loud overtone a fifth up (%.0f against %.0f)" % (m, fifth, at)
+        step("each piano key sounds at its own pitch (sound.freq of its MIDI number)", check_piano_keys)
 
         def no_card():
             vm2 = boot_test.VM(port, gui=False)

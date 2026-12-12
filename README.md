@@ -495,7 +495,7 @@ Sound (when `sound.available()` is true). Every call except `wait` returns at on
 - `sound.play(samples, rate [, volume])` plays a table of numbers between -1 and 1
 - `sound.beep()`, `sound.stop()`, `sound.playing()`, `sound.wait()`
 - `sound.freq(note)`: the exact frequency of a note, by name (`"C#5"`, `"Eb3"`) or MIDI number (60 is middle C, 69 is A4 at 440 Hz)
-- The wave `'piano'` is a struck note: a tone with two overtones that fades to half every 0.35 s
+- The wave `'piano'` is a struck note: a tone and its octaves, fading to half every 0.35 s. Only octaves, so that a phone's small speaker, which loses low tones, still plays the same note (a third overtone, a fifth higher, would be heard instead). Sums of loud voices are squeezed rather than cut flat.
 
 Graphics (graphical mode only; `tomos.gui` tells an app whether it is available):
 

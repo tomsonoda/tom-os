@@ -14,7 +14,9 @@ local STEPS = { 0, 2, 4, 5, 7, 9, 11 }
 local NAMES = { "C", "D", "E", "F", "G", "A", "B" }
 local HAS_BLACK = { true, true, false, true, true, true, false }
 
-local low = 48                      -- the MIDI number of the leftmost key (C3)
+-- the MIDI number of the leftmost key: C4 (a phone's small speaker hardly
+-- plays notes below it)
+local low = 60
 local down = {}                     -- MIDI number -> true while a finger is on it
 
 -- the keys on the screen: rectangles with their MIDI number, black ones first
@@ -65,7 +67,7 @@ while true do
   end
   -- the band above: move the keys an octave down or up
   if ui.button(4, 4, 80, 36, "<") and low > 24 then low = low - 12 end
-  if ui.button(W - 84, 4, 80, 36, ">") and low < 72 then low = low + 12 end
+  if ui.button(W - 84, 4, 80, 36, ">") and low < 84 then low = low + 12 end
   ui.label(90, 4, W - 180, 36, "C" .. (low // 12 - 1) .. " - " .. white[#white].name, 0xFFFFFF)
   gfx.flip()
 end
