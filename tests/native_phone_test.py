@@ -18,7 +18,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FB, W, H = 0x60000000, 1080, 2392
-HOME, BAR, ACCENT = 0xF2F6F5, 0xF2F6F5, 0x0E9F8E
+HOME, BAR = 0xF2F6F5, 0xF2F6F5
 
 count = failed = 0
 
@@ -69,13 +69,16 @@ def main():
             data = open(raw, "rb").read()
             return lambda x, y: int.from_bytes(data[(y * W + x) * 4:(y * W + x) * 4 + 4], "little")
 
-        step("starts at EL2 with PSCI by smc and GICv3, and reaches the prompt", lambda: wait_for("tom-os>"))
+        # (no model is given on a phone's command line: its first start asks for one)
+        step("starts at EL2 with PSCI by smc and GICv3, and asks which model writes the apps",
+             lambda: wait_for("Number (/llm asks again later)"))
         time.sleep(1)
         px = pixels()
 
         def screen():
-            for (x, y, want, what) in [(20, 1200, HOME, "the home screen"), (20, 20, BAR, "the status bar"),
-                                       (540, 1050, ACCENT, "the tom-os mark in the middle")]:
+            # (the tom-os mark in the middle shows only while nothing is written:
+            # the question which model to use is)
+            for (x, y, want, what) in [(20, 1200, HOME, "the home screen"), (20, 20, BAR, "the status bar")]:
                 got = px(x, y) & 0xFFFFFF
                 assert got == want, "%s at (%d,%d): %06x, not %06x" % (what, x, y, got, want)
         step("draws the home screen into the boot loader's framebuffer, phone-sized", screen)
