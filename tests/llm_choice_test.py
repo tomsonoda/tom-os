@@ -36,7 +36,7 @@ def main():
             vm.command("make a game", "First choose which model writes the apps", PROMPT)))
 
         step("the phone's own model cannot be chosen where there is none", lambda: (
-            vm.command("1", "Its model is not on this machine", PROMPT)))
+            vm.command("1", "Its model is not on this ", PROMPT)  # (machine, or phone on ARM)))
 
         def server():
             vm.command("3", "Usual ports", "address and port: ")
