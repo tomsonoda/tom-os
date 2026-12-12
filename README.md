@@ -181,13 +181,15 @@ Without Wi-Fi, the USB cable does it: there the computer is `10.0.2.2` and the p
 
 The USB port (`usb.rs`) is a DWC3 controller the boot loader leaves powered and stopped; its accesses to memory go through the translation the boot loader set up for it, which lets them through as they are. `make phone-debug` makes an image in which the computer at the other end of the cable can read and write the phone's memory and call its firmware (`debug.rs`, `tools/phone_debug.py`), for writing drivers. Whoever is at the other end of the cable then controls the phone, so it is off in the ordinary image.
 
-**A model on the phone itself.** With a model written to the phone's userdata partition, tom-os writes apps without a server: Qwen4-35B-A3B runs in the kernel with an engine of this repository, at 4 to 5 tokens per second (`/set llm phone`; it is used by itself when a model is found). How it works, what limits it, and which other models (Gemma 4, Qwen 3.8) were looked at: [docs/phone-llm.md](docs/phone-llm.md).
+**A model on the phone itself.** With a model written to the phone's userdata partition, tom-os writes apps without a server: Qwen4-35B-A3B runs in the kernel with an engine of this repository, at 4 to 5 tokens per second (choose it at the first start, or `/llm`, or `/set llm phone`). How it works, what limits it, and which other models (Gemma 4, Qwen 3.8) were looked at: [docs/phone-llm.md](docs/phone-llm.md).
 
 Running the ARM kernel at full speed needs the Android Virtualization Framework, which only some devices offer for custom virtual machines; the kernel supports that kind of machine (`DEVICES=pci` above) but has not been tried there.
 
 ## Running
 
 tom-os calls the LLM over plain HTTP. The server is chosen with the kernel arguments `llm=IP:port` and `model=name` (`LLM=` and `MODEL=` for `make run`). Under QEMU user networking the host is reachable as `10.0.2.2`.
+
+When no model was given at boot and none was chosen before (as on the phone), tom-os asks before the first prompt which one writes the apps: (1) Qwen4-35B-A3B on the phone itself, if its model is on the userdata partition; (2) Claude, through `tools/claude_gateway.py` on a computer in the same network (tom-os has no TLS, so the API key stays on that computer); (3) another LLM server in the same network that speaks chat completions (llama.cpp, Ollama, LM Studio). The answer is kept with the settings; `/llm` asks again. Where nothing can be kept, it is asked at every start.
 
 ### With Claude
 
@@ -359,6 +361,7 @@ On macOS, `make run-gui` also starts QEMU with `-display cocoa,zoom-to-fit=on`, 
 | `/key` | The code of this device's key, with which apps made here are signed when they are passed on |
 | `/clear` | Forget the conversation |
 | `/info` | Memory, network, storage, the source of random numbers, and LLM settings |
+| `/llm` | Choose which model writes the apps: the phone's own, Claude through a gateway, or another server (asked at the first start) |
 | `/set llm <IP:port>` `/set model <name>` `/set path <path>` | Change the LLM server and model after boot |
 | `/halt` `/reboot` | Power off, reboot |
 

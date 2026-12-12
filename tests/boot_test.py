@@ -16,13 +16,14 @@ PROMPT = "tom-os>"
 
 
 class VM:
-    def __init__(self, port, gui=False, monitor=None, qmp=None, args="", qemu_args=(), netdev="user,id=n0", mac=None, rng=True):
+    def __init__(self, port, gui=False, monitor=None, qmp=None, args="", qemu_args=(), netdev="user,id=n0", mac=None, rng=True, llm=True):
         # TOMOS_ISO=<path> boots the CD image through GRUB instead of loading
         # the kernel directly; the LLM address is then set with /set.
         self.iso = os.environ.get("TOMOS_ISO")
         # TOMOS_ARCH=aarch64 tests the ARM version on QEMU's "virt" machine.
         arch = os.environ.get("TOMOS_ARCH", "x86_64")
-        append = "llm=10.0.2.2:%d model=mock%s %s" % (port, "" if gui else " gui=0", args)
+        # (llm=False: no model given at boot, so tom-os asks for one)
+        append = "%s%s %s" % ("llm=10.0.2.2:%d model=mock" % port if llm else "", "" if gui else " gui=0", args)
         if arch == "aarch64" and os.environ.get("TOMOS_DEVICES") == "pci":
             # The kind of machine other virtual machine monitors (crosvm on
             # Android among them) provide: GICv3, virtio devices on PCI and

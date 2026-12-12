@@ -47,6 +47,7 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
                  tools/give_key.py there);  /apikey forget  removes it
   /mirror <ip>   show this screen, and taps, on a computer in the same
                  network (python3 tools/mirror_view.py there); /mirror off
+  /llm           choose which model writes the apps (asked at the first start)
   /set llm <ip:port> | model <name> | path <url path>
                  change which LLM server and model are used
   /reboot, /halt
@@ -259,6 +260,125 @@ pub fn console_yes(question: &str) -> bool {
     answer.is_some_and(|a| matches!(a.trim_ascii(), b"y" | b"Y" | b"yes"))
 }
 
+// ------------------------------------------------------ choosing the model
+
+/// Should the user be asked which model to use, before the first prompt?
+/// Yes when none was chosen before (and kept) and none was given at boot.
+/// (A browser's page asks by itself, on the first visit.)
+pub fn llm_unchosen() -> bool {
+    !cfg!(target_arch = "wasm32") && store::setting("llm").is_none() && mem::arg("llm").is_none_or(|v| v.is_empty())
+}
+
+/// Asks for one line, beginning with `start`; None if it was stopped.
+fn ask_line(question: &str, start: &str) -> Option<String> {
+    crate::console::forget_typed();
+    kprint!("{question}");
+    let line = crate::console::readline_from(127, false, start.as_bytes(), b"");
+    line.map(|l| lossy(&l).trim().into())
+}
+
+/// Sets and keeps one LLM setting; false (and says so) if it is not acceptable.
+fn keep_setting(key: &str, value: &str) -> bool {
+    if !agent::set(key, value.as_bytes()) {
+        kprint!("not acceptable for {key}: '{value}'\n");
+        return false;
+    }
+    store::set(key, Some(value.as_bytes()));
+    true
+}
+
+/// Asks for the address of a server in the same network until one is
+/// acceptable; false if the user stopped.
+fn ask_server(question: &str, start: &str) -> bool {
+    loop {
+        let Some(address) = ask_line(question, start) else { return false };
+        if keep_setting("llm", &address) {
+            return true;
+        }
+        kprint!("(an IP address and a port, such as 192.168.1.20:8080)\n");
+    }
+}
+
+/// Asks which model writes the apps, and keeps the answer. `first`: at the
+/// start, before the first prompt; otherwise from /llm.
+pub fn choose_llm(first: bool) {
+    if cfg!(target_arch = "wasm32") {
+        return console(b"In a browser the page chooses the model: the gear at the top right.\n");
+    }
+    let own = crate::arch::llm::available();
+    let not_here = if own {
+        ""
+    } else if cfg!(target_arch = "aarch64") {
+        "  (not on this phone: no model on its userdata partition, see docs/phone-llm.md)"
+    } else {
+        "  (not on this machine: only on a phone that has it)"
+    };
+    let current = agent::setting("llm");
+    // what a server in the network is offered as at first: the one used now
+    let server = if current == b"phone" { String::from("10.0.2.2:8080") } else { lossy(&current) };
+    kprint!(
+        "\x1b[1mWhich model should write the apps?\x1b[0m\n  \
+         1  Qwen4-35B-A3B on this phone: no network or account needed; 4 to 5 tokens a second{not_here}\n  \
+         2  Claude (Anthropic API), through tools/claude_gateway.py on a computer in the same network\n  \
+         3  Another LLM server in the same network (llama.cpp, Ollama, LM Studio: OpenAI-style chat completions)\n"
+    );
+    let choice = loop {
+        let hint = if first { "Number (/llm asks again later): " } else { "Number (empty: no change): " };
+        let Some(answer) = ask_line(hint, "") else { return };
+        match answer.as_str() {
+            "" if !first => return,
+            "1" if !own => kprint!("There is no model on this machine; choose 2 or 3.\n"),
+            "1" | "2" | "3" => break answer,
+            _ => kprint!("1, 2 or 3\n"),
+        }
+    };
+    match choice.as_str() {
+        "1" => {
+            if !keep_setting("llm", "phone") {
+                return;
+            }
+            kprint!("The model on this phone writes the apps. It is read in now (a few minutes the first time).\n");
+        }
+        "2" => {
+            kprint!(
+                "On a computer in the same network (or connected by the USB cable), with an Anthropic API key:\n  \
+                 pip install anthropic\n  \
+                 export ANTHROPIC_API_KEY=...\n  \
+                 python3 tools/claude_gateway.py --bind 0.0.0.0\n\
+                 (with the USB cable the computer is 10.0.2.2). The key stays on that computer.\n"
+            );
+            if !ask_server("The computer's address and port: ", &server) {
+                return;
+            }
+            // (the gateway chooses the Claude model: --model)
+            if !keep_setting("model", "default") || !keep_setting("path", "/v1/chat/completions") {
+                return;
+            }
+        }
+        _ => {
+            kprint!(
+                "The server must answer chat completions with tools (POST /v1/chat/completions).\n\
+                 Usual ports: llama.cpp 8080, Ollama 11434, LM Studio 1234; with the USB cable the computer is 10.0.2.2.\n"
+            );
+            if !ask_server("The server's address and port: ", &server) {
+                return;
+            }
+            let model = lossy(&agent::setting("model"));
+            let Some(model) = ask_line("Model name (as the server knows it; llama.cpp takes any): ", &model) else { return };
+            let model = if model.is_empty() { String::from("default") } else { model };
+            if !keep_setting("model", &model) || !keep_setting("path", "/v1/chat/completions") {
+                return;
+            }
+        }
+    }
+    let get = |key| lossy(&agent::setting(key));
+    kprint!("llm = {}, model = {}  (/llm changes it)\n", get("llm"), get("model"));
+    if !store::kept() {
+        kprint!("Nothing is kept on this machine: after a restart you will be asked again.\n");
+    }
+    crate::arch::llm::warm();
+}
+
 fn command(line: &[u8]) {
     let line = lossy(line);
     let (name, arg) = match line.split_once(' ') {
@@ -387,6 +507,7 @@ fn command(line: &[u8]) {
             _ => console(b"usage: /set llm <ip:port> | /set model <name> | /set path <url path>\n"),
         },
         "/info" => cmd_info(),
+        "/llm" => choose_llm(false),
         // (for tests: fingers on the screen at "x,y x,y ...", in pixels;
         // the first is the one the pointer follows; none lifts them all)
         "/touch" => {

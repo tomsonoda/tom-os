@@ -79,6 +79,12 @@ pub fn main(boot_arg: usize) -> ! {
     crate::random::init();
     crate::arch::wifi_start();
     crate::arch::sound::start();
-    crate::arch::llm::warm();
+    // the first start: which model writes the apps (it then reads the
+    // phone's own in, if that one was chosen)
+    if shell::llm_unchosen() {
+        shell::choose_llm(true);
+    } else {
+        crate::arch::llm::warm();
+    }
     shell::run()
 }

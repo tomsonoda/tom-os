@@ -407,7 +407,8 @@ const DEFAULT: Sampling = Sampling::GREEDY;
 
 /// Should this request be answered here?
 fn here() -> bool {
-    agent::setting("llm") == b"phone" || (!net::up() && available())
+    // (with no network and nothing chosen, the model here is the one there is)
+    agent::setting("llm") == b"phone" || (!net::up() && available() && crate::shell::llm_unchosen())
 }
 
 /// Answers a chat request with the model on the phone; None if requests go
