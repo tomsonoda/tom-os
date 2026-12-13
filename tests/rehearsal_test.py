@@ -46,6 +46,9 @@ def main():
         step("a value of the wrong kind: the lines that give it are shown", lambda: tried(
             "wrongkind", "attempt to concatenate a table value", "The lines that give moves a value",
             "line 5: chosen, matched, moves, win = {}, {}, {}, 0, false"))
+        step("a block closed with } instead of end: its lines are shown, the error marked", lambda: tried(
+            "unclosed", "'end' expected", "The lines it is about",
+            "line 4: local function make(level)", "line 8: }  <-- the error is here"))
         step("bricks over the right edge are sent back",
              lambda: tried("wide", "does not work yet", "a rectangle drawn at x =", "the canvas goes only from 0 to"))
         step("a level wider than the screen, drawn at x - cam, passes",

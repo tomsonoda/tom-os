@@ -564,6 +564,10 @@ fn rehearsed(path: &[u8]) -> Option<String> {
 /// that give that variable a value. The mistake is seldom on the line of
 /// the error, and a small model looks there again and again.
 fn given(path: &[u8], error: &str) -> String {
+    let shown = around(path, error);
+    if !shown.is_empty() {
+        return shown;
+    }
     let Some(name) = ["(local '", "(global '", "(upvalue '", "(field '"]
         .iter()
         .find_map(|k| error.split_once(k).and_then(|(_, rest)| rest.split_once('\'')).map(|(n, _)| n))
@@ -604,6 +608,51 @@ fn given(path: &[u8], error: &str) -> String {
          In `a, b, c = x, y, z` the values go to the names in order: count them.",
         lines.join("\n")
     )
+}
+
+/// For a mistake in how the program is written ("main.lua:51: 'end'
+/// expected (to close 'function' at line 46) near '}'"): the lines it is
+/// about, as they are, the line of the error marked. Told only the number,
+/// a small model reads the whole program and still does not see the one
+/// wrong character.
+fn around(path: &[u8], error: &str) -> String {
+    if !(error.contains(" expected") || error.contains(" near ")) {
+        return String::new();
+    }
+    let number = |s: &str| s.bytes().take_while(u8::is_ascii_digit).fold(0usize, |n, c| n * 10 + (c - b'0') as usize);
+    // (the program's name in the error may be written a little differently)
+    let Some(at) = error.find(".lua:").map(|i| number(&error[i + 5..])).filter(|&n| n > 0) else {
+        return String::new();
+    };
+    let opened = error.split_once(" at line ").map(|(_, rest)| number(rest)).filter(|&n| n > 0 && n < at);
+    let Some(text) = fs::read(path) else { return String::new() };
+    let text = String::from_utf8_lossy(&text);
+    let lines: Vec<&str> = text.lines().collect();
+    if at > lines.len() {
+        return String::new();
+    }
+    // from the line that opened what is not closed (when it is near), or
+    // two lines before, to one line after
+    let from = match opened {
+        Some(o) if at - o <= 12 => o,
+        _ => at.saturating_sub(2).max(1),
+    };
+    let mut wanted: Vec<usize> = (from..=(at + 1).min(lines.len())).collect();
+    if let Some(o) = opened.filter(|&o| o < from) {
+        wanted.insert(0, o);
+    }
+    let mut out = String::from("\nThe lines it is about, as they are now:\n");
+    let mut last = 0;
+    for n in wanted {
+        if last != 0 && n != last + 1 {
+            out.push_str("...\n");
+        }
+        let mark = if n == at { "  <-- the error is here" } else { "" };
+        out.push_str(&format!("line {n}: {}{mark}\n", lines[n - 1]));
+        last = n;
+    }
+    out.push_str("Look at each character of these lines: a block (function, if, for, while, do) ends with `end`, a table with `}`, a call with `)`.");
+    out
 }
 
 /// An app's program that was just written is tried at once, out of sight;
