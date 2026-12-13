@@ -232,6 +232,7 @@ test-host-online:
 test: $(KERNEL)
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/boot_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/llm_choice_test.py
+	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/planning_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/lua_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/isolation_test.py
 	TOMOS_ARCH=$(ARCH) TOMOS_DEVICES=$(DEVICES) python3 tests/share_test.py

@@ -1,0 +1,9 @@
+Do not write the program yet, and call no tool. If this message does not ask for a new app (it is a question, a greeting, or a change to an app that is there), answer only NO. Otherwise write a plan for the app first, short (at most 25 lines, in English), with these headings:
+Screen: what is seen, and where, from W and H.
+State: the variables the program keeps, and their starting values.
+Input: what each tap, button or key does.
+Every frame: what changes, what is checked, and in which order.
+End: how it is won or lost (a game), what is shown then, and how it starts again.
+Sound: which sound for which event.
+Parts: the ready-made parts it uses (ui.button, ui.input, ui.message, ui.pad, game.move, game.hit ...), and what of the app to start from (if one is given) is kept.
+Pitfalls: the mistakes that are easy to make in this app, and how to avoid them.

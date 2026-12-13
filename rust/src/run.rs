@@ -199,17 +199,17 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     let result = lua_run(name, code, access, false, 8_000).0;
     REHEARSE_NEXT.with(|r| *r = None);
     let frames = REHEARSED.with(|f| *f);
-    let result = match result {
-        // a program that waits for something a rehearsal does not give
-        Err(e) if e == "time limit exceeded" => Ok(()),
-        r => r,
-    };
+    // (a program that waits for something a rehearsal does not give, or one
+    // whose frames are slow on a busy machine, is stopped by the time limit:
+    // it did not end by itself)
+    let stopped = matches!(&result, Err(e) if e == "time limit exceeded");
+    let result = if stopped { Ok(()) } else { result };
     let beyond = BEYOND.with(|b| b.take());
     match result {
         // it runs, but part of it cannot be seen
         Ok(()) if beyond.is_some() => Err(beyond.unwrap()),
         // one that ends by itself would be gone before anybody sees it
-        Ok(()) if frames < REHEARSAL_FRAMES && !QUIT.with(|q| *q) => Err(alloc::format!(
+        Ok(()) if frames < REHEARSAL_FRAMES && !stopped && !QUIT.with(|q| *q) => Err(alloc::format!(
             "the program ended by itself after showing {frames} frames, so its window would close at once. An app must keep running: put the drawing in a loop that never ends, `while true do ... gfx.flip() end`, and call that loop (or the function that contains it) at the end of the file."
         )),
         r => r,

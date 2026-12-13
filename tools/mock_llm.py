@@ -62,8 +62,27 @@ def reply_for(req):
         return {"role": "assistant", "content": cands[1 if second and len(cands) > 1 else 0]}, False
     last_user = max(i for i, m in enumerate(msgs) if m["role"] == "user")
     user_text = msgs[last_user]["content"]
+    tool_results = [m for m in msgs[last_user + 1:] if m["role"] == "tool"]
     # (an app to start from, which the agent adds to a first request that
     # names a kind there is one for: said in the answer, and otherwise unread)
+    # (the agent asks a model other than Claude for a plan first, and has the
+    # program it wrote read once more: tests/planning_test.py)
+    if "Do not write the program yet, and call no tool." in user_text:
+        if user_text.startswith("plan "):
+            return {"role": "assistant", "content": "Screen: one ball in the middle, from W and H.\nState: x, y.\nEnd: none."}, True
+        return {"role": "assistant", "content": "NO"}, False
+    if user_text.startswith("You are reviewing") or "You are reviewing a program another model wrote" in user_text:
+        if "The user asked: plan " in user_text:
+            return {"role": "assistant", "content": "2: the ball is drawn at a fixed place; draw it at W / 2."}, False
+        return {"role": "assistant", "content": "OK"}, False
+    user_text, _, planned = user_text.partition("\n\nA plan for it, written first")
+    if user_text.startswith("(The user asked: plan "):
+        return {"role": "assistant", "content": "reviewed: %s" % ("W / 2" in user_text)}, False
+    if user_text.startswith("plan "):
+        if not tool_results:
+            code = "local W, H = gfx.mode()\ngfx.circle(100, 100, 8, 0xFFFFFF)\ngfx.flip()\n"
+            return tool_call("call_plan", "write_file", {"path": "apps/plan/main.lua", "content": code}), True
+        return {"role": "assistant", "content": "planned: %s" % ("one ball in the middle" in planned)}, False
     user_text, _, recipe = user_text.partition("\n\nAn app of this kind that works on this machine")
     tool_results = [m for m in msgs[last_user + 1:] if m["role"] == "tool"]
 
@@ -226,9 +245,43 @@ class Handler(BaseHTTPRequestHandler):
             payload = {"error": {"message": "mock: %s: %s" % (type(e).__name__, e)}}
 
         try:
+            # (a request that asks for a stream gets one when the answer is
+            # sent in pieces anyway; the others get the whole answer at once,
+            # as a server that does not stream would send it)
+            if status == 200 and chunked and req.get("stream"):
+                self._stream(message, finish)
+                return
             self._reply(status, payload, chunked)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the client gave up (for example Ctrl-C in tom-os)
+
+    def _stream(self, message, finish):
+        """The answer as server-sent events, a few letters at a time, as a
+        server of chat completions streams it."""
+        def chunk(delta, reason=None):
+            return {"id": "mock", "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+        events = [chunk({"role": "assistant", "reasoning_content": "(thoughts that are not part of the answer)"})]
+        text = message.get("content") or ""
+        events += [chunk({"content": text[i:i + 5]}) for i in range(0, len(text), 5)]
+        for k, call in enumerate(message.get("tool_calls") or []):
+            args = call["function"]["arguments"]
+            events.append(chunk({"tool_calls": [{"index": k, "id": call["id"], "type": "function",
+                                                 "function": {"name": call["function"]["name"], "arguments": ""}}]}))
+            events += [chunk({"tool_calls": [{"index": k, "function": {"arguments": args[i:i + 40]}}]})
+                       for i in range(0, len(args), 40)]
+        events.append(chunk({}, finish))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for e in events:
+            part = b"data: " + json.dumps(e).encode() + b"\n\n"
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+        part = b"data: [DONE]\n\n"
+        self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(part), part))
+        self.close_connection = True
 
     def _reply(self, status, payload, chunked):
         data = json.dumps(payload).encode()

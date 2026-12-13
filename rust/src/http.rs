@@ -5,7 +5,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::net::NetError;
 use crate::{tcp, tls, x509};
@@ -33,6 +33,15 @@ pub fn waiting() {
 
 pub fn reset_phase() {
     set_phase(Phase::Connecting);
+    EVENTS.store(0, Ordering::Relaxed);
+}
+
+/// How many server-sent events (lines "data:") the reply being received
+/// has brought so far: of a streamed answer, about the number of tokens.
+static EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn events() -> usize {
+    EVENTS.load(Ordering::Relaxed)
 }
 
 pub fn phase() -> Phase {
@@ -242,7 +251,10 @@ pub fn post(target: Target, path: &str, headers: &[u8], body: &[u8], timeout_ms:
         if got.is_empty() {
             break;
         }
+        // (an event cut in two between pieces is counted with the next one)
+        let from = raw.len().saturating_sub(5);
         raw.extend_from_slice(&got);
+        EVENTS.fetch_add(raw[from..].windows(6).filter(|w| *w == b"\ndata:").count(), Ordering::Relaxed);
         if raw.len() > MAX_REPLY {
             return Err(NetError::Protocol);
         }

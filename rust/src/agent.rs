@@ -156,11 +156,28 @@ fn system_prompt() -> String {
     format!("{SYSTEM_PROMPT}{mode}{}", llm::about())
 }
 
-fn build_request(conv: &[Message], model: &[u8]) -> Vec<u8> {
+/// The most tokens one answer may have. A server is told, so that an answer
+/// nobody waits for any more (the phone restarted, the network went away)
+/// does not keep it busy for an hour.
+const ANSWER_TOKENS: usize = 16000;
+
+/// How the model is asked. `tools`: it may call them (otherwise it is asked
+/// to answer in words; the tools are still described, so that the beginning
+/// of every request is the same and a server need not read it again).
+fn build_request(conv: &[Message], model: &[u8], tools: bool) -> Vec<u8> {
     let mut b = Vec::with_capacity(16 * 1024);
     b.push(b'{');
     json::field(&mut b, "model", model);
-    b.extend_from_slice(b",\"stream\":false,\"messages\":[{");
+    // Streamed: a slow model's answer comes token by token, so waiting is
+    // seen, and only a server that says nothing for long is given up on.
+    // Without thoughts: a model that thinks writes the whole program in its
+    // thoughts first and then again (twice the time, at a few tokens a
+    // second); where planning helps, the agent asks for a plan (`plan`).
+    b.extend_from_slice(format!(",\"stream\":true,\"max_tokens\":{ANSWER_TOKENS},\"reasoning_effort\":\"none\"").as_bytes());
+    if !tools {
+        b.extend_from_slice(b",\"tool_choice\":\"none\"");
+    }
+    b.extend_from_slice(b",\"messages\":[{");
     json::field(&mut b, "role", b"system");
     b.push(b',');
     json::field(&mut b, "content", system_prompt().as_bytes());
@@ -339,7 +356,7 @@ fn shorten(conv: &mut Vec<Message>) {
     // (an answer that writes a whole program is some thousand tokens)
     const ANSWER: usize = 4200;
     let over = |conv: &[Message]| {
-        let request = build_request(conv, &setting("model"));
+        let request = build_request(conv, &setting("model"), true);
         // (the kernel argument llm_room=<tokens> stands in for such a model
         // in tests: four bytes of a request count as a token)
         let room = match mem::arg("llm_room").and_then(|v| v.parse().ok()) {
@@ -378,26 +395,40 @@ fn llm_call(conv: &mut Vec<Message>) -> Result<bool, String> {
         // (a reply cut off at Claude's limit says so in its text, and calls nothing)
         return Ok(false);
     }
-    let req = build_request(conv, &setting("model"));
-    // (a model on the machine itself may take long: the user can stop it)
+    let (reply, cut) = ask(conv, true)?;
+    conv.push(reply);
+    Ok(cut)
+}
+
+/// Asks the model (through chat completions) to answer the conversation:
+/// its reply, and whether that was cut off. `tools`: it may call them.
+fn ask(conv: &[Message], tools: bool) -> Result<(Message, bool), String> {
+    let req = build_request(conv, &setting("model"), tools);
+    // (a model on the machine itself may take long: the user can stop it;
+    // a server is given up on when it has said nothing for that long)
     let (status, body) = chat(&req, if llm::available() { 1_800_000 } else { 600_000 })?;
     drop(req);
-
-    let root = json::parse(&body);
-    let message = root.as_ref().and_then(|r| r.get("choices")).and_then(|c| c.at(0)).and_then(|c| c.get("message"));
-    let Some(m) = message.filter(|_| status == 200) else {
-        let err = root.as_ref().and_then(|r| r.get("error"));
-        let detail = err.and_then(|e| e.get("message")).and_then(Json::as_str).or(err.and_then(Json::as_str));
-        return Err(match detail {
-            Some(d) if status == 200 => format!("LLM error: {}", clip(d, 300)),
-            Some(d) => format!("LLM returned HTTP {status}: {}", clip(d, 300)),
-            None if body.is_empty() => format!("LLM returned HTTP {status}: (empty response)"),
-            None => format!("LLM returned HTTP {status}: {}", clip(&body, 300)),
-        });
+    let streamed = body.trim_ascii_start().starts_with(b"data:");
+    let root = if streamed { None } else { json::parse(&body) };
+    let failed = |detail: Option<&[u8]>| match detail {
+        Some(d) if status == 200 => format!("LLM error: {}", clip(d, 300)),
+        Some(d) => format!("LLM returned HTTP {status}: {}", clip(d, 300)),
+        None if body.is_empty() => format!("LLM returned HTTP {status}: (empty response)"),
+        None => format!("LLM returned HTTP {status}: {}", clip(&body, 300)),
     };
-
+    let error_of = |r: &Json| {
+        let err = r.get("error");
+        err.and_then(|e| e.get("message")).and_then(Json::as_str).or(err.and_then(Json::as_str)).map(<[u8]>::to_vec)
+    };
+    if streamed && status == 200 {
+        return streamed_reply(&body).map_err(|e| failed(e.as_deref()));
+    }
+    let choice = root.as_ref().and_then(|r| r.get("choices")).and_then(|c| c.at(0));
+    let Some(m) = choice.and_then(|c| c.get("message")).filter(|_| status == 200) else {
+        return Err(failed(root.as_ref().and_then(error_of).as_deref()));
+    };
     let calls = m.get("tool_calls").map_or(&[][..], Json::items);
-    conv.push(Message {
+    let reply = Message {
         role: "assistant",
         content: m.get("content").and_then(Json::as_str).map(<[u8]>::to_vec),
         calls: calls
@@ -414,9 +445,67 @@ fn llm_call(conv: &mut Vec<Message>) -> Result<bool, String> {
             .collect(),
         tool_call_id: None,
         raw: None,
-    });
-    let finish = root.as_ref().and_then(|r| r.get("choices")).and_then(|c| c.at(0)).and_then(|c| c.get("finish_reason")).and_then(Json::as_str);
-    Ok(finish == Some(b"length"))
+    };
+    let finish = choice.and_then(|c| c.get("finish_reason")).and_then(Json::as_str);
+    Ok((reply, finish == Some(b"length")))
+}
+
+/// Puts a streamed answer (server-sent events, each a piece of it) together:
+/// the reply and whether it was cut off; or the error a server sent instead.
+fn streamed_reply(body: &[u8]) -> Result<(Message, bool), Option<Vec<u8>>> {
+    let mut content: Vec<u8> = Vec::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut finish: Vec<u8> = Vec::new();
+    let mut any = false;
+    for line in body.split(|&c| c == b'\n') {
+        let Some(data) = line.strip_prefix(b"data:") else { continue };
+        let data = data.trim_ascii();
+        if data == b"[DONE]" {
+            break;
+        }
+        let Some(event) = json::parse(data) else { continue };
+        if let Some(err) = event.get("error") {
+            return Err(err.get("message").and_then(Json::as_str).or(err.as_str()).map(<[u8]>::to_vec));
+        }
+        let Some(choice) = event.get("choices").and_then(|c| c.at(0)) else { continue };
+        any = true;
+        if let Some(f) = choice.get("finish_reason").and_then(Json::as_str) {
+            finish = f.to_vec();
+        }
+        let Some(delta) = choice.get("delta") else { continue };
+        if let Some(text) = delta.get("content").and_then(Json::as_str) {
+            content.extend_from_slice(text);
+        }
+        for piece in delta.get("tool_calls").map_or(&[][..], Json::items) {
+            // (pieces of one call share its index; its id and name come first)
+            let index = match piece.get("index") {
+                Some(Json::Num(n)) if *n >= 0.0 => *n as usize,
+                _ => calls.len().saturating_sub(1),
+            };
+            while calls.len() <= index {
+                calls.push(ToolCall { id: format!("call{}", calls.len()).into_bytes(), name: Vec::new(), args: Vec::new() });
+            }
+            let call = &mut calls[index];
+            if let Some(id) = piece.get("id").and_then(Json::as_str).filter(|i| !i.is_empty()) {
+                call.id = id.to_vec();
+            }
+            let f = piece.get("function");
+            if let Some(name) = f.and_then(|f| f.get("name")).and_then(Json::as_str) {
+                call.name.extend_from_slice(name);
+            }
+            if let Some(args) = f.and_then(|f| f.get("arguments")).and_then(Json::as_str) {
+                call.args.extend_from_slice(args);
+            }
+        }
+    }
+    if !any {
+        return Err(None);
+    }
+    for c in calls.iter_mut().filter(|c| c.args.is_empty()) {
+        c.args = b"{}".to_vec();
+    }
+    let content = (!content.is_empty() || calls.is_empty()).then_some(content);
+    Ok((Message { role: "assistant", content, calls, tool_call_id: None, raw: None }, finish == b"length"))
 }
 
 // ----------------------------------------------------------------- tools
@@ -467,7 +556,54 @@ fn rehearsed(path: &[u8]) -> Option<String> {
         note("  [test run] something is drawn over an edge of the screen again: taken as meant");
         return None;
     }
-    found.map(|e| if over { format!("{e} (If this is a world that scrolls, and things pass the edges of the screen by design, leave it as it is and go on: this is said once.)") } else { e })
+    found.map(|e| if over { format!("{e} (If this is a world that scrolls, and things pass the edges of the screen by design, leave it as it is and go on: this is said once.)") } else { let more = given(path, &e); e + &more })
+}
+
+/// For an error about a value of the wrong kind in a variable ("attempt to
+/// concatenate a table value (local 'moves')"): the lines of the program
+/// that give that variable a value. The mistake is seldom on the line of
+/// the error, and a small model looks there again and again.
+fn given(path: &[u8], error: &str) -> String {
+    let Some(name) = ["(local '", "(global '", "(upvalue '", "(field '"]
+        .iter()
+        .find_map(|k| error.split_once(k).and_then(|(_, rest)| rest.split_once('\'')).map(|(n, _)| n))
+        .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    else {
+        return String::new();
+    };
+    let Some(text) = fs::read(path) else { return String::new() };
+    let word = |line: &str, at: usize| {
+        let before = line[..at].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let after = line[at + name.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        before && after
+    };
+    let mut lines = Vec::new();
+    for (i, line) in String::from_utf8_lossy(&text).lines().enumerate() {
+        let code = line.split("--").next().unwrap_or("");
+        // the place of the first `=` that is not part of == ~= <= >=
+        let bytes = code.as_bytes();
+        let Some(eq) = (0..bytes.len()).find(|&k| {
+            bytes[k] == b'=' && bytes.get(k + 1) != Some(&b'=') && (k == 0 || !b"=~<>".contains(&bytes[k - 1]))
+        }) else {
+            continue;
+        };
+        let left = &code[..eq];
+        // (`x = `, `local a, x = `, `t.x = `, `for x = `; not `f(x) == `)
+        if left.match_indices(name).any(|(at, _)| word(left, at)) {
+            lines.push(format!("line {}: {}", i + 1, line.trim()));
+            if lines.len() == 6 {
+                break;
+            }
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nThe lines that give {name} a value (the mistake is often there, not on the line of the error):\n{}\n\
+         In `a, b, c = x, y, z` the values go to the names in order: count them.",
+        lines.join("\n")
+    )
 }
 
 /// An app's program that was just written is tried at once, out of sight;
@@ -841,7 +977,7 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
                     Ok(Started::Running) => b"the app started without errors and is running in its own window".to_vec(),
                     Err(e) => {
                         kprint!("{}  [app error] {e}\n{}", ui::ERROR, ui::END);
-                        let text = format!("the app stopped with an error: {e}").into_bytes();
+                        let text = format!("the app stopped with an error: {e}{}", given(p, &e)).into_bytes();
                         if others { from_others(text) } else { text }
                     }
                 }
@@ -936,11 +1072,21 @@ fn tidy_conversion(kana: &[u8], text: &[u8]) -> Vec<u8> {
 
 static WAIT_START: AtomicU64 = AtomicU64::new(0);
 
+/// What the model is asked for just now, for the status line.
+static DOING: KCell<&'static str> = KCell::new("writing,");
+
 /// Status line while waiting for the model; writing a whole app can take a
 /// minute or two, so show that time is passing.
 fn show_waiting() {
+    let events = http::events();
+    let receiving;
     let what = match http::phase() {
         http::Phase::Waiting => "thinking",
+        // (a streamed answer: about one event a token)
+        http::Phase::Receiving if events > 1 => {
+            receiving = format!("{} {events} tokens", DOING.try_with(|d| *d).unwrap_or("writing,"));
+            &receiving
+        }
         http::Phase::Receiving => "thinking, reply started",
         other => other.text(),
     };
@@ -951,6 +1097,92 @@ fn show_waiting() {
     let doing = llm::status();
     let what = if doing.is_empty() { what } else { &doing };
     kprint!("{}\r\x1b[2m{turn} ({what}... {secs} s, Ctrl-C to cancel)\x1b[0m\x1b[K{}", ui::STATUS, ui::END);
+}
+
+/// Runs `call` with the status line showing that the model is `doing`.
+fn waiting<R>(doing: &'static str, call: impl FnOnce() -> R) -> R {
+    DOING.with(|d| *d = doing);
+    WAIT_START.store(cpu::time_ms(), Ordering::Relaxed);
+    http::reset_phase();
+    show_waiting();
+    tcp::set_wait_hook(Some(show_waiting));
+    let result = call();
+    tcp::set_wait_hook(None);
+    kprint!("{}\r\x1b[2K{}", ui::STATUS, ui::END);
+    result
+}
+
+const PLAN_ASK: &str = include_str!("prompts/plan.txt");
+const PLAN_HEAD: &str = "\n\nA plan for it, written first (follow it; where it is wrong, do what is right):\n";
+const REVIEW_ASK: &str = include_str!("prompts/review.txt");
+
+/// A plan for a new app, in words, asked for before it is written (a model
+/// that plans first writes a program that holds together far more often);
+/// None if the request is not for a new app. The request goes as it will
+/// go to the model that writes, so that a server reads the same beginning.
+fn plan(asked: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let text = [asked, b"\n\n", PLAN_ASK.as_bytes()].concat();
+    let conv = [Message { role: "user", content: Some(text), calls: Vec::new(), tool_call_id: None, raw: None }];
+    let (reply, _) = waiting("planning,", || ask(&conv, false))?;
+    let plan = without_thoughts(reply.content.unwrap_or_default());
+    let plan = plan.trim_ascii();
+    // (a model that called a tool anyway, or wrote nothing, gave no plan)
+    if plan.len() < 40 || plan.starts_with(b"NO") || !reply.calls.is_empty() {
+        return Ok(None);
+    }
+    note("  [plan]");
+    console(ui::REPLY.as_bytes());
+    console(plan);
+    console(b"\n");
+    console(ui::END.as_bytes());
+    Ok(Some(plan.to_vec()))
+}
+
+/// An answer without the thoughts some models write into it all the same
+/// (up to "</think>").
+fn without_thoughts(text: Vec<u8>) -> Vec<u8> {
+    const END: &[u8] = b"</think>";
+    match text.windows(END.len()).rposition(|w| w == END) {
+        Some(at) => text[at + END.len()..].to_vec(),
+        None => text,
+    }
+}
+
+/// The program of an app that the work since the request wrote or changed
+/// last, if any.
+fn written_app(work: &[Message]) -> Option<Vec<u8>> {
+    work.iter().rev().flat_map(|m| m.calls.iter().rev()).find_map(|c| {
+        let path = path_in(c, b"write_file").or_else(|| path_in(c, b"edit_file")).or_else(|| path_in(c, b"append_file"))?;
+        path.ends_with(b"/main.lua").then_some(path)
+    })
+}
+
+/// The program at `path` read by the model as if another had written it, in
+/// a conversation of its own: the mistakes it finds, or None.
+fn review(request: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Some(program) = vault::for_llm(path).and_then(|p| fs::read(&p)) else { return Ok(None) };
+    let mut text = format!("The user asked: {}\n\nThe program written for it, {}, with the number of each line:\n```lua\n", lossy(request), plain_line(path)).into_bytes();
+    for (i, line) in program.split(|&c| c == b'\n').enumerate() {
+        text.extend_from_slice(format!("{:4} ", i + 1).as_bytes());
+        text.extend_from_slice(line);
+        text.push(b'\n');
+    }
+    text.extend_from_slice(b"```\n\n");
+    text.extend_from_slice(REVIEW_ASK.as_bytes());
+    let conv = [Message { role: "user", content: Some(text), calls: Vec::new(), tool_call_id: None, raw: None }];
+    let (reply, _) = waiting("reviewing,", || ask(&conv, false))?;
+    let found = without_thoughts(reply.content.unwrap_or_default());
+    let found = found.trim_ascii();
+    if found.is_empty() || found.starts_with(b"OK") || !reply.calls.is_empty() {
+        note("  [review] no mistake found");
+        return Ok(None);
+    }
+    note("  [review] found:");
+    console(ui::REPLY.as_bytes());
+    console(found);
+    console(b"\n");
+    console(ui::END.as_bytes());
+    Ok(Some(found.to_vec()))
 }
 
 fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
@@ -964,17 +1196,27 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
             asked.extend_from_slice(b"```");
         }
     }
-    conv.push(Message { role: "user", content: Some(asked), calls: Vec::new(), tool_call_id: None, raw: None });
     crate::console::clear_break();
+    // a model smaller than Claude first plans a new app, in words
+    let helped = !direct();
+    if helped && conv.iter().all(|m| m.role != "user") {
+        match plan(&asked) {
+            Ok(Some(plan)) => {
+                asked.extend_from_slice(PLAN_HEAD.as_bytes());
+                asked.extend_from_slice(&plan);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
+                return;
+            }
+        }
+    }
+    conv.push(Message { role: "user", content: Some(asked), calls: Vec::new(), tool_call_id: None, raw: None });
+    let mut reviewed = !helped;
 
     for _ in 0..MAX_STEPS {
-        WAIT_START.store(cpu::time_ms(), Ordering::Relaxed);
-        http::reset_phase();
-        show_waiting();
-        tcp::set_wait_hook(Some(show_waiting));
-        let result = llm_call(conv);
-        tcp::set_wait_hook(None);
-        kprint!("{}\r\x1b[2K{}", ui::STATUS, ui::END);
+        let result = waiting("writing,", || llm_call(conv));
         let cut = match result {
             Ok(cut) => cut,
             Err(e) => {
@@ -994,7 +1236,34 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
             console(ui::END.as_bytes());
         }
         if reply.calls.is_empty() {
-            return;
+            // the program is read once more, by a model that did not write it
+            if reviewed {
+                return;
+            }
+            reviewed = true;
+            // (the work since the request: a long conversation may have lost
+            // its beginning meanwhile, the request stays)
+            let since = conv.iter().rposition(|m| m.role == "user").unwrap_or(0);
+            let Some(path) = written_app(&conv[since..]) else { return };
+            match review(user_text, &path) {
+                Ok(Some(found)) => {
+                    let request = plain_line(user_text);
+                    let shown = plain_line(&path);
+                    let text = format!(
+                        "(The user asked: {request})\nAnother model read {shown} and found these mistakes:\n{}\n\
+                         Correct the ones that are really mistakes with edit_file, one place at a time, then call launch_app again. \
+                         If one is not a mistake, leave it.",
+                        lossy(&found)
+                    );
+                    conv.push(Message { role: "user", content: Some(text.into_bytes()), calls: Vec::new(), tool_call_id: None, raw: None });
+                    continue;
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
+                    return;
+                }
+            }
         }
         let at = conv.len() - 1;
         for k in 0..conv[at].calls.len() {
