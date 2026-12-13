@@ -21,13 +21,41 @@ end
 -- else: so it shows whether the app calls ui before or after gfx.clear
 -- and its own drawing.
 local later = {}
+-- The boxes of ui.held and ui.button in the order they were called, this
+-- frame and the one before: one called later is drawn over the earlier
+-- ones (a piano's black key over its white keys), and a finger there is
+-- on it alone. An app calls them in the same order every frame, so the
+-- last frame tells what lies over a box before this frame's calls do.
+local boxes, last_boxes = {}, {}
 local flip = gfx.flip
 local frame = 0
 function gfx.flip(...)
   for i = 1, #later do later[i]() end
   later = {}
+  last_boxes, boxes = boxes, {}
   frame = frame + 1
   return flip(...)
+end
+
+-- Notes a box of ui.held or ui.button; returns its place in the order.
+local function box(x, y, w, h)
+  boxes[#boxes + 1] = { x, y, w, h }
+  return #boxes
+end
+
+-- Whether a finger is in the box and not on a box over it.
+local function finger_on(n, x, y, w, h)
+  for _, f in ipairs(gfx.touches()) do
+    if inside(f.x, f.y, x, y, w, h) then
+      local covered = false
+      for m = n + 1, #last_boxes do
+        local b = last_boxes[m]
+        if inside(f.x, f.y, b[1], b[2], b[3], b[4]) then covered = true break end
+      end
+      if not covered then return true end
+    end
+  end
+  return false
 end
 
 -- (When a program is tried out of sight, the taps are told where the
@@ -52,6 +80,7 @@ end
 function ui.button(x, y, w, h, text, color, text_color)
   local tx, ty = gfx.tap()
   local on = finger_in(x, y, w, h)
+  box(x, y, w, h)
   if target then target(x + w // 2, y + h // 2) end
   color = color or 0x3A4A6A
   later[#later + 1] = function()
@@ -66,9 +95,10 @@ function ui.button(x, y, w, h, text, color, text_color)
   return false
 end
 
--- Draws a button and returns true while a finger is on it.
+-- Draws a button and returns true while a finger is on it (and not on
+-- a ui.held or ui.button called after it, which lies over it).
 function ui.held(x, y, w, h, text, color)
-  local on = finger_in(x, y, w, h)
+  local on = finger_on(box(x, y, w, h), x, y, w, h)
   later[#later + 1] = function()
     gfx.rect(x, y, w, h, on and 0xFFFFFF or (color or 0x3A4A6A))
     gfx.box(x, y, w, h, 0x000000)

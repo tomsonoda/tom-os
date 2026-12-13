@@ -47,6 +47,16 @@ TYPE_APP = ('local W, H = gfx.mode("typer") local name, again = "", 0 '
             'local t = gfx.touches() if #t > 0 then tomos.write_file("touch", #t .. ":" .. t[1].x .. "," .. t[1].y) end '
             'gfx.flip() end')
 
+# Two keys of a piano: a white one, and a black one over its right half
+# (called after it). Writes which are held when that changes.
+KEYS_APP = ('local W, H = gfx.mode("keys") local was = "" '
+            'while true do gfx.clear(0x205020) '
+            'local white = ui.held(20, 100, 200, 300, "W") '
+            'local black = ui.held(120, 100, 100, 150, "B") '
+            'local now = (white and "white" or "") .. (black and "black" or "") '
+            'if now ~= was then tomos.write_file("held", now == "" and "none" or now) was = now end '
+            'gfx.flip() end')
+
 
 def main():
     _, port = mock_llm.start()
@@ -288,6 +298,27 @@ def main():
             mon.keys("alt-q")
             scr.wait_pixel(5, 400, HOME, "home after closing the app")
         step("an app that draws gets a line written by the user (ui.input), and ui.message's button", write)
+
+        def keys():
+            vm.command('/lua tomos.write_file("apps/keys/main.lua", [[%s]])' % KEYS_APP, PROMPT)
+            vm.command("/run keys", "running", PROMPT)
+            scr.wait_pixel(5, 450, APP_BG, "the app is shown")
+            # on the black key, which lies over the white one: it alone
+            vm.command("/touch 170,%d" % (STATUS_H + 150), PROMPT)
+            wait_file("data/keys/held", "black")
+            vm.command("/touch", PROMPT)
+            wait_file("data/keys/held", "none")
+            # on the white key below the black one
+            vm.command("/touch 170,%d" % (STATUS_H + 350), PROMPT)
+            wait_file("data/keys/held", "white")
+            # one finger on each: both
+            vm.command("/touch 170,%d 50,%d" % (STATUS_H + 150, STATUS_H + 350), PROMPT)
+            wait_file("data/keys/held", "whiteblack")
+            vm.command("/touch", PROMPT)
+            wait_file("data/keys/held", "none")
+            mon.keys("alt-q")
+            scr.wait_pixel(5, 400, HOME, "home after closing the app")
+        step("a finger on a key that lies over another (a piano's black key) holds it alone (ui.held)", keys)
 
         def layout():
             vm.command("/layout windows", PROMPT)
