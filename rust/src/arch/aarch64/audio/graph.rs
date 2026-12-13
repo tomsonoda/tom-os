@@ -98,9 +98,13 @@ fn half(number: u32, container: u32, position: u32, modules: &[[u32; 4]], connec
 }
 
 /// How samples are (for the decoder and the converter): signed, `bits`
-/// wide, little-endian, interleaved, two channels (left, right).
-fn samples(module: u32, bits: u32) -> Vec<u32> {
-    let form = [1, 0x0900_1000, 20, bits | 1 << 16, bits | (bits - 1) << 16, 1 | 1 << 16, 2 << 16, 1 | 2 << 8];
+/// wide, little-endian, two channels (left, right), either interleaved
+/// (L R L R ...) or one channel after the other in each frame of the
+/// processor's.
+fn samples(module: u32, bits: u32, interleaved: bool) -> Vec<u32> {
+    // (1: interleaved; 3: one channel after the other, "unpacked")
+    let order = if interleaved { 1 } else { 3 };
+    let form = [1, 0x0900_1000, 20, bits | 1 << 16, bits | (bits - 1) << 16, 1 | order << 16, 2 << 16, 1 | 2 << 8];
     with_length(&setting(module, 0x0800_1008, &form, 12))
 }
 
@@ -191,8 +195,13 @@ impl Graph {
         g.ask("wires", &message(SET, GRAPHS, 0, &with_length(&wires)), RESULT)?;
         let list = |half: u32| with_length(&[1, 0x0800_1005, 8, 0, 1, half]);
         g.ask("prepare (device)", &message(PREPARE, GRAPHS, 0, &list(DEVICE_HALF)), RESULT)?;
-        g.ask("decoder", &message(SET, GRAPHS, 0, &samples(DECODER, 16)), RESULT)?;
-        g.ask("converter", &message(SET, GRAPHS, 0, &samples(CONVERTER, 32)), RESULT)?;
+        // what we write is interleaved; the modules after the converter
+        // (the wires) take each channel on its own, as in the topologies
+        // Linux reads (subgraph-stream-playback.m4): given interleaved, the
+        // wires played each frame's first half, every sample twice, an
+        // octave too low and broken every 5 ms
+        g.ask("decoder", &message(SET, GRAPHS, 0, &samples(DECODER, 16, true)), RESULT)?;
+        g.ask("converter", &message(SET, GRAPHS, 0, &samples(CONVERTER, 32, false)), RESULT)?;
         // what we write: 48 kHz, 16 bit, 2 channels
         let ours = [1, 0x0900_1000, 36, 48000, 16 | 1 << 16, 16 | 15 << 16, 1 | 2 << 16, 1 | 2 << 8];
         let ours = with_length(&setting(MEMORY_READER, 0x0800_100C, &ours, 12));
