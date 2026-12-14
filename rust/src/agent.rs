@@ -14,7 +14,14 @@ use crate::apps::{self, Started};
 use crate::arch::llm;
 use crate::{claude, cpu, fs, http, kprint, mem, net, run, tcp, wm};
 
+/// Rounds of tool calls for one request: with Claude, and with a model
+/// smaller than Claude, which takes more of them for the same work (it
+/// reads more, and tries more before it sees a mistake).
 const MAX_STEPS: usize = 24;
+const MAX_STEPS_HELPED: usize = 40;
+/// When this many are left the model is told, so that it spends them on
+/// what matters most.
+const LAST_STEPS: usize = 4;
 const TOOL_RESULT_MAX: usize = 12000;
 
 const SYSTEM_PROMPT: &str = include_str!("prompts/system.txt");
@@ -1263,8 +1270,9 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
     }
     conv.push(Message { role: "user", content: Some(asked), calls: Vec::new(), tool_call_id: None, raw: None });
     let mut reviewed = !helped;
+    let most = if helped { MAX_STEPS_HELPED } else { MAX_STEPS };
 
-    for _ in 0..MAX_STEPS {
+    for step in 0..most {
         let result = waiting("writing,", || llm_call(conv));
         let cut = match result {
             Ok(cut) => cut,
@@ -1321,9 +1329,18 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
             let id = conv[at].calls[k].id.clone();
             conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id), raw: None });
         }
+        if most - step - 1 == LAST_STEPS {
+            if let Some(last) = conv.last_mut().and_then(|m| m.content.as_mut()) {
+                last.extend_from_slice(STEPS_LEFT.as_bytes());
+            }
+        }
     }
-    kprint!("{}[stopped after {MAX_STEPS} steps]\n{}", ui::ERROR, ui::END);
+    kprint!("{}[stopped after {most} steps]\n{}", ui::ERROR, ui::END);
 }
+
+const STEPS_LEFT: &str = "\n\n(Only 4 more steps are left for this request; after them the work stops, unfinished. \
+    Spend them on what matters most: correct the mistake that was found with edit_file and call launch_app, \
+    or, if all is done, answer the user. Do not read the whole program again or try things with run_lua.)";
 
 /// One request from the user: the model answers, possibly through several
 /// rounds of tool calls.

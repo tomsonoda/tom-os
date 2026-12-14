@@ -86,6 +86,13 @@ def reply_for(req):
     user_text, _, recipe = user_text.partition("\n\nAn app of this kind that works on this machine")
     tool_results = [m for m in msgs[last_user + 1:] if m["role"] == "tool"]
 
+    if user_text == "endless":
+        # tests/planning_test.py: a model that never ends is stopped, and is
+        # told first that few steps are left
+        told = bool(tool_results) and "more steps are left" in tool_results[-1]["content"]
+        return tool_call("call_e%d" % len(tool_results), "run_lua", {"code": "print(1)"},
+                         "told: few steps left" if told else None), False
+
     if user_text == "slow":
         import time
         time.sleep(4)

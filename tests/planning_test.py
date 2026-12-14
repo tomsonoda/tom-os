@@ -39,6 +39,18 @@ def main():
         step("a request that is not for a new app is not planned", lambda: (
             vm.command("/clear", PROMPT),
             vm.command("hello", "echo: hello", PROMPT, timeout=60)))
+        def endless():
+            vm.command("/clear", PROMPT)
+            start = vm.pos
+            vm.send("endless\n")
+            vm.expect("told: few steps left", 300)
+            # (told once, when 4 of its 40 rounds are left)
+            before = vm.out[start:vm.out.find("told: few steps left", start)]
+            assert before.count("[run_lua]") == 36, before.count("[run_lua]")
+            vm.expect("[stopped after 40 steps]", 120)
+            vm.expect(PROMPT, 30)
+            assert vm.out[start:].count("told: few steps left") == 1
+        step("a model other than Claude has 40 rounds, and is told when 4 are left", endless)
         assert vm.out.count("[plan]") == 1 and vm.out.count("[review]") == 1, vm.out[-2000:]
         print("all %d steps passed" % steps)
     finally:
