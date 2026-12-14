@@ -181,6 +181,12 @@ struct Window {
     /// where the left button went down and the app has not asked yet (gfx.tap)
     /// (and when: one the app did not ask about for a while is forgotten)
     taps: Vec<(i32, i32, u64)>,
+    /// whether the app asked for presses (gfx.tap) in this frame, and in
+    /// the one before: presses made while it showed no buttons (a game pad
+    /// read with gfx.mouse, on a map) are not presses on the buttons of
+    /// the next scene (a shop)
+    tap_asked: bool,
+    tap_asked_before: bool,
     /// every finger on the app, in its own coordinates (a touch screen
     /// that tells fingers apart)
     fingers: Vec<(i32, i32)>,
@@ -1033,6 +1039,8 @@ impl Wm {
             mb: 0,
             mb_latch: 0,
             taps: Vec::new(),
+            tap_asked: false,
+            tap_asked_before: false,
             fingers: Vec::new(),
             last_flip: 0,
         });
@@ -2225,6 +2233,7 @@ pub fn app_flip(fps: f64) -> Result<bool, GfxError> {
             return Err(GfxError::NoCanvas);
         }
         let id = w.id;
+        w.tap_asked_before = core::mem::take(&mut w.tap_asked);
         wm.present(id);
         Ok(id)
     })?;
@@ -2295,6 +2304,13 @@ pub fn app_tap() -> Result<Option<(i32, i32)>, GfxError> {
         // only, long ago, is not a press on what it shows now)
         let t = now();
         w.taps.retain(|tap| t < tap.2 + STALE_TAP);
+        // (the first frame that asks after one that did not: the presses
+        // so far were made on what was shown before, which had no buttons
+        // that asked; what this frame draws is not on the screen yet)
+        if !w.tap_asked && !w.tap_asked_before {
+            w.taps.clear();
+        }
+        w.tap_asked = true;
         Ok(if w.taps.is_empty() { None } else { Some(w.taps.remove(0)).map(|(x, y, _)| (x, y)) })
     })
 }

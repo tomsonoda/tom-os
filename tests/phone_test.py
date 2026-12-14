@@ -57,6 +57,17 @@ KEYS_APP = ('local W, H = gfx.mode("keys") local was = "" '
             'if now ~= was then tomos.write_file("held", now == "" and "none" or now) was = now end '
             'gfx.flip() end')
 
+# A map whose game pad is read with gfx.touches (no buttons that ask for
+# presses); a finger on it goes into a shop, whose button lies where the
+# pad was. The press that went in is not a press on that button.
+SCENE_APP = ('local W, H = gfx.mode("scene") local scene, n = "map", 0 '
+             'tomos.write_file("bought", "0") '
+             'while true do gfx.clear(0x205020) '
+             'if scene == "map" then '
+             'if #gfx.touches() > 0 then scene = "shop" tomos.write_file("scene", "shop") end '
+             'elseif ui.button(20, 100, 200, 150, "BUY") then n = n + 1 tomos.write_file("bought", tostring(n)) end '
+             'gfx.flip() end')
+
 
 def main():
     _, port = mock_llm.start()
@@ -319,6 +330,26 @@ def main():
             mon.keys("alt-q")
             scr.wait_pixel(5, 400, HOME, "home after closing the app")
         step("a finger on a key that lies over another (a piano's black key) holds it alone (ui.held)", keys)
+
+        def scene():
+            vm.command('/lua tomos.write_file("apps/scene/main.lua", [[%s]])' % SCENE_APP, PROMPT)
+            vm.command("/run scene", "running", PROMPT)
+            scr.wait_pixel(5, 450, APP_BG, "the app is shown")
+            # the finger on the map's pad takes it into the shop
+            # (/touch: the first finger follows the pointer and makes no
+            # press; it is put on the status bar, the second one presses)
+            vm.command("/touch 5,0 120,%d" % (STATUS_H + 175), PROMPT)
+            wait_file("data/scene/scene", "shop")
+            vm.command("/touch", PROMPT)
+            time.sleep(1.5)
+            assert cat("data/scene/bought") == "0", "the press on the map bought something in the shop"
+            # a new press on the button does
+            vm.command("/touch 5,0 120,%d" % (STATUS_H + 175), PROMPT)
+            vm.command("/touch", PROMPT)
+            wait_file("data/scene/bought", "1")
+            mon.keys("alt-q")
+            scr.wait_pixel(5, 400, HOME, "home after closing the app")
+        step("a press made before a scene with buttons is shown is not a press on them", scene)
 
         def layout():
             vm.command("/layout windows", PROMPT)
