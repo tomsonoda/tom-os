@@ -27,10 +27,21 @@ local later = {}
 -- on it alone. An app calls them in the same order every frame, so the
 -- last frame tells what lies over a box before this frame's calls do.
 local boxes, last_boxes = {}, {}
+-- (When a program is tried out of sight, the taps are told where the
+-- buttons are, so that each one is pressed, and when ui draws its own
+-- parts, which are not the app's.)
+local target, ui_drawing = gfx.__target, gfx.__ui
+gfx.__target, gfx.__ui = nil, nil
+-- (the button of ui.message lies over the game on purpose)
+local modal = false
 local flip = gfx.flip
 local frame = 0
 function gfx.flip(...)
+  -- (3D that was given and not drawn yet: under ui's parts)
+  if g3d and g3d.draw then g3d.draw() end
+  if ui_drawing then ui_drawing(true) end
   for i = 1, #later do later[i]() end
+  if ui_drawing then ui_drawing(false) end
   later = {}
   last_boxes, boxes = boxes, {}
   frame = frame + 1
@@ -58,10 +69,6 @@ local function finger_on(n, x, y, w, h)
   return false
 end
 
--- (When a program is tried out of sight, the taps are told where the
--- buttons are, so that each one is pressed.)
-local target = gfx.__target
-gfx.__target = nil
 
 local function label(x, y, w, h, text, color, scale)
   text = tostring(text or "")
@@ -81,7 +88,7 @@ function ui.button(x, y, w, h, text, color, text_color)
   local tx, ty = gfx.tap()
   local on = finger_in(x, y, w, h)
   box(x, y, w, h)
-  if target then target(x + w // 2, y + h // 2) end
+  if target then target(x + w // 2, y + h // 2, w, h, text, modal and "modal" or "button") end
   color = color or 0x3A4A6A
   later[#later + 1] = function()
     gfx.rect(x, y, w, h, on and 0xFFFFFF or color)
@@ -99,6 +106,7 @@ end
 -- a ui.held or ui.button called after it, which lies over it).
 function ui.held(x, y, w, h, text, color)
   local on = finger_on(box(x, y, w, h), x, y, w, h)
+  if target then target(x + w // 2, y + h // 2, w, h, text, "held") end
   later[#later + 1] = function()
     gfx.rect(x, y, w, h, on and 0xFFFFFF or (color or 0x3A4A6A))
     gfx.box(x, y, w, h, 0x000000)
@@ -177,7 +185,10 @@ function ui.message(text, button)
   -- the game, where the button is now)
   local new = message_at ~= frame - 1 and message_at ~= frame
   message_at = frame
-  return ui.button(x + 24, y + h - 64, w - 48, 48, button or "OK", 0x0E9F8E) and not new
+  modal = true
+  local pressed = ui.button(x + 24, y + h - 64, w - 48, 48, button or "OK", 0x0E9F8E)
+  modal = false
+  return pressed and not new
 end
 
 -- A game pad along the bottom of the screen: call it once a frame.
@@ -281,4 +292,221 @@ function game.move(o, dx, dy, solid)
     o.on_ground = true
   end
   return o.on_ground
+end
+
+-- 3D: a world of boxes, triangles and balls seen through a camera, drawn
+-- as filled triangles, the far ones first, lit from above. y is up; the
+-- camera looks along +z when its yaw is 0; a larger yaw turns it to the
+-- right (towards +x), a larger pitch up. Angles are in radians, as for
+-- math.sin. Each frame: g3d.camera, then what is to be seen, then
+-- g3d.draw (gfx.flip draws what is left), then the 2D parts on top.
+-- g3d.view(x, y, w, h) keeps the world inside a part of the canvas (the
+-- part above the buttons); all of it unless told.
+g3d = {}
+local sin, cos, sqrt, tan = math.sin, math.cos, math.sqrt, math.tan
+local NEAR = 0.05
+local cam = { x = 0, y = 1.6, z = 0, yaw = 0, pitch = 0, fov = 70 }
+local cy, sy, cp, sp, focal = 1, 0, 1, 0, 1
+local shown = {}
+local vx0, vy0, vw, vh
+-- the part of the canvas the world is seen in
+local function area()
+  if vw then return vx0, vy0, vw, vh end
+  local w, h = gfx.size()
+  return 0, 0, w, h
+end
+
+function g3d.view(x, y, w, h)
+  if x then vx0, vy0, vw, vh = x, y, w, h else vw = nil end
+end
+local fog_color, fog_far
+-- the light: from above, a little from the front left
+local LX, LY, LZ = -0.36, 0.86, -0.36
+
+function g3d.camera(x, y, z, yaw, pitch, fov)
+  cam.x, cam.y, cam.z = x or 0, y or 0, z or 0
+  cam.yaw, cam.pitch, cam.fov = yaw or 0, pitch or 0, fov or 70
+  cy, sy, cp, sp = cos(cam.yaw), sin(cam.yaw), cos(cam.pitch), sin(cam.pitch)
+  local _, _, w = area()
+  focal = (w / 2) / tan(math.rad(cam.fov) / 2)
+end
+
+-- A distance to fade into `color` by (things at `far` are all that color).
+function g3d.fog(color, far)
+  fog_color, fog_far = color, far
+end
+
+-- (a point of the world in the camera's view: x right, y up, z ahead)
+local function view(x, y, z)
+  local dx, dy, dz = x - cam.x, y - cam.y, z - cam.z
+  local x1 = dx * cy - dz * sy
+  local z1 = dx * sy + dz * cy
+  return x1, dy * cp - z1 * sp, dy * sp + z1 * cp
+end
+
+-- Where a point of the world is on the screen: x, y and how large one
+-- unit there looks, in pixels; nil when it is behind the camera.
+function g3d.project(x, y, z)
+  local vx, vy, vz = view(x, y, z)
+  if vz < NEAR then return nil end
+  local ax, ay, w, h = area()
+  return ax + w / 2 + vx / vz * focal, ay + h / 2 - vy / vz * focal, focal / vz
+end
+
+-- A polygon on the screen (xs, ys) cut to the part the world is seen in.
+local function inside_area(xs, ys)
+  local ax, ay, w, h = area()
+  local edges = {
+    function(x, y) return x >= ax end, function(x, y) return x <= ax + w end,
+    function(x, y) return y >= ay end, function(x, y) return y <= ay + h end,
+  }
+  local cuts = {
+    function(x1, y1, x2, y2) local t = (ax - x1) / (x2 - x1) return ax, y1 + (y2 - y1) * t end,
+    function(x1, y1, x2, y2) local t = (ax + w - x1) / (x2 - x1) return ax + w, y1 + (y2 - y1) * t end,
+    function(x1, y1, x2, y2) local t = (ay - y1) / (y2 - y1) return x1 + (x2 - x1) * t, ay end,
+    function(x1, y1, x2, y2) local t = (ay + h - y1) / (y2 - y1) return x1 + (x2 - x1) * t, ay + h end,
+  }
+  for e = 1, 4 do
+    local ok, cut = edges[e], cuts[e]
+    local ox, oy = {}, {}
+    local n = #xs
+    for i = 1, n do
+      local x1, y1, x2, y2 = xs[i], ys[i], xs[i % n + 1], ys[i % n + 1]
+      local in1, in2 = ok(x1, y1), ok(x2, y2)
+      if in1 then ox[#ox + 1], oy[#oy + 1] = x1, y1 end
+      if in1 ~= in2 then
+        local cx, cy2 = cut(x1, y1, x2, y2)
+        ox[#ox + 1], oy[#oy + 1] = cx, cy2
+      end
+    end
+    xs, ys = ox, oy
+    if #xs < 3 then return nil end
+  end
+  return xs, ys
+end
+
+-- dx, dz of a step of `dist` in the direction of `yaw` (to move forward).
+function g3d.forward(yaw, dist)
+  dist = dist or 1
+  return sin(yaw) * dist, cos(yaw) * dist
+end
+
+local function shade(color, k, depth)
+  local r, g, b = (color >> 16) & 255, (color >> 8) & 255, color & 255
+  r, g, b = r * k, g * k, b * k
+  if fog_far then
+    local t = math.min(1, math.max(0, depth / fog_far))
+    r = r + (((fog_color >> 16) & 255) - r) * t
+    g = g + (((fog_color >> 8) & 255) - g) * t
+    b = b + ((fog_color & 255) - b) * t
+  end
+  return (math.floor(r) << 16) | (math.floor(g) << 8) | math.floor(b)
+end
+
+-- A flat polygon of the world (a list of {x, y, z}, in order around it).
+-- `solid`: it is one side of a closed body, seen only from outside (its
+-- corners go counter-clockwise seen from there).
+local function polygon(pts, color, solid)
+  local a, b, c = pts[1], pts[2], pts[3]
+  local ux, uy, uz = b[1] - a[1], b[2] - a[2], b[3] - a[3]
+  local vx, vy, vz = c[1] - a[1], c[2] - a[2], c[3] - a[3]
+  local nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+  local len = sqrt(nx * nx + ny * ny + nz * nz)
+  if len == 0 then return end
+  nx, ny, nz = nx / len, ny / len, nz / len
+  local towards = nx * (cam.x - a[1]) + ny * (cam.y - a[2]) + nz * (cam.z - a[3])
+  if solid and towards <= 0 then return end
+  local lit = nx * LX + ny * LY + nz * LZ
+  if not solid and towards < 0 then lit = -lit end
+  local k = 0.55 + 0.45 * math.max(0, lit)
+  -- in view, and cut where it passes behind the camera
+  local v = {}
+  for i = 1, #pts do
+    local x, y, z = view(pts[i][1], pts[i][2], pts[i][3])
+    v[i] = { x, y, z }
+  end
+  local cut = {}
+  for i = 1, #v do
+    local p, q = v[i], v[i % #v + 1]
+    local pin, qin = p[3] >= NEAR, q[3] >= NEAR
+    if pin then cut[#cut + 1] = p end
+    if pin ~= qin then
+      local t = (NEAR - p[3]) / (q[3] - p[3])
+      cut[#cut + 1] = { p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t, NEAR }
+    end
+  end
+  if #cut < 3 then return end
+  local ax, ay, w, h = area()
+  local sx, sy2, depth = {}, {}, 0
+  for i = 1, #cut do
+    local p = cut[i]
+    sx[i] = ax + w / 2 + p[1] / p[3] * focal
+    sy2[i] = ay + h / 2 - p[2] / p[3] * focal
+    depth = depth + p[3]
+  end
+  depth = depth / #cut
+  sx, sy2 = inside_area(sx, sy2)
+  if not sx then return end
+  shown[#shown + 1] = { depth = depth, x = sx, y = sy2, color = shade(color, k, depth) }
+end
+
+-- A triangle of the world, seen from both sides.
+function g3d.tri(x1, y1, z1, x2, y2, z2, x3, y3, z3, color)
+  polygon({ { x1, y1, z1 }, { x2, y2, z2 }, { x3, y3, z3 } }, color or 0xFFFFFF, false)
+end
+
+-- A flat rectangle lying on the ground (or at height y): x, z its middle.
+function g3d.floor(x, y, z, w, d, color)
+  local x0, x1, z0, z1 = x - w / 2, x + w / 2, z - d / 2, z + d / 2
+  polygon({ { x0, y, z0 }, { x0, y, z1 }, { x1, y, z1 }, { x1, y, z0 } }, color or 0x808080, false)
+end
+
+-- A box: x, z the middle of its foot, y its bottom; w wide (x), h high
+-- (y), d deep (z). A wall, a house, a car, a crate.
+function g3d.box(x, y, z, w, h, d, color)
+  color = color or 0xC0C0C0
+  local x0, x1, y0, y1, z0, z1 = x - w / 2, x + w / 2, y, y + h, z - d / 2, z + d / 2
+  polygon({ { x0, y0, z0 }, { x0, y1, z0 }, { x1, y1, z0 }, { x1, y0, z0 } }, color, true) -- front (-z)
+  polygon({ { x1, y0, z1 }, { x1, y1, z1 }, { x0, y1, z1 }, { x0, y0, z1 } }, color, true) -- back (+z)
+  polygon({ { x0, y0, z1 }, { x0, y1, z1 }, { x0, y1, z0 }, { x0, y0, z0 } }, color, true) -- left (-x)
+  polygon({ { x1, y0, z0 }, { x1, y1, z0 }, { x1, y1, z1 }, { x1, y0, z1 } }, color, true) -- right (+x)
+  polygon({ { x0, y1, z0 }, { x0, y1, z1 }, { x1, y1, z1 }, { x1, y1, z0 } }, color, true) -- top
+  polygon({ { x0, y0, z0 }, { x1, y0, z0 }, { x1, y0, z1 }, { x0, y0, z1 } }, color, true) -- bottom
+end
+
+-- A ball (a coin, an enemy, a planet): x, y, z its middle.
+function g3d.ball(x, y, z, r, color)
+  local px, py, scale = g3d.project(x, y, z)
+  if not px then return end
+  local _, _, depth = view(x, y, z)
+  -- (a circle of 16 sides, cut to the view like the rest)
+  local rr, xs, ys = math.max(1, r * scale), {}, {}
+  for i = 1, 16 do
+    local a = i * math.pi / 8
+    xs[i], ys[i] = px + cos(a) * rr, py + sin(a) * rr
+  end
+  xs, ys = inside_area(xs, ys)
+  if not xs then return end
+  shown[#shown + 1] = { depth = depth, x = xs, y = ys, color = shade(color or 0xFFFFFF, 1, depth) }
+end
+
+-- The sky above the horizon and the ground below it, over the whole
+-- canvas: drawn first, behind all else.
+function g3d.sky(sky, ground)
+  local ax, ay, w, h = area()
+  local horizon = math.max(0, math.min(h, math.floor(h / 2 + focal * tan(cam.pitch))))
+  if horizon > 0 then gfx.rect(ax, ay, w, horizon, sky or 0x87CEEB) end
+  if horizon < h then gfx.rect(ax, ay + horizon, w, h - horizon, ground or 0x4A7A3A) end
+end
+
+-- Draws what was given since the last g3d.draw, the far things first.
+function g3d.draw()
+  table.sort(shown, function(a, b) return a.depth > b.depth end)
+  for _, s in ipairs(shown) do
+    local x, y = s.x, s.y
+    for i = 2, #x - 1 do
+      gfx.tri(x[1], y[1], x[i], y[i], x[i + 1], y[i + 1], s.color)
+    end
+  end
+  shown = {}
 end

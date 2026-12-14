@@ -546,7 +546,8 @@ static OVER_EDGE: crate::rt::KCell<Vec<u8>> = crate::rt::KCell::new(Vec::new());
 /// does it again after being told is taken to mean it.
 fn rehearsed(path: &[u8]) -> Option<String> {
     let found = apps::rehearse(path);
-    let over = found.as_ref().is_some_and(|e| e.contains("cannot be seen"));
+    // (shapes over an edge may be a world that scrolls; text cut off never is)
+    let over = found.as_ref().is_some_and(|e| e.contains("cannot be seen") && !e.starts_with("the text"));
     // (the left and right edges are told apart from the top and bottom)
     let mut key = path.to_vec();
     key.push(if found.as_ref().is_some_and(|e| e.contains("drawn at y =")) { b'y' } else { b'x' });
@@ -668,6 +669,7 @@ fn tried(path: &[u8], said: &mut String) {
     if !path.ends_with(b"/main.lua") {
         return;
     }
+    apps::note_screen(path);
     match rehearsed(path) {
         Some(e) => {
             kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);
@@ -830,7 +832,8 @@ pub fn traced() -> String {
 /// changes a program that works far better than it writes one from a
 /// description. `prompts/recipes/index.txt` says which words in a request
 /// choose which (tools/llm_eval.py reads the same files).
-const RECIPES: [(&str, &str); 27] = [
+const RECIPES: [(&str, &str); 28] = [
+    ("world3d", include_str!("prompts/recipes/world3d.lua")),
     ("keys", include_str!("prompts/recipes/keys.lua")),
     ("breakout", include_str!("prompts/recipes/breakout.lua")),
     ("pinball", include_str!("prompts/recipes/pinball.lua")),
@@ -1168,30 +1171,100 @@ fn waiting<R>(doing: &'static str, call: impl FnOnce() -> R) -> R {
     result
 }
 
+const DESIGN_ASK: &str = include_str!("prompts/design.txt");
+const DESIGN_HEAD: &str = "\n\nThe design of it, made first (follow it; where it is wrong, do what is right):\n";
 const PLAN_ASK: &str = include_str!("prompts/plan.txt");
 const PLAN_HEAD: &str = "\n\nA plan for it, written first (follow it; where it is wrong, do what is right):\n";
 const REVIEW_ASK: &str = include_str!("prompts/review.txt");
+const FINISH_ASK: &str = include_str!("prompts/finish.txt");
 
-/// A plan for a new app, in words, asked for before it is written (a model
-/// that plans first writes a program that holds together far more often);
-/// None if the request is not for a new app. The request goes as it will
-/// go to the model that writes, so that a server reads the same beginning.
-fn plan(asked: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let text = [asked, b"\n\n", PLAN_ASK.as_bytes()].concat();
+/// A new app is made in five steps, one after the other: (1) it is
+/// designed (2D or 3D, the play, the controls, the scenes), (2) a plan for
+/// the program is made from the design, (3) the program is written (and
+/// tried out of sight each time it is written), (4) it is read once more
+/// by a model that did not write it, and the mistakes found are corrected,
+/// (5) it is finished: the small touches the design asks for.
+const STEPS: [&str; 5] = ["design", "plan", "writing", "check", "finish"];
+
+fn step_note(n: usize) {
+    note(&format!("  [{}/5 {}]", n, STEPS[n - 1]));
+}
+
+/// The model's answer to one question in a conversation of its own, with
+/// no tools: through chat completions, or from Claude directly.
+fn ask_alone(text: Vec<u8>, doing: &'static str) -> Result<Message, String> {
     let conv = [Message { role: "user", content: Some(text), calls: Vec::new(), tool_call_id: None, raw: None }];
-    let (reply, _) = waiting("planning,", || ask(&conv, false))?;
-    let plan = without_thoughts(reply.content.unwrap_or_default());
-    let plan = plan.trim_ascii();
-    // (a model that called a tool anyway, or wrote nothing, gave no plan)
-    if plan.len() < 40 || plan.starts_with(b"NO") || !reply.calls.is_empty() {
+    if direct() {
+        let body = claude::request(&model(), "medium", system_prompt().as_bytes(), &conv, None);
+        return waiting(doing, || claude::call(&api_key(), &body, 600_000));
+    }
+    waiting(doing, || ask(&conv, false)).map(|(reply, _)| reply)
+}
+
+/// What a model wrote in words before the program (a design, a plan); None
+/// if the request is not for a new app. The request goes as it will go to
+/// the model that writes, so that a server reads the same beginning.
+fn written_first(asked: &[u8], question: &str, doing: &'static str) -> Result<Option<Vec<u8>>, String> {
+    let reply = ask_alone([asked, b"\n\n", question.as_bytes()].concat(), doing)?;
+    let text = without_thoughts(reply.content.unwrap_or_default());
+    let text = text.trim_ascii();
+    // (a model that called a tool anyway, or wrote nothing, gave none)
+    if text.len() < 40 || text.starts_with(b"NO") || !reply.calls.is_empty() {
         return Ok(None);
     }
-    note("  [plan]");
+    Ok(Some(text.to_vec()))
+}
+
+fn shown(text: &[u8]) {
     console(ui::REPLY.as_bytes());
-    console(plan);
+    console(text);
     console(b"\n");
     console(ui::END.as_bytes());
-    Ok(Some(plan.to_vec()))
+}
+
+/// Whether a design says the app is a game (its line "Type: game").
+fn is_game(design: &[u8]) -> bool {
+    heading_says(design, "type", "game")
+}
+
+/// Whether a design's line under `heading` begins with `value`.
+fn heading_says(design: &[u8], heading: &str, value: &str) -> bool {
+    String::from_utf8_lossy(design).lines().any(|l| {
+        let l = l.trim_start_matches(|c: char| c == '*' || c == '#' || c == '-' || c.is_whitespace()).to_ascii_lowercase();
+        l.strip_prefix(heading).map(|r| r.trim_start_matches(|c: char| c == '*' || c == ':' || c.is_whitespace())).is_some_and(|r| r.starts_with(value))
+    })
+}
+
+/// Whether a design says the app is 3D (its line "Kind: 3D ...").
+fn is_3d(design: &[u8]) -> bool {
+    heading_says(design, "kind", "3d")
+}
+
+/// Steps 1 and 2 for a new app: its design, then a plan made from it (a
+/// model that plans first writes a program that holds together far more
+/// often); both are added to the request. The design; None if it is not
+/// a new app.
+fn design_and_plan(asked: &mut Vec<u8>, recipe_given: bool) -> Result<Option<Vec<u8>>, String> {
+    let Some(design) = written_first(asked, DESIGN_ASK, "designing,")? else { return Ok(None) };
+    step_note(1);
+    shown(&design);
+    // a 3D game with no app to start from gets the 3D one
+    if !recipe_given && wm::active() && is_3d(&design) {
+        if let Some(world) = RECIPES.iter().find(|r| r.0 == "world3d") {
+            asked.extend_from_slice(RECIPE_HEAD.as_bytes());
+            asked.extend_from_slice(world.1.as_bytes());
+            asked.extend_from_slice(b"```");
+        }
+    }
+    asked.extend_from_slice(DESIGN_HEAD.as_bytes());
+    asked.extend_from_slice(&design);
+    if let Some(plan) = written_first(asked, PLAN_ASK, "planning,")? {
+        step_note(2);
+        shown(&plan);
+        asked.extend_from_slice(PLAN_HEAD.as_bytes());
+        asked.extend_from_slice(&plan);
+    }
+    Ok(Some(design))
 }
 
 /// An answer without the thoughts some models write into it all the same
@@ -1215,9 +1288,15 @@ fn written_app(work: &[Message]) -> Option<Vec<u8>> {
 
 /// The program at `path` read by the model as if another had written it, in
 /// a conversation of its own: the mistakes it finds, or None.
-fn review(request: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>, String> {
+fn review(request: &[u8], path: &[u8], design: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
     let Some(program) = vault::for_llm(path).and_then(|p| fs::read(&p)) else { return Ok(None) };
-    let mut text = format!("The user asked: {}\n\nThe program written for it, {}, with the number of each line:\n```lua\n", lossy(request), plain_line(path)).into_bytes();
+    let mut text = format!("The user asked: {}\n\n", lossy(request)).into_bytes();
+    if let Some(design) = design {
+        text.extend_from_slice(b"The design it was made from (what it must do):\n");
+        text.extend_from_slice(design);
+        text.extend_from_slice(b"\n\n");
+    }
+    text.extend_from_slice(format!("The program written for it, {}, with the number of each line:\n```lua\n", plain_line(path)).as_bytes());
     for (i, line) in program.split(|&c| c == b'\n').enumerate() {
         text.extend_from_slice(format!("{:4} ", i + 1).as_bytes());
         text.extend_from_slice(line);
@@ -1225,8 +1304,7 @@ fn review(request: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
     text.extend_from_slice(b"```\n\n");
     text.extend_from_slice(REVIEW_ASK.as_bytes());
-    let conv = [Message { role: "user", content: Some(text), calls: Vec::new(), tool_call_id: None, raw: None }];
-    let (reply, _) = waiting("reviewing,", || ask(&conv, false))?;
+    let reply = ask_alone(text, "reviewing,")?;
     let found = without_thoughts(reply.content.unwrap_or_default());
     let found = found.trim_ascii();
     if found.is_empty() || found.starts_with(b"OK") || !reply.calls.is_empty() {
@@ -1234,43 +1312,53 @@ fn review(request: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>, String> {
         return Ok(None);
     }
     note("  [review] found:");
-    console(ui::REPLY.as_bytes());
-    console(found);
-    console(b"\n");
-    console(ui::END.as_bytes());
+    shown(found);
     Ok(Some(found.to_vec()))
 }
 
 fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
     let mark = conv.len();
     let mut asked = user_text.to_vec();
+    let mut recipe_given = false;
     if mark == 0 || conv.iter().all(|m| m.role != "user") {
         // (with the first request only: later ones change what is there)
         if let Some(recipe) = recipe(user_text).filter(|_| wm::active()) {
+            recipe_given = true;
             asked.extend_from_slice(RECIPE_HEAD.as_bytes());
             asked.extend_from_slice(recipe.as_bytes());
             asked.extend_from_slice(b"```");
         }
     }
     crate::console::clear_break();
-    // a model smaller than Claude first plans a new app, in words
     let helped = !direct();
-    if helped && conv.iter().all(|m| m.role != "user") {
-        match plan(&asked) {
-            Ok(Some(plan)) => {
-                asked.extend_from_slice(PLAN_HEAD.as_bytes());
-                asked.extend_from_slice(&plan);
-            }
-            Ok(None) => {}
+    // a new app is designed and planned first, in words (steps 1 and 2)
+    let mut design = None;
+    if conv.iter().all(|m| m.role != "user") {
+        match design_and_plan(&mut asked, recipe_given) {
+            Ok(made) => design = made,
             Err(e) => {
                 kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
                 return;
             }
         }
     }
+    let new_app = design.is_some();
+    if new_app {
+        step_note(3);
+    }
     conv.push(Message { role: "user", content: Some(asked), calls: Vec::new(), tool_call_id: None, raw: None });
-    let mut reviewed = !helped;
-    let most = if helped { MAX_STEPS_HELPED } else { MAX_STEPS };
+    // (what is left to do when the model stops calling tools: the check
+    // after a program was written or changed; the finish of a new app.
+    // Claude's own changes to an app are not read once more.)
+    let mut q = Quality {
+        stage: if helped || new_app { Stage::Review } else { Stage::Gate },
+        new_app,
+        design,
+        corrected: 0,
+        finish_at: 0,
+        gate_tries: 0,
+    };
+    let most = if helped || new_app { MAX_STEPS_HELPED } else { MAX_STEPS };
 
     for step in 0..most {
         let result = waiting("writing,", || llm_call(conv));
@@ -1293,25 +1381,8 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
             console(ui::END.as_bytes());
         }
         if reply.calls.is_empty() {
-            // the program is read once more, by a model that did not write it
-            if reviewed {
-                return;
-            }
-            reviewed = true;
-            // (the work since the request: a long conversation may have lost
-            // its beginning meanwhile, the request stays)
-            let since = conv.iter().rposition(|m| m.role == "user").unwrap_or(0);
-            let Some(path) = written_app(&conv[since..]) else { return };
-            match review(user_text, &path) {
-                Ok(Some(found)) => {
-                    let request = plain_line(user_text);
-                    let shown = plain_line(&path);
-                    let text = format!(
-                        "(The user asked: {request})\nAnother model read {shown} and found these mistakes:\n{}\n\
-                         Correct the ones that are really mistakes with edit_file, one place at a time, then call launch_app again. \
-                         If one is not a mistake, leave it.",
-                        lossy(&found)
-                    );
+            match after_work(&mut q, conv, mark, user_text) {
+                Ok(Some(text)) => {
                     conv.push(Message { role: "user", content: Some(text.into_bytes()), calls: Vec::new(), tool_call_id: None, raw: None });
                     continue;
                 }
@@ -1336,6 +1407,159 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
         }
     }
     kprint!("{}[stopped after {most} steps]\n{}", ui::ERROR, ui::END);
+    // (what was made is inspected all the same, and the user told)
+    if let Some(path) = written_app(work(conv, mark, user_text)) {
+        inspected(&q, &path);
+    }
+}
+
+/// The work on a request: the conversation from the request on. (A long
+/// conversation is shortened while the work goes on, so the request is
+/// looked for; it stays.)
+fn work<'a>(conv: &'a [Message], mark: usize, user_text: &[u8]) -> &'a [Message] {
+    let at = conv
+        .iter()
+        .rposition(|m| m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with(user_text)))
+        .unwrap_or(mark.min(conv.len()));
+    &conv[at..]
+}
+
+/// Where the work on a request is, as to its quality.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// step 4: the program is to be read once more
+    Review,
+    /// step 5: a new app is to be finished
+    Finish,
+    /// after the finish: what it changed is to be read once more
+    Final,
+    /// the inspection: tom-os tries the app itself, and it passes or not
+    Gate,
+}
+
+struct Quality {
+    stage: Stage,
+    new_app: bool,
+    /// the design of a new app: the review holds the program against it
+    design: Option<Vec<u8>>,
+    /// rounds of corrections that reading the program asked for
+    corrected: usize,
+    /// where the finish began in the conversation
+    finish_at: usize,
+    /// times the inspection sent the app back
+    gate_tries: usize,
+}
+
+/// The program was read once more and mistakes were found: what goes back
+/// to the model that writes.
+fn corrections(user_text: &[u8], path: &[u8], found: &[u8]) -> String {
+    format!(
+        "(The user asked: {})\nAnother model read {} and found these mistakes:\n{}\n\
+         Correct the ones that are really mistakes with edit_file, one place at a time, then call launch_app again. \
+         If one is not a mistake, leave it.",
+        plain_line(user_text),
+        plain_line(path),
+        lossy(found)
+    )
+}
+
+/// The model has stopped calling tools: the message that begins the next
+/// step of the work, or None when the work is over. A program is not
+/// handed over on the word of the model that wrote it: it is read once
+/// more against its design, and tried by tom-os itself at the end.
+fn after_work(q: &mut Quality, conv: &[Message], mark: usize, user_text: &[u8]) -> Result<Option<String>, String> {
+    // (the work since the last message to the model: a long conversation
+    // may have lost its beginning meanwhile, the request stays)
+    let since = conv.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    loop {
+        match q.stage {
+            Stage::Review => {
+                q.stage = if q.new_app { Stage::Finish } else { Stage::Gate };
+                let Some(path) = written_app(&conv[since..]) else { continue };
+                if q.new_app {
+                    step_note(4);
+                }
+                if let Some(found) = review(user_text, &path, q.design.as_deref())? {
+                    q.corrected += 1;
+                    return Ok(Some(corrections(user_text, &path, &found)));
+                }
+            }
+            Stage::Finish => {
+                q.stage = Stage::Final;
+                let Some(path) = written_app(work(conv, mark, user_text)) else {
+                    q.stage = Stage::Gate;
+                    continue;
+                };
+                step_note(5);
+                q.finish_at = conv.len();
+                return Ok(Some(format!("(The user asked: {})\n{}", plain_line(user_text), FINISH_ASK.replace("{app}", &plain_line(&path)))));
+            }
+            Stage::Final => {
+                q.stage = Stage::Gate;
+                // (what the finish changed is read once more)
+                let Some(path) = written_app(&conv[q.finish_at.min(conv.len())..]) else { continue };
+                note("  [check after the finish]");
+                if let Some(found) = review(user_text, &path, q.design.as_deref())? {
+                    q.corrected += 1;
+                    return Ok(Some(corrections(user_text, &path, &found)));
+                }
+            }
+            Stage::Gate => {
+                let Some(path) = written_app(work(conv, mark, user_text)) else { return Ok(None) };
+                match inspected(q, &path) {
+                    // (sent back: at most twice, then the user is told)
+                    Some(e) if q.gate_tries < 2 => {
+                        q.gate_tries += 1;
+                        return Ok(Some(format!(
+                            "(The user asked: {})\n{} does not pass its inspection: tom-os tried it (out of sight, with taps on its buttons and elsewhere) and {e}\n\
+                             Correct it with edit_file, one place at a time, then call launch_app again.",
+                            plain_line(user_text),
+                            plain_line(&path)
+                        )));
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+    }
+}
+
+/// The inspection of an app before it is handed over: tom-os tries it
+/// itself (out of sight, tapping its buttons and elsewhere) and tells the
+/// user what was checked and whether it passed. The error, if it did not.
+fn inspected(q: &Quality, path: &[u8]) -> Option<String> {
+    run::forget_rehearsal();
+    let failed = apps::rehearse(path);
+    // (something drawn over an edge was told to the model while it wrote,
+    // which may keep it on purpose: a world that scrolls. Not a failure.)
+    let edge = failed.as_ref().is_some_and(|e| e.contains("cannot be seen") && !e.starts_with("the text"));
+    let failed = failed.filter(|_| !edge);
+    let edge = if edge { ", some shapes past an edge (as meant)" } else { "" };
+    let (frames, presses, buttons) = run::rehearsal_report();
+    let sounds = run::rehearsal_sounds();
+    // (a game must be heard: music for its scenes, a sound for its events)
+    let game = q.design.as_deref().is_some_and(is_game);
+    let failed = failed.or_else(|| (game && frames > 0 && sounds == 0).then(|| format!(
+        "in {frames} frames, with taps on its buttons, the game made no sound at all. A game needs music and sounds: start the music of each scene with music.loop (a song of music.samples, or one written the same way) and give each event its sound (music.sfx.coin(), music.sfx.hit() ... or sound.tone)."
+    )));
+    let read = match (q.design.is_some(), q.corrected) {
+        (true, 0) => String::from("read once more against its design: nothing to correct"),
+        (true, n) => format!("read once more against its design: {n} round(s) of corrections"),
+        (false, 0) => String::new(),
+        (false, n) => format!("read once more: {n} round(s) of corrections"),
+    };
+    let read = if read.is_empty() { read } else { format!("; {read}") };
+    match &failed {
+        // (a program without graphics is not tried: it may wait for input)
+        None if frames == 0 => {}
+        None => note(&format!(
+            "  [inspection] passed: tried for {frames} frames with {presses} taps on its {buttons} buttons and elsewhere: no error, the screen drawn, nothing under the buttons, no text cut off, buttons big enough, {sounds} sounds{edge}{read}"
+        )),
+        Some(e) => {
+            kprint!("{}  [inspection] NOT passed: {e}\n{}", ui::ERROR, ui::END);
+        }
+    }
+    failed
 }
 
 const STEPS_LEFT: &str = "\n\n(Only 4 more steps are left for this request; after them the work stops, unfinished. \

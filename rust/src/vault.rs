@@ -67,7 +67,7 @@ pub fn main_of(name: &[u8]) -> Vec<u8> {
     join(&[b"apps", name, b"main.lua"])
 }
 
-fn join(parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn join(parts: &[&[u8]]) -> Vec<u8> {
     parts.join(&b'/')
 }
 

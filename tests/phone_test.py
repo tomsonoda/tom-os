@@ -68,6 +68,13 @@ SCENE_APP = ('local W, H = gfx.mode("scene") local scene, n = "map", 0 '
              'elseif ui.button(20, 100, 200, 150, "BUY") then n = n + 1 tomos.write_file("bought", tostring(n)) end '
              'gfx.flip() end')
 
+# A box seen from in front, in a sky over a ground (g3d), and a triangle.
+G3D_APP = ('local W, H = gfx.mode("cube") '
+           'while true do g3d.camera(0, 1, -5, 0, 0) g3d.sky(0x0000FF, 0x00FF00) '
+           'g3d.box(0, 0, 0, 2, 2, 2, 0xFF0000) g3d.draw() '
+           'gfx.tri(10, H - 10, 110, H - 10, 10, H - 110, 0xFFFF00) '
+           'art.sprite(W - 60, H - 60, art.samples.heart, 6) gfx.flip() end')
+
 
 def main():
     _, port = mock_llm.start()
@@ -350,6 +357,23 @@ def main():
             mon.keys("alt-q")
             scr.wait_pixel(5, 400, HOME, "home after closing the app")
         step("a press made before a scene with buttons is shown is not a press on them", scene)
+
+        def cube():
+            vm.command('/lua tomos.write_file("apps/cube/main.lua", [[%s]])' % G3D_APP, PROMPT)
+            vm.command("/run cube", "running", PROMPT)
+            # the box's face towards the camera, lit from the front left
+            # (0.55 + 0.45 * 0.36 of its red); the sky above it; the
+            # ground below; the triangle in the corner
+            mid = STATUS_H + (H - STATUS_H - BAR_H) // 2
+            scr.wait_pixel(W // 2, mid, 0xB50000, "the box")
+            scr.wait_pixel(W // 2, STATUS_H + 10, 0x0000FF, "the sky")
+            scr.wait_pixel(W // 2 + 300, mid + 150, 0x00FF00, "the ground")
+            scr.wait_pixel(20, H - BAR_H - 20, 0xFFFF00, "the triangle")
+            # the heart of art.samples (its second row, all red), 6 dots a letter
+            scr.wait_pixel(W - 60 + 3 * 6 + 2, H - BAR_H - 60 + 6 + 2, 0xD83A3A, "a picture drawn by art.sprite")
+            mon.keys("alt-q")
+            scr.wait_pixel(5, 400, HOME, "home after closing the app")
+        step("a 3D world (g3d) is drawn: a box, the sky and the ground; a triangle (gfx.tri) and pixel art (art.sprite)", cube)
 
         def layout():
             vm.command("/layout windows", PROMPT)

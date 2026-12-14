@@ -121,6 +121,35 @@ impl Surface {
         }
     }
 
+    /// A filled triangle (for 3D: a world is drawn as triangles, far ones
+    /// first). Rows from the top corner to the bottom one; in each, the
+    /// pixels whose centers are inside, so that triangles that share an
+    /// edge leave no gap between them.
+    pub fn triangle(&mut self, p: [(i32, i32); 3], c: u32) {
+        // (corners far off the screen are fine, as for a wall beside a 3D
+        // camera: only the rows on the screen are drawn, and the numbers,
+        // at most 1e9 from Lua, stay well inside i64)
+        let mut p = p.map(|(x, y)| (x as i64, y as i64));
+        p.sort_by_key(|q| q.1);
+        let [a, b, d] = p;
+        if a.1 == d.1 {
+            return;
+        }
+        let top = a.1.max(self.cy0.max(0) as i64);
+        let bottom = d.1.min(self.cy1.min(self.h) as i64);
+        // x where the edge from p to q crosses row y (at the pixel's center), rounded
+        let at = |p: (i64, i64), q: (i64, i64), y: i64| -> i64 {
+            let (num, den) = ((q.0 - p.0) * (2 * (y - p.1) + 1), 2 * (q.1 - p.1));
+            p.0 + num.div_euclid(den) + i64::from(2 * num.rem_euclid(den) >= den)
+        };
+        for y in top..bottom {
+            let long = at(a, d, y);
+            let short = if y < b.1 { at(a, b, y) } else { at(b, d, y) };
+            let (x0, x1) = (long.min(short).max(-1), long.max(short).min(self.w as i64 + 1));
+            self.fill(x0 as i32, y as i32, (x1 - x0) as i32, 1, c);
+        }
+    }
+
     pub fn circle(&mut self, cx: i32, cy: i32, r: i32, c: u32, fill: bool) {
         if !(0..=4096).contains(&r) {
             return;

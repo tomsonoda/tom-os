@@ -88,6 +88,31 @@ pub fn rehearse(app: &[u8]) -> Option<String> {
     run::rehearse(&path, &code, Access::App(name.to_vec()), wm::canvas_limit()).err().map(|e| plain(e.as_bytes()))
 }
 
+/// The shape of the screen an app was made for, in its folder (`screen`:
+/// "landscape" or "portrait"), so that a game made on a computer is played
+/// with the phone held sideways, and one made on a phone keeps its shape on
+/// a wide screen. Written when its program is first written here; it goes
+/// with the app when it is passed on.
+pub fn note_screen(main: &[u8]) {
+    let Some((_, name, _)) = vault::split(main) else { return };
+    let marker = vault::join(&[b"apps", name, b"screen"]);
+    if !wm::active() || fs::read(&marker).is_some() {
+        return;
+    }
+    let (w, h) = wm::canvas_limit();
+    fs::write(&marker, if w > h { b"landscape" } else { b"portrait" });
+}
+
+/// The shape an app was made for (see `note_screen`): Some(true) wide,
+/// Some(false) tall, None not known.
+pub fn made_for(name: &[u8]) -> Option<bool> {
+    match fs::read(&vault::join(&[b"apps", name, b"screen"]))?.trim_ascii() {
+        b"landscape" => Some(true),
+        b"portrait" => Some(false),
+        _ => None,
+    }
+}
+
 /// What the kernel calls the app where it can be seen.
 pub fn label(name: &[u8]) -> String {
     format!("{}{}", plain_line(name), match fs::origin(name) {

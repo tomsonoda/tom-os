@@ -1,0 +1,22 @@
+Do not write the program yet, and call no tool. If this message does not ask for a new app (it is a question, a greeting, or a change to an app that is there), answer only NO. Otherwise design it first, short (at most 18 lines, in English). Its first line says what it is:
+Type: game, or tool (an app that is used: a calculator, a timer, a list, a converter, an instrument ...).
+
+For a game, design it as a game designer would, with these headings:
+Kind: 2D or 3D, and why. 3D only where depth is the point (driving or flying through a world, a maze seen from inside, objects turning in space); 2D for everything else (most puzzles, cards, board games, platformers, shooters seen from above or the side).
+Idea: the game in one sentence, and what makes it fun to play again.
+Play: what the player does again and again, and the rules.
+Controls: how it is played on a touch screen held in the hand: taps, on-screen buttons, a pad; big enough for thumbs, in a band of their own below (or beside) the field of play, never over it.
+Screen: where the field of play is, where the score and other text go (inside the screen, clear of the buttons), where the buttons go.
+Scenes: title, play, game over (and any others: a shop, a map) and what leads from one to the next.
+Goal: how it is won or lost, the score, and how it gets harder.
+Look: how each thing is drawn in code (pixel art with art.sprite, shapes), and the colors.
+Music and sound: the music of each scene (written as notes for music.loop, in the style of a sample), and the sound of each event (a hit, a pickup, a jump, winning, losing).
+
+For a tool, design it as a designer of apps would, with these headings:
+Kind: 2D.
+Purpose: what it is for, and for whom, in one sentence.
+Tasks: what the user does with it, the most common first, each in as few taps as possible.
+Screen: what is seen and where: the main thing large and in the middle, the buttons big enough for a finger, nothing over the edges.
+Input: each button, field or gesture and what it does; what happens with a wrong or empty input.
+Kept: what it keeps between uses (tomos.write_file), if anything.
+Feel: colors that are easy to read, and short sounds that confirm a press, if they help.

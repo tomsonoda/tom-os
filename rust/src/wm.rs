@@ -124,14 +124,19 @@ struct PointMap {
     vy: i32,
     k: i32,
     turned: bool,
-    /// the canvas's height
+    /// the canvas's width and height, and its size on the screen
+    w: i32,
     h: i32,
+    vw: i32,
+    vh: i32,
 }
 
 impl PointMap {
     fn at(&self, x: i32, y: i32) -> (i32, i32) {
         if self.turned {
-            ((y - self.vy) / self.k, self.h - 1 - (x - self.vx) / self.k)
+            // (in proportion: a turned canvas may be shown smaller)
+            let (vw, vh) = (self.vw.max(1) as i64, self.vh.max(1) as i64);
+            (((y - self.vy) as i64 * self.w as i64 / vh) as i32, self.h - 1 - ((x - self.vx) as i64 * self.h as i64 / vw) as i32)
         } else {
             ((x - self.vx) / self.k, (y - self.vy) / self.k)
         }
@@ -378,6 +383,21 @@ pub fn mirror_packets(budget: usize, sweep_rows: i32) -> Vec<Vec<u8>> {
 const OSK_ROW: i32 = 40;
 const OSK_ROWS: usize = 6;
 const OSK_H: i32 = OSK_ROWS as i32 * OSK_ROW + 8;
+/// The keyboard along the side, for an app held sideways: the keys of
+/// games (the arrows, space, enter, esc and letters games use), two rows,
+/// so that the game keeps most of the narrow side.
+const OSK_SIDE_H: i32 = 2 * OSK_ROW + 8;
+
+fn osk_side_rows() -> Vec<Vec<OskKey>> {
+    let wide = |label: &'static str, act: OskAct, halves: i32| OskKey { label, act, halves };
+    let mut first = Vec::from([wide("esc", OskAct::Key(0x01, false), 2)]);
+    first.extend([("←", 0x4B), ("↑", 0x48), ("↓", 0x50), ("→", 0x4D)].map(|(label, code)| wide(label, OskAct::Ext(code), 3)));
+    first.extend([wide("space", OskAct::Key(0x39, false), 4), wide("enter", OskAct::Key(0x1C, false), 2)]);
+    let second = [("q", 0x10), ("w", 0x11), ("e", 0x12), ("r", 0x13), ("a", 0x1E), ("s", 0x1F), ("d", 0x20), ("f", 0x21), ("z", 0x2C), ("x", 0x2D)]
+        .map(|(label, code)| wide(label, OskAct::Key(code, false), 2))
+        .to_vec();
+    Vec::from([first, second])
+}
 const SC_SHIFT: u8 = 0x2A;
 const SC_CTRL: u8 = 0x1D;
 const SC_C: u8 = 0x2E;
@@ -690,7 +710,26 @@ impl Wm {
 
     fn area_h(&self) -> i32 {
         // (a line asked for is written over the app, which keeps its room)
-        self.sh - STATUS_H - BAR_H - if self.osk_shown() && self.asking().is_none() { OSK_H } else { 0 }
+        // (a keyboard along the side, for an app held sideways, takes no
+        // room from the height)
+        self.sh - STATUS_H - BAR_H - if self.osk_shown() && !self.osk_side() && self.asking().is_none() { OSK_H } else { 0 }
+    }
+
+    /// The keyboard is for an app held sideways (gfx.landscape): it lies
+    /// along the edge that is the bottom then (the left one), turned as
+    /// the app is, so that it reads upright with the phone held so.
+    fn osk_side(&self) -> bool {
+        // (a line to write gets the whole keyboard, upright)
+        self.osk_shown() && self.asking().is_none() && self.focused().and_then(|id| self.win(id)).is_some_and(|w| w.turned)
+    }
+
+    /// Where the keyboard is on the screen: (x, y, width, height).
+    fn osk_rect(&self) -> (i32, i32, i32, i32) {
+        if self.osk_side() {
+            (0, STATUS_H, OSK_SIDE_H, self.sh - STATUS_H - BAR_H)
+        } else {
+            (0, self.osk_y(), self.sw, OSK_H)
+        }
     }
 
     /// Not under an app that draws and goes by the pointer, or never asks
@@ -727,26 +766,53 @@ impl Wm {
         self.sh - BAR_H - OSK_H
     }
 
-    /// The keys of the current layer with their places: (row, index in
-    /// the row, x, y, width, key).
-    fn osk_keys(&self) -> Vec<(i32, i32, i32, i32, i32, OskKey)> {
+    /// The keys of the current layer with their places on a keyboard
+    /// `width` wide whose top is at `top`: (row, index in the row, x, y,
+    /// width, key). The keyboard as it reads: a sideways one is laid out
+    /// as if the screen were turned.
+    fn osk_keys(&self, width: i32, top: i32) -> Vec<(i32, i32, i32, i32, i32, OskKey)> {
         let mut out = Vec::new();
-        for (r, row) in osk_rows(self.osk_layer).iter().enumerate() {
+        let rows: Vec<Vec<OskKey>> = if self.osk_side() { osk_side_rows() } else { osk_rows(self.osk_layer).into_iter().collect() };
+        for (r, row) in rows.iter().enumerate() {
             let mut halves = 0;
             for (i, &key) in row.iter().enumerate() {
-                let (x0, x1) = (halves * self.sw / 20, (halves + key.halves) * self.sw / 20);
-                out.push((r as i32, i as i32, x0, self.osk_y() + 4 + r as i32 * OSK_ROW, x1 - x0, key));
+                let (x0, x1) = (halves * width / 20, (halves + key.halves) * width / 20);
+                out.push((r as i32, i as i32, x0, top + 4 + r as i32 * OSK_ROW, x1 - x0, key));
                 halves += key.halves;
             }
         }
         out
     }
 
+    /// A point on the screen in the keyboard as it reads, and the width of
+    /// that keyboard (see `osk_keys`).
+    fn osk_point(&self, x: i32, y: i32) -> (i32, i32, i32, i32) {
+        let (_, ry, _, rh) = self.osk_rect();
+        if self.osk_side() {
+            // (turned as an app held sideways: its bottom on the left)
+            (y - ry, OSK_SIDE_H - 1 - x, rh, 0)
+        } else {
+            (x, y, self.sw, self.osk_y())
+        }
+    }
+
     fn draw_osk(&self, s: &mut Surface) {
-        let y = self.osk_y();
-        s.fill(0, y, self.sw, OSK_H, COL_OVERVIEW);
-        s.fill(0, y, self.sw, 1, COL_BAR_LINE);
-        for (r, i, x, y, w, key) in self.osk_keys() {
+        if self.osk_side() {
+            // drawn upright on a picture of its own, then put on the screen turned
+            let (rx, ry, rw, rh) = self.osk_rect();
+            let mut picture = alloc::vec![0u32; (rh * OSK_SIDE_H) as usize];
+            gfx::draw_on(&mut picture, rh, OSK_SIDE_H, |p| self.draw_keys(p, rh, 0));
+            s.blit_turned(rx, ry, rw, rh, &picture, rh);
+        } else {
+            self.draw_keys(s, self.sw, self.osk_y());
+        }
+    }
+
+    /// The keyboard, `width` wide, its top at `y`.
+    fn draw_keys(&self, s: &mut Surface, width: i32, y: i32) {
+        s.fill(0, y, width, if self.osk_side() { OSK_SIDE_H } else { OSK_H }, COL_OVERVIEW);
+        s.fill(0, y, width, 1, COL_BAR_LINE);
+        for (r, i, x, y, w, key) in self.osk_keys(width, y) {
             let on = match key.act {
                 OskAct::Shift => self.osk_layer == 1,
                 OskAct::Signs => self.osk_layer == 2,
@@ -767,7 +833,8 @@ impl Wm {
 
     /// The pointer went down on the keyboard at (x, y).
     fn osk_press(&mut self, x: i32, y: i32) {
-        let hit = self.osk_keys().into_iter().find(|&(_, _, kx, ky, w, _)| x >= kx && x < kx + w && y >= ky && y < ky + OSK_ROW);
+        let (x, y, width, top) = self.osk_point(x, y);
+        let hit = self.osk_keys(width, top).into_iter().find(|&(_, _, kx, ky, w, _)| x >= kx && x < kx + w && y >= ky && y < ky + OSK_ROW);
         let Some((r, i, _, _, _, key)) = hit else { return };
         self.osk_lit = Some((r, i));
         match key.act {
@@ -797,7 +864,8 @@ impl Wm {
         if !matches!(key.act, OskAct::Key(..) | OskAct::Ctrl(..) | OskAct::Ext(..)) {
             self.osk_lit = None; // the layer has changed under it
         }
-        self.damage(0, self.osk_y(), self.sw, OSK_H);
+        let (rx, ry, rw, rh) = self.osk_rect();
+        self.damage(rx, ry, rw, rh);
     }
 
     /// The largest canvas an app can use.
@@ -853,11 +921,22 @@ impl Wm {
         if self.layout == LAYOUT_WINDOWS {
             return (w.x, w.y, w.w, w.h, 1);
         }
-        // (a turned canvas is as wide on the screen as it is tall)
+        // (a turned canvas is as wide on the screen as it is tall; beside a
+        // keyboard along the side, in the room the keyboard leaves)
         let (cw, ch) = if w.turned { (w.h, w.w) } else { (w.w, w.h) };
-        let k = (self.sw / cw.max(1)).min(self.area_h() / ch.max(1)).max(1);
+        let left = if w.turned && self.focused() == Some(w.id) && self.osk_side() { OSK_SIDE_H } else { 0 };
+        let room = self.sw - left;
+        let k = (room / cw.max(1)).min(self.area_h() / ch.max(1));
+        if k == 0 && w.turned {
+            // (less room than the canvas: a turned one is shown smaller,
+            // in its own shape; taps are turned back in proportion)
+            let vw = room.min(cw * self.area_h() / ch.max(1)).max(1);
+            let vh = (ch * vw / cw.max(1)).max(1);
+            return (left + (room - vw) / 2, self.area_y() + (self.area_h() - vh) / 2, vw, vh, 1);
+        }
+        let k = k.max(1);
         let (vw, vh) = (cw * k, ch * k);
-        ((self.sw - vw) / 2, self.area_y() + (self.area_h() - vh) / 2, vw, vh, k)
+        (left + (room - vw) / 2, self.area_y() + (self.area_h() - vh) / 2, vw, vh, k)
     }
 
     /// A point on the screen in the app's own coordinates.
@@ -866,8 +945,8 @@ impl Wm {
     }
 
     fn point_map(&self, w: &Window) -> PointMap {
-        let (vx, vy, _, _, k) = self.view_rect(w);
-        PointMap { id: w.id, vx, vy, k, turned: w.turned && self.layout != LAYOUT_WINDOWS, h: w.h }
+        let (vx, vy, vw, vh, k) = self.view_rect(w);
+        PointMap { id: w.id, vx, vy, k, turned: w.turned && self.layout != LAYOUT_WINDOWS, w: w.w, h: w.h, vw, vh }
     }
 
     /// The home screen in full-screen layout is the chat view, not the terminal.
@@ -1923,7 +2002,8 @@ impl Wm {
         self.osk_lit = None;
         let up = core::mem::take(&mut self.osk_up);
         self.osk_out.extend(up);
-        self.damage(0, self.osk_y(), self.sw, OSK_H);
+        let (rx, ry, rw, rh) = self.osk_rect();
+        self.damage(rx, ry, rw, rh);
     }
 
     fn pointer_full(&mut self, buttons: i32, pressed: i32, released: i32) {
@@ -1933,7 +2013,8 @@ impl Wm {
         }
         if self.osk_shown() {
             let (mx, my) = (self.mouse_x, self.mouse_y);
-            if pressed & 1 != 0 && my >= self.osk_y() && my < self.osk_y() + OSK_H {
+            let (rx, ry, rw, rh) = self.osk_rect();
+            if pressed & 1 != 0 && mx >= rx && mx < rx + rw && my >= ry && my < ry + rh {
                 self.osk_held = true;
                 self.osk_press(mx, my);
                 return;

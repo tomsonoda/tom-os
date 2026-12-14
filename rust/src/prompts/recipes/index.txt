@@ -1,3 +1,4 @@
+world3d: 3d ３ｄ 三次元 立体 first-person_3d
 keys: calculator 電卓 計算機
 breakout: breakout ブロック崩し ブロックくずし arkanoid アルカノイド brick
 pinball: pinball ピンボール billiard ビリヤード pool_table

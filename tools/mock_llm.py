@@ -51,6 +51,12 @@ CONVERSIONS = {
 LONG = 0
 
 
+# A small game that works and is heard (tests/planning_test.py).
+PLAN_GAME_APP = "local W, H = gfx.mode()\nwhile true do\n  music.loop(music.samples.title)\n  gfx.clear(0)\n  gfx.circle(W // 2, H // 2, 8, 0xFFFFFF, true)\n  gfx.flip()\nend\n"
+# A small app that works (tests/planning_test.py).
+PLAN_APP = "local W, H = gfx.mode()\nwhile true do\n  gfx.clear(0)\n  gfx.circle(W // 2, H // 2, 8, 0xFFFFFF, true)\n  gfx.flip()\nend\n"
+
+
 def reply_for(req):
     """Returns (message, use_chunked_encoding)."""
     msgs = req["messages"]
@@ -68,6 +74,12 @@ def reply_for(req):
     # (the agent asks a model other than Claude for a plan first, and has the
     # program it wrote read once more: tests/planning_test.py)
     if "Do not write the program yet, and call no tool." in user_text:
+        if user_text.startswith("plan ") and "as a game designer would" in user_text:
+            if user_text.startswith("plan broken") or user_text.startswith("plan silent"):
+                return {"role": "assistant", "content": "Type: game\nKind: 2D, nothing needs depth.\nIdea: a ball to catch.\nMusic and sound: the title song."}, True
+            if "flight" in user_text:
+                return {"role": "assistant", "content": "Kind: 3D, flying through a world.\nIdea: fly between towers.\nControls: held buttons.\nScenes: one."}, True
+            return {"role": "assistant", "content": "Kind: 2D, nothing needs depth.\nIdea: a ball to look at.\nControls: none.\nScenes: one."}, True
         if user_text.startswith("plan "):
             return {"role": "assistant", "content": "Screen: one ball in the middle, from W and H.\nState: x, y.\nEnd: none."}, True
         return {"role": "assistant", "content": "NO"}, False
@@ -76,13 +88,22 @@ def reply_for(req):
             return {"role": "assistant", "content": "2: the ball is drawn at a fixed place; draw it at W / 2."}, False
         return {"role": "assistant", "content": "OK"}, False
     user_text, _, planned = user_text.partition("\n\nA plan for it, written first")
+    if user_text.startswith("(The user asked: plan ") and "does not pass its inspection" in user_text:
+        # (the inspection sent the app back: it is corrected, with music)
+        if not tool_results:
+            return tool_call("call_fix", "write_file", {"path": "apps/plan/main.lua", "content": PLAN_GAME_APP}), False
+        return {"role": "assistant", "content": "fixed after the inspection"}, False
+    if user_text.startswith("(The user asked: plan ") and "The last step is to finish it" in user_text:
+        return {"role": "assistant", "content": "finished: %s" % ("apps/plan/main.lua works now" in user_text)}, False
     if user_text.startswith("(The user asked: plan "):
         return {"role": "assistant", "content": "reviewed: %s" % ("W / 2" in user_text)}, False
     if user_text.startswith("plan "):
         if not tool_results:
-            code = "local W, H = gfx.mode()\ngfx.circle(100, 100, 8, 0xFFFFFF)\ngfx.flip()\n"
+            # ("plan broken": one that ends by itself, which the inspection sends back)
+            code = "local W, H = gfx.mode()\ngfx.circle(100, 100, 8, 0xFFFFFF)\ngfx.flip()\n" if user_text.startswith("plan broken") else PLAN_APP
             return tool_call("call_plan", "write_file", {"path": "apps/plan/main.lua", "content": code}), True
-        return {"role": "assistant", "content": "planned: %s" % ("one ball in the middle" in planned)}, False
+        # (a design that says 3D brings the 3D app to start from)
+        return {"role": "assistant", "content": "planned: %s, 3d: %s" % ("one ball in the middle" in planned, 'gfx.mode("Coins 3D")' in msgs[last_user]["content"])}, False
     user_text, _, recipe = user_text.partition("\n\nAn app of this kind that works on this machine")
     tool_results = [m for m in msgs[last_user + 1:] if m["role"] == "tool"]
 
@@ -137,7 +158,11 @@ def reply_for(req):
         if tool_results:
             return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "rehearsal")
-        code = open(os.path.join(here, user_text.split()[1] + ".lua"), encoding="utf-8").read()
+        name = user_text.split()[1] + ".lua"
+        # (or an app to start from: rust/src/prompts/recipes)
+        if not os.path.exists(os.path.join(here, name)):
+            here = os.path.join(here, "..", "..", "rust", "src", "prompts", "recipes")
+        code = open(os.path.join(here, name), encoding="utf-8").read()
         return tool_call("call_r", "write_file", {"path": "apps/tried/main.lua", "content": code}), False
 
     if user_text.split("\n")[0] == "long":  # (a note may have been added below it)

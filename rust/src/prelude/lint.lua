@@ -12,7 +12,7 @@ for w in ("and break do else elseif end false for function goto if in local nil 
   KEYWORDS[w] = true
 end
 -- the tables whose parts are checked
-local PARTS = { gfx = true, ui = true, game = true, tomos = true, sound = true, math = true, string = true, table = true, utf8 = true, os = true }
+local PARTS = { gfx = true, ui = true, game = true, g3d = true, music = true, art = true, tomos = true, sound = true, math = true, string = true, table = true, utf8 = true, os = true }
 local WAVES = { square = true, sine = true, triangle = true, saw = true, noise = true, piano = true }
 
 -- The program as a list of tokens {kind, text, line}: kind is "name",

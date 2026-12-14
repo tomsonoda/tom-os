@@ -182,6 +182,34 @@ def main():
         if W < H:
             step("an app made for the phone held sideways is shown turned, and taps on it too", sideways)
 
+        def made_wide():
+            # a game made on a computer's wide screen (its folder says so),
+            # played with keys: shown sideways, with a keyboard of game keys
+            # along the edge that is the bottom then (the left one), turned
+            app = ('local w, h = gfx.mode("pcgame") tomos.write_file("size", w .. "x" .. h) '
+                   'while true do gfx.clear(gfx.key("left") and 0x802020 or 0x202080) '
+                   'gfx.rect(0, 0, 40, 40, 0xFF0000) gfx.flip() end')
+            vm.command('/lua tomos.write_file("apps/pcgame/main.lua", [[%s]])' % app, PROMPT)
+            vm.command('/lua tomos.write_file("apps/pcgame/screen", "landscape")', PROMPT)
+            vm.command("/run pcgame", "running", PROMPT)
+            side, length = 2 * ROW + 8, H - STATUS_H - BAR_H
+            mid_y = STATUS_H + length // 2
+            scr.wait_pixel(side + (W - side) // 2, mid_y, 0x202080, "the game, beside the keyboard")
+            scr.wait_pixel(W - 6, mid_y - 200, 0x202080, "the game reaches the right edge")
+            vm.command("/cat data/pcgame/size", "%dx%d" % (length, W), PROMPT)
+            # the arrow left: first row, a quarter of the way along
+            # (esc 2 halves, then 3 for each arrow), turned onto the screen
+            lx, ly = int(3.5 * length / 20), 4 + ROW // 2
+            ptr.move(side - 1 - ly, STATUS_H + lx)
+            ptr.button(True)
+            scr.wait_pixel(side + (W - side) // 2, mid_y, 0x802020, "the game with the arrow held")
+            ptr.button(False)
+            scr.wait_pixel(side + (W - side) // 2, mid_y, 0x202080, "the arrow let go")
+            mon.keys("alt-q")
+            scr.wait_pixel(2, 100, 0xF2F6F5, "home again")
+        if W < H:
+            step("a game made on a wide screen is played sideways, with game keys along the side", made_wide)
+
         def halt():
             vm.send("/halt\n")
             vm.proc.wait(timeout=15)

@@ -49,6 +49,30 @@ def main():
         step("a block closed with } instead of end: its lines are shown, the error marked", lambda: tried(
             "unclosed", "'end' expected", "The lines it is about",
             "line 4: local function make(level)", "line 8: }  <-- the error is here"))
+        step("a screen with nothing drawn on it is sent back",
+             lambda: tried("blank", "does not work yet", "drew nothing but gfx.clear"))
+        step("a button too small for a finger is sent back",
+             lambda: tried("tiny", "does not work yet", 'the button "x" is 20 x 20 pixels', "too small"))
+        step("a game drawn partly under a button is sent back",
+             lambda: tried("under", "does not work yet", 'a rectangle at x = ', 'lies partly under the button "FIRE"'))
+        step("text cut off at the left edge is sent back",
+             lambda: tried("cutleft", "does not work yet", 'the text "SCORE 120"'))
+        step("Japanese text is measured as it is drawn (16 dots a letter): one that fits passes",
+             lambda: tried("kana", FINE))
+        def recipes():
+            # (the apps a model starts from are held to the same checks)
+            here = os.path.join(ROOT, "rust", "src", "prompts", "recipes")
+            failed = []
+            for name in sorted(f[:-4] for f in os.listdir(here) if f.endswith(".lua")):
+                vm.send("rehearse %s\n" % name)
+                vm.expect("result: wrote", 60)
+                at = vm.pos
+                vm.expect(PROMPT, 60)
+                said = vm.out[at:vm.pos]
+                if not (FINE in said or "test run" not in said):
+                    failed.append("%s: %s" % (name, said.split("stopped with an error: ")[-1].split("\n")[0][:400]))
+            assert not failed, "\n".join(failed)
+        step("every app to start from passes its test run (2D and 3D)", recipes)
         step("bricks over the right edge are sent back",
              lambda: tried("wide", "does not work yet", "a rectangle drawn at x =", "the canvas goes only from 0 to"))
         step("a level wider than the screen, drawn at x - cam, passes",

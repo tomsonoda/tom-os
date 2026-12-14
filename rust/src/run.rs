@@ -70,6 +70,29 @@ static CROSSING: KCell<Vec<(i32, i32, u32)>> = KCell::new(Vec::new());
 static TAPPED: KCell<bool> = KCell::new(false);
 /// The rehearsed program left with os.exit() after it was told of a tap.
 static QUIT: KCell<bool> = KCell::new(false);
+/// Frames of the rehearsal in which something besides gfx.clear was
+/// drawn, and what was drawn in the frame now being made.
+static PAINTED: KCell<(u32, u32)> = KCell::new((0, 0));
+/// The first button of the rehearsal too small for a finger.
+static SMALL: KCell<Option<String>> = KCell::new(None);
+/// Taps of the rehearsal that went to a button.
+static PRESSED: KCell<u32> = KCell::new(0);
+/// What the last rehearsal did: frames, taps on buttons, buttons.
+static REPORT: KCell<(u32, u32, usize)> = KCell::new((0, 0, 0));
+/// What the frame being made shows: the app's own shapes (x, y, w, h,
+/// what) and the buttons of ui (x, y, w, h, text, kind).
+static SHAPES: KCell<Vec<(i32, i32, i32, i32, String)>> = KCell::new(Vec::new());
+static SHOWN_BUTTONS: KCell<Vec<(i32, i32, i32, i32, String, String)>> = KCell::new(Vec::new());
+/// ui is drawing its own parts (they are not the app's shapes).
+static UI_DRAWING: KCell<bool> = KCell::new(false);
+/// Filled rectangles ui draws (after all the app drew, in gfx.flip): one
+/// larger than a button and over it, such as ui.pad's band, hides the
+/// app's shapes there.
+static UI_PANELS: KCell<Vec<(i32, i32, i32, i32)>> = KCell::new(Vec::new());
+/// What was found under a button, and in how many frames.
+static UNDER: KCell<Vec<(String, u32)>> = KCell::new(Vec::new());
+/// The first overlap seen in enough frames to be part of the layout.
+static OVERLAP: KCell<Option<String>> = KCell::new(None);
 /// What the last rehearsal drew where nobody can see it.
 static BEYOND: KCell<Option<String>> = KCell::new(None);
 
@@ -103,10 +126,13 @@ pub fn rehearsal_drawn(what: &str, x: i32, w: i32) {
     }
     // text that is cut off, or a shape that starts beyond the edge or
     // reaches far over it (a paddle under a finger may reach a little)
-    let mut lost = if text { x < width && x + w > width + 8 } else { w > 0 && (x >= width || x + w > width + width / 4) };
+    // (text cut off at either edge is lost: in a world that scrolls only
+    // when it stays so, as a score does)
+    let text_cut = text && w > 0 && ((x < width && x + w > width + 2) || (x < -2 && x + w > 0));
+    let mut lost = if text { text_cut && !WORLD.with(|w| *w) } else { w > 0 && (x >= width || x + w > width + width / 4) };
     // a shape over the left or right edge that stays where it is (a
     // brick, a button; not a paddle that follows the finger for a moment)
-    if !text && !lost && w > 0 && ((x < width && x + w > width + 2) || (x < -2 && x + w > 0)) {
+    if (!text || text_cut) && !lost && w > 0 && ((x < width && x + w > width + 2) || (x < -2 && x + w > 0)) {
         lost = CROSSING.with(|c| {
             let at = c.iter().position(|s| (s.0, s.1) == (x, w));
             match at {
@@ -196,9 +222,24 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     WORLD.with(|w| *w = false);
     QUIT.with(|q| *q = false);
     TAPPED.with(|t| *t = false);
+    PAINTED.with(|p| *p = (0, 0));
+    SOUNDED.with(|s| *s = 0);
+    SMALL.with(|s| *s = None);
+    SHAPES.with(|s| s.clear());
+    SHOWN_BUTTONS.with(|b| b.clear());
+    UI_PANELS.with(|p| p.clear());
+    UI_DRAWING.with(|u| *u = false);
+    UNDER.with(|u| u.clear());
+    OVERLAP.with(|o| *o = None);
+    PRESSED.with(|p| *p = 0);
+    BUTTONS.with(|b| *b = 0);
     let result = lua_run(name, code, access, false, 8_000).0;
     REHEARSE_NEXT.with(|r| *r = None);
     let frames = REHEARSED.with(|f| *f);
+    REPORT.with(|r| *r = (frames, PRESSED.with(|p| *p), BUTTONS.with(|b| *b)));
+    let painted = PAINTED.with(|p| p.0);
+    let small = SMALL.with(|s| s.take());
+    let overlap = OVERLAP.with(|o| o.take());
     // (a program that waits for something a rehearsal does not give, or one
     // whose frames are slow on a busy machine, is stopped by the time limit:
     // it did not end by itself)
@@ -212,8 +253,169 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
         Ok(()) if frames < REHEARSAL_FRAMES && !stopped && !QUIT.with(|q| *q) => Err(alloc::format!(
             "the program ended by itself after showing {frames} frames, so its window would close at once. An app must keep running: put the drawing in a loop that never ends, `while true do ... gfx.flip() end`, and call that loop (or the function that contains it) at the end of the file."
         )),
+        // a screen with nothing on it, frame after frame
+        Ok(()) if frames >= 30 && painted == 0 => Err(alloc::format!(
+            "in {frames} frames the program drew nothing but gfx.clear: the screen stays empty. Draw the app in every frame, between gfx.clear and gfx.flip (with ui parts, or gfx.rect, gfx.text, g3d ...)."
+        )),
+        // a button a finger cannot hit for sure
+        Ok(()) if small.is_some() => Err(small.unwrap()),
+        // the game (or its score) under its buttons
+        Ok(()) if overlap.is_some() => Err(overlap.unwrap()),
         r => r,
     }
+}
+
+/// Forgets what the last rehearsal did (before one that may not run).
+pub fn forget_rehearsal() {
+    REPORT.with(|r| *r = (0, 0, 0));
+    SOUNDED.with(|s| *s = 0);
+}
+
+/// Frames, taps on buttons and buttons of the last rehearsal.
+pub fn rehearsal_report() -> (u32, u32, usize) {
+    REPORT.with(|r| *r)
+}
+
+/// Sounds the rehearsed program made (none is heard).
+static SOUNDED: KCell<u32> = KCell::new(0);
+
+/// A rehearsed program makes a sound.
+pub fn rehearsal_sounded() {
+    SOUNDED.with(|s| *s += 1);
+}
+
+/// Sounds the last rehearsal made.
+pub fn rehearsal_sounds() -> u32 {
+    SOUNDED.with(|s| *s)
+}
+
+/// Buttons the rehearsal was shown.
+static BUTTONS: KCell<usize> = KCell::new(0);
+
+/// ui begins (true) or ends drawing its own parts.
+pub fn rehearsal_ui(on: bool) {
+    UI_DRAWING.with(|u| *u = on);
+}
+
+/// A shape the rehearsed program draws itself (not ui's parts).
+pub fn rehearsal_shape(what: &str, x: i32, y: i32, w: i32, h: i32) {
+    if !rehearsing() || w <= 0 || h <= 0 {
+        return;
+    }
+    if UI_DRAWING.with(|u| *u) {
+        if what == "a rectangle" {
+            UI_PANELS.with(|p| {
+                if p.len() < 256 {
+                    p.push((x, y, w, h));
+                }
+            });
+        }
+        return;
+    }
+    SHAPES.with(|s| {
+        if s.len() < 4000 {
+            s.push((x, y, w, h, String::from(what)));
+        }
+    });
+}
+
+/// Frames in which a thing must be under a button for it to be the
+/// layout, not a moment (a ball that passes by).
+const UNDER_FRAMES: u32 = 8;
+
+/// At the end of a rehearsed frame: what lies partly under a button. The
+/// field of play, the score and other text must stay clear of the
+/// buttons; a shape that holds a button (a panel behind the buttons), or
+/// is held by it (a mark drawn on it), and a background are no matter.
+/// Of the buttons, only ui.held ones may lie on each other (a piano's
+/// black key over its white ones); and a message's button (ui.message)
+/// lies over the game on purpose.
+fn overlaps_of_frame(size: (i32, i32)) {
+    let shapes = SHAPES.with(|s| core::mem::take(s));
+    let buttons = SHOWN_BUTTONS.with(|b| core::mem::take(b));
+    let panels = UI_PANELS.with(|p| core::mem::take(p));
+    let holds = |p: (i32, i32, i32, i32), q: (i32, i32, i32, i32)| p.0 <= q.0 && p.1 <= q.1 && p.0 + p.2 >= q.0 + q.2 && p.1 + p.3 >= q.1 + q.3;
+    let crosses = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| {
+        let meet = a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+        meet && !holds(a, b) && !holds(b, a)
+    };
+    let big = (size.0 as i64 * size.1 as i64) / 3;
+    let mut seen: Vec<String> = Vec::new();
+    for (i, b) in buttons.iter().enumerate() {
+        if b.5 == "modal" {
+            continue;
+        }
+        let rb = (b.0, b.1, b.2, b.3);
+        if panels.iter().any(|&p| holds(p, rb) && (p.2 as i64) * (p.3 as i64) > (b.2 as i64) * (b.3 as i64)) {
+            continue;
+        }
+        // (what was drawn before a filled rectangle over the whole button,
+        // a band behind the controls, cannot be seen there)
+        let panel = shapes.iter().rposition(|s| s.4 == "a rectangle" && holds((s.0, s.1, s.2, s.3), rb)).map_or(0, |i| i + 1);
+        for s in &shapes[panel..] {
+            if (s.2 as i64) * (s.3 as i64) >= big || !crosses((s.0, s.1, s.2, s.3), rb) {
+                continue;
+            }
+            let key = alloc::format!("{} at x = {}, y = {} ({} x {}) lies partly under the button \"{}\"", s.4, s.0, s.1, s.2, s.3, b.4);
+            let short = alloc::format!("{}|{}", s.4, b.4);
+            if !seen.contains(&short) {
+                seen.push(short);
+                count_under(key, &b.4);
+            }
+        }
+        for c in &buttons[i + 1..] {
+            if c.5 == "modal" || (b.5 == "held" && c.5 == "held") || !crosses((c.0, c.1, c.2, c.3), rb) {
+                continue;
+            }
+            let short = alloc::format!("button|{}|{}", b.4, c.4);
+            if !seen.contains(&short) {
+                seen.push(short);
+                count_under(alloc::format!("the buttons \"{}\" and \"{}\" lie partly on each other", b.4, c.4), &b.4);
+            }
+        }
+    }
+}
+
+fn count_under(key: String, _button: &str) {
+    // (counted by what it is, not where: a thing that moves under a
+    // button is the same thing in every frame)
+    let what: String = key.split(" at x = ").next().unwrap_or(&key).into();
+    let what = alloc::format!("{what}{}", key.split(" lies partly under").nth(1).map(|b| alloc::format!(" under{b}")).unwrap_or_default());
+    let reached = UNDER.with(|u| {
+        let at = u.iter().position(|e| e.0 == what);
+        match at {
+            Some(i) => {
+                u[i].1 += 1;
+                u[i].1 == UNDER_FRAMES
+            }
+            None if u.len() < 64 => {
+                u.push((what, 1));
+                UNDER_FRAMES == 1
+            }
+            None => false,
+        }
+    });
+    if reached {
+        OVERLAP.with(|o| {
+            o.get_or_insert_with(|| alloc::format!(
+                "{key}, frame after frame: the field of play, the score and other text must stay clear of the buttons, so that nothing is hidden under a finger and no tap is taken for the wrong thing. Give the buttons a band of their own (below the field, like ui.pad: the field ends at H - band), put text where no button is, and compute all of it from W and H."
+            ));
+        });
+    }
+}
+
+/// Something besides gfx.clear is drawn in a rehearsal.
+pub fn rehearsal_painted() {
+    PAINTED.with(|p| p.1 += 1);
+}
+
+/// The app the calling thread runs, if it is one.
+pub fn app_name() -> Option<Vec<u8>> {
+    with_run(|r| match &r.access {
+        Access::App(name) => Some(name.clone()),
+        _ => None,
+    })
+    .flatten()
 }
 
 pub fn rehearsing() -> bool {
@@ -250,6 +452,8 @@ pub fn rehearsal_flip() -> bool {
         let Some(re) = r.rehearsal.as_mut() else { return true };
         re.frames += 1;
         REHEARSED.with(|f| *f = re.frames);
+        overlaps_of_frame(re.size);
+        PAINTED.with(|p| *p = (p.0 + u32::from(p.1 > 0), 0));
         if re.frames >= REHEARSAL_FRAMES {
             r.stop = Some(Stop::Exit);
         }
@@ -267,6 +471,9 @@ pub fn rehearsal_mouse() -> (i32, i32, bool) {
         let mut y = (tap * 104729 % 89) as i32 * re.size.1 / 89;
         if tap % 2 == 1 && re.n_targets > 0 {
             (x, y) = re.targets[(tap / 2) as usize % re.n_targets];
+            if re.frames % 6 == 0 {
+                PRESSED.with(|p| *p += 1);
+            }
         }
         if re.frames % 6 < 3 {
             TAPPED.with(|t| *t = true);
@@ -276,13 +483,32 @@ pub fn rehearsal_mouse() -> (i32, i32, bool) {
     .unwrap_or((0, 0, false))
 }
 
-/// A button the rehearsed program shows, with its middle at (x, y).
-pub fn rehearsal_target(x: i32, y: i32) {
+/// A button the rehearsed program shows, with its middle at (x, y), `w`
+/// by `h` (0: not known), and its text.
+pub fn rehearsal_target(x: i32, y: i32, w: i32, h: i32, text: &str, kind: &str) {
     with_run(|r| {
         let Some(re) = r.rehearsal.as_mut() else { return };
+        if w > 0 && h > 0 {
+            SHOWN_BUTTONS.with(|b| {
+                if b.len() < 256 {
+                    b.push((x - w / 2, y - h / 2, w, h, String::from(text), String::from(kind)));
+                }
+            });
+        }
         if re.n_targets < TARGETS && !re.targets[..re.n_targets].contains(&(x, y)) {
             re.targets[re.n_targets] = (x, y);
             re.n_targets += 1;
+            BUTTONS.with(|b| *b = re.n_targets);
+        }
+        // (a finger is about 7 mm across; on a phone held in the hand
+        // that is about a twentieth of the screen's shorter side)
+        let least = (re.size.0.min(re.size.1) / 20).max(32);
+        if w > 0 && h > 0 && w.min(h) < least {
+            SMALL.with(|s| {
+                s.get_or_insert_with(|| alloc::format!(
+                    "the button \"{text}\" is {w} x {h} pixels: too small to be hit for sure with a finger. Make every button (ui.button, ui.held) at least {least} pixels on its shorter side, computed from W and H, and leave room between buttons."
+                ));
+            });
         }
     });
 }

@@ -116,6 +116,7 @@ fn gfx_error(e: GfxError) -> Error {
 /// Draws on the app's canvas.
 fn draw(f: impl FnOnce(&mut Surface)) -> R {
     if run::rehearsing() {
+        run::rehearsal_painted();
         return Ok(vec![]);
     }
     wm::app_draw(f).map_err(gfx_error)?;
@@ -440,15 +441,35 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         let size = if whole { None } else { Some((int(lua, a, 0)?, int(lua, a, 1)?)) };
         let title_at = if whole { 0 } else { 2 };
         let title = if matches!(a.get(title_at), Some(Value::Str(_))) { Some(bytes(lua, a, title_at)?) } else { None };
+        // (the whole screen of an app made for another shape of screen: a
+        // game made on a computer is played with the phone held sideways;
+        // one made on a phone keeps its tall shape on a wide screen)
+        let made = if whole { run::app_name().and_then(|n| crate::apps::made_for(&n)) } else { None };
         if run::rehearsing() {
-            let (w, h) = run::rehearsal_mode(size);
+            // (tried in the shape it will have)
+            let (rw, rh) = run::rehearsal_mode(None);
+            let (w, h) = match made {
+                Some(true) if rw < rh => run::rehearsal_turn(),
+                Some(false) if rw > rh => run::rehearsal_mode(Some((rh * 9 / 16, rh))),
+                _ => run::rehearsal_mode(size),
+            };
             return Ok(vec![Value::Int(w as i64), Value::Int(h as i64)]);
         }
-        let (w, h) = wm::app_mode(size, title.as_deref(), false).map_err(gfx_error)?;
+        let (max_w, max_h) = wm::canvas_limit();
+        let (w, h) = match made {
+            Some(true) if max_w < max_h => wm::app_mode(None, title.as_deref(), true),
+            Some(false) if max_w > max_h => wm::app_mode(Some((max_h * 9 / 16, max_h)), title.as_deref(), false),
+            _ => wm::app_mode(size, title.as_deref(), false),
+        }
+        .map_err(gfx_error)?;
         Ok(vec![Value::Int(w as i64), Value::Int(h as i64)])
     })?;
     lua.register("gfx.clear", |lua, a| {
         let c = color(lua, a, 0, 0)?;
+        // (in a rehearsal: a clear screen is not something drawn)
+        if run::rehearsing() {
+            return Ok(vec![]);
+        }
         draw(|s| s.fill(0, 0, s.w, s.h, c))
     })?;
     lua.register("gfx.rect", |lua, a| {
@@ -456,11 +477,13 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         let c = color(lua, a, 4, 0xFF_FFFF)?;
         run::rehearsal_drawn("a rectangle", x, w);
         run::rehearsal_drawn_y("a rectangle", y, h);
+        run::rehearsal_shape("a rectangle", x, y, w, h);
         draw(|s| s.fill(x, y, w, h, c))
     })?;
     lua.register("gfx.box", |lua, a| {
         let (x, y, w, h) = (int(lua, a, 0)?, int(lua, a, 1)?, int(lua, a, 2)?, int(lua, a, 3)?);
         let c = color(lua, a, 4, 0xFF_FFFF)?;
+        run::rehearsal_shape("a frame (gfx.box)", x, y, w, h);
         draw(|s| {
             s.fill(x, y, w, 1, c);
             s.fill(x, y.saturating_add(h).saturating_sub(1), w, 1, c);
@@ -475,11 +498,26 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     lua.register("gfx.line", |lua, a| {
         let (x0, y0, x1, y1) = (int(lua, a, 0)?, int(lua, a, 1)?, int(lua, a, 2)?, int(lua, a, 3)?);
         let c = color(lua, a, 4, 0xFF_FFFF)?;
+        run::rehearsal_shape("a line", x0.min(x1), y0.min(y1), (x1 - x0).abs() + 1, (y1 - y0).abs() + 1);
         draw(|s| s.line(x0, y0, x1, y1, c))
+    })?;
+    lua.register("gfx.tri", |lua, a| {
+        let mut p = [(0, 0); 3];
+        for (k, q) in p.iter_mut().enumerate() {
+            *q = (int(lua, a, 2 * k)?, int(lua, a, 2 * k + 1)?);
+        }
+        let c = color(lua, a, 6, 0xFF_FFFF)?;
+        if run::rehearsing() {
+            let (x0, x1) = (p.iter().map(|q| q.0).min().unwrap_or(0), p.iter().map(|q| q.0).max().unwrap_or(0));
+            let (y0, y1) = (p.iter().map(|q| q.1).min().unwrap_or(0), p.iter().map(|q| q.1).max().unwrap_or(0));
+            run::rehearsal_shape("a triangle", x0, y0, x1 - x0, y1 - y0);
+        }
+        draw(|s| s.triangle(p, c))
     })?;
     lua.register("gfx.circle", |lua, a| {
         let fill = a.get(4).is_some_and(|v| v.truthy());
         let (x, y, r, c) = (int(lua, a, 0)?, int(lua, a, 1)?, int(lua, a, 2)?, color(lua, a, 3, 0xFF_FFFF)?);
+        run::rehearsal_shape("a circle", x.saturating_sub(r), y.saturating_sub(r), r.saturating_mul(2), r.saturating_mul(2));
         draw(|s| s.circle(x, y, r, c, fill))
     })?;
     lua.register("gfx.text", |lua, a| {
@@ -488,9 +526,17 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         let (x, y) = (int(lua, a, 0)?, int(lua, a, 1)?);
         let (c, scale) = (color(lua, a, 3, 0xFF_FFFF)?, opt_int(lua, a, 4, 1)?);
         if run::rehearsing() {
-            let shown = String::from_utf8_lossy(&text[..text.len().min(24)]).into_owned();
-            run::rehearsal_drawn(&format!("the text \"{shown}\""), x, text.len() as i32 * 8 * scale.clamp(1, 16));
-            run::rehearsal_drawn_y(&format!("the text \"{shown}\""), y, 16 * scale.clamp(1, 16));
+            let shown: String = String::from_utf8_lossy(&text).chars().take(24).collect();
+            // (as wide as it is drawn: 8 dots a letter, 16 a wide one
+            // such as a kana or a kanji; lines after a newline are not
+            // looked at)
+            let first = String::from_utf8_lossy(text.split(|&c| c == b'\n').next().unwrap_or(b""));
+            let wide: i32 = first.chars().map(|c| if (c as u32) < 128 { 8 } else { 16 }).sum();
+            let (w, h) = (wide * scale.clamp(1, 16), 16 * scale.clamp(1, 16));
+            let what = format!("the text \"{shown}\"");
+            run::rehearsal_drawn(&what, x, w);
+            run::rehearsal_drawn_y(&what, y, h);
+            run::rehearsal_shape(&what, x, y, w, h);
         }
         draw(|s| s.text(x, y, &text, c, None, scale))
     })?;
@@ -710,6 +756,8 @@ fn register_sound(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
 
 /// Ready-made parts for apps (`ui`, `game`): see the file.
 const KIT: &str = include_str!("prelude/kit.lua");
+/// Music for apps (`music`): songs as notes, sound effects, samples.
+const MUSIC: &str = include_str!("prelude/music.lua");
 /// Reads a program before it is tried: what cannot work whatever the user
 /// does (a name that is nothing, a part of gfx that does not exist).
 const LINT: &str = include_str!("prelude/lint.lua");
@@ -745,21 +793,41 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
     register_sound(lua, &intr)?;
     if run::rehearsing() {
         // nothing is heard: the calls that make sound do nothing
-        for name in ["sound.tone", "sound.note", "sound.play", "sound.beep", "sound.wait", "sound.stop"] {
+        // (but they are counted: a game without a sound is sent back)
+        for name in ["sound.tone", "sound.note", "sound.play", "sound.beep"] {
+            lua.register(name, |_, _| {
+                run::rehearsal_sounded();
+                Ok(vec![Value::Bool(true)])
+            })?;
+        }
+        for name in ["sound.wait", "sound.stop"] {
             lua.register(name, |_, _| Ok(vec![Value::Bool(true)]))?;
         }
-        lua.register("sound.melody", |_, _| Ok(vec![Value::Int(0)]))?;
+        lua.register("sound.melody", |_, _| {
+            run::rehearsal_sounded();
+            Ok(vec![Value::Int(0)])
+        })?;
+        // (as on a machine that has sound, whatever this one has)
+        lua.register("sound.available", |_, _| Ok(vec![Value::Bool(true)]))?;
         lua.register("sound.playing", |_, _| Ok(vec![Value::Bool(false)]))?;
     }
     if run::rehearsing() {
         // (the kit tells where its buttons are, and takes this away again)
         lua.register("gfx.__target", |lua, a| {
-            run::rehearsal_target(int(lua, a, 0)? as i32, int(lua, a, 1)? as i32);
+            let text = String::from_utf8_lossy(&display(lua, a.get(4))).chars().take(24).collect::<String>();
+            let kind = String::from_utf8_lossy(&display(lua, a.get(5))).into_owned();
+            run::rehearsal_target(int(lua, a, 0)?, int(lua, a, 1)?, opt_int(lua, a, 2, 0)?, opt_int(lua, a, 3, 0)?, &text, &kind);
+            Ok(vec![])
+        })?;
+        // (and when it draws its own parts, which are not the app's)
+        lua.register("gfx.__ui", |_, a| {
+            run::rehearsal_ui(a.first().is_some_and(|v| v.truthy()));
             Ok(vec![])
         })?;
     }
     lua.exec(PRELUDE, "=prelude")?;
     lua.exec(KIT, "=kit")?;
+    lua.exec(MUSIC, "=music")?;
     let gui = Value::Bool(wm::active());
     let tomos = lua.get_global("tomos")?;
     let key = lua.create_string("gui")?;

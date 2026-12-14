@@ -30,6 +30,10 @@ SCRIPT = (
     "for _, m in ipairs({60, 64, 67}) do sound.tone(sound.freq(m), 1200, 'piano', 0.6) end sound.wait() tomos.sleep(400) "
     # keys of a piano one after another, each at its own pitch
     "for _, m in ipairs(KEYS) do sound.tone(sound.freq(m), 350, 'piano', 0.6) sound.wait() tomos.sleep(300) end "
+    # a song of music (the town: G4 then C5 over a C3 bass, 600 ms a beat),
+    # kept in time as a game's frames would (music.tick, here by hand)
+    "music.loop(music.samples.town) local t0 = tomos.time_ms() "
+    "while tomos.time_ms() - t0 < 1300 do music.tick() tomos.sleep(5) end music.stop() sound.stop() tomos.sleep(400) "
     "print('played')"
 )
 # the keys of the last part: from a low C to a high one, black keys too
@@ -115,7 +119,7 @@ def main():
         left = data[::ch]
         segs = segments(left, rate)
         lengths = ["%.2f" % ((b - a) / rate) for a, b in segs]
-        assert len(segs) == 6 + len(KEYS), "expected %d sounds, heard %d: %s" % (6 + len(KEYS), len(segs), lengths)
+        assert len(segs) == 7 + len(KEYS), "expected %d sounds, heard %d: %s" % (7 + len(KEYS), len(segs), lengths)
 
         def check_tone():
             a, b = segs[0]
@@ -177,6 +181,16 @@ def main():
                 fifth = goertzel(x, rate, 3 * f)
                 assert fifth * 8 < at, "key %d has a loud overtone a fifth up (%.0f against %.0f)" % (m, fifth, at)
         step("each piano key sounds at its own pitch (sound.freq of its MIDI number)", check_piano_keys)
+
+        def check_music():
+            a, b = segs[6 + len(KEYS)]
+            for at, note, hz in ((0.1, "G4", 392.0), (0.7, "C5", 523.3)):
+                x = left[a + int(at * rate): a + int((at + 0.4) * rate)]
+                tone, bass = goertzel(x, rate, hz), goertzel(x, rate, 130.8)
+                off = max(goertzel(x, rate, hz * 2 ** (1 / 12)), goertzel(x, rate, hz / 2 ** (1 / 12)))
+                assert tone > 4 * off, "%s at %.1f s: %.0f against %.0f a semitone off" % (note, at, tone, off)
+                assert bass > 4 * goertzel(x, rate, 146.8), "no C3 bass under %s" % note
+        step("music: a song's melody and bass play together, each note in its time", check_music)
 
         def no_card():
             vm2 = boot_test.VM(port, gui=False)
