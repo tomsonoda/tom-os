@@ -81,9 +81,15 @@ def main():
             with vm.lock:
                 assert "not done" not in vm.raw.decode("utf-8", "replace").split("cut other")[-1]
         step("another call that was cut off does nothing", cut_other)
+
+        def not_shown(text, since):
+            shown = vm.raw.decode("utf-8", "replace").split(since)[-1]
+            assert text not in shown, "%r was shown" % text
         step("an answer cut off before it called anything is asked for again, in parts", lambda: (
             vm.command("/clear", PROMPT),
-            vm.command("too long", "the answer was cut off", "in parts now", PROMPT, timeout=60)))
+            vm.command("too long", "the answer was cut off", "in parts now", PROMPT, timeout=60),
+            # (what was cut off, a program written out as text, is not shown)
+            not_shown("thinking about the whole game", "too long")))
 
         def append():
             vm.command("edit apps/ed/none.lua|a|b", "no such file", PROMPT)

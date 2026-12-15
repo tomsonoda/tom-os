@@ -322,7 +322,7 @@ fn system_prompt() -> String {
 /// The most tokens one answer may have. A server is told, so that an answer
 /// nobody waits for any more (the phone restarted, the network went away)
 /// does not keep it busy for an hour.
-const ANSWER_TOKENS: usize = 16000;
+const ANSWER_TOKENS: usize = 32000;
 
 /// How the model is asked. `tools`: it may call them (otherwise it is asked
 /// to answer in words; the tools are still described, so that the beginning
@@ -1626,7 +1626,12 @@ fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
                 note("  [the answer was cut off: it was as long as one may be]");
             }
             let Some(reply) = conv.last() else { return };
-            if let Some(text) = reply.content.as_deref().filter(|t| !t.is_empty()) {
+            // (an answer cut off before it called anything is not shown: it
+            // is mostly a program written out as text, and it is asked for
+            // again, in parts)
+            if cut && reply.calls.is_empty() {
+                note("  [nothing of it was done: asked again, in parts]");
+            } else if let Some(text) = reply.content.as_deref().filter(|t| !t.is_empty()) {
                 console(ui::REPLY.as_bytes());
                 console(text);
                 console(b"\n");
