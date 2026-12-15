@@ -59,6 +59,10 @@ def main():
              lambda: tried("cutleft", "does not work yet", 'the text "SCORE 120"'))
         step("Japanese text is measured as it is drawn (16 dots a letter): one that fits passes",
              lambda: tried("kana", FINE))
+        step("a game whose pad changes nothing is sent back",
+             lambda: tried("deadpad", "does not work yet", 'a finger held on each of the buttons ":left", ":right" and ":jump" (ui.held)',
+                           "changed nothing", "None of its buttons answers"))
+        step("the same game, whose player runs and jumps with the pad, passes", lambda: tried("livepad", FINE))
         def recipes():
             # (the apps a model starts from are held to the same checks)
             here = os.path.join(ROOT, "rust", "src", "prompts", "recipes")

@@ -53,6 +53,12 @@ static READ: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static LOADING: AtomicBool = AtomicBool::new(false);
 
+/// Whether this machine has only a touch screen, no keyboard (a game
+/// that reads keys cannot be played on it).
+pub fn touch_only() -> bool {
+    ufs::this_phone()
+}
+
 /// What the model should know about this machine, added to the agent's
 /// instructions.
 pub fn about() -> &'static str {

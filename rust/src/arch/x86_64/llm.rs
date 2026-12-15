@@ -28,6 +28,12 @@ pub fn status() -> String {
     String::new()
 }
 
+/// Whether this machine has only a touch screen, no keyboard (a game
+/// that reads keys cannot be played on it).
+pub fn touch_only() -> bool {
+    false
+}
+
 /// What the model should know about this machine, added to the agent's
 /// instructions.
 pub fn about() -> &'static str {

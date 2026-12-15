@@ -57,12 +57,41 @@ struct Rehearsal {
     /// every other tap goes to one of them in turn, so each is pressed
     targets: [(i32, i32); TARGETS],
     n_targets: usize,
+    /// a run that holds a finger on a button (see `responds`): the frames
+    /// to wait after a ui.held button is first shown, and the place held
+    /// (None: nobody touches the screen)
+    probe: Option<(u32, Option<(i32, i32)>)>,
+    /// the frame in which a ui.held button was first shown
+    held_from: Option<u32>,
 }
 
 const TARGETS: usize = 48;
 
 /// Frames a rehearsal runs for.
 const REHEARSAL_FRAMES: u32 = 300;
+
+/// How long a finger is held on a button of ui.held to see whether the
+/// program answers, and the frames after it that are looked at too.
+const HOLD_FRAMES: u32 = 40;
+const AFTER_HOLD: u32 = 10;
+/// Frames waited after the buttons come up before the finger goes down
+/// (a player that starts in the air has landed).
+const SETTLE: u32 = 60;
+/// At most this many ui.held buttons are tried.
+const PROBED: usize = 6;
+/// The next `lua_run` on this thread holds a finger (see `Rehearsal`).
+static PROBE_NEXT: KCell<Option<(u32, Option<(i32, i32)>)>> = KCell::new(None);
+/// What the frame being made shows and sounds, in a number (the app's own
+/// shapes and texts and places, not ui's), and the numbers of the frames
+/// a probe looks at.
+static PRINT: KCell<u64> = KCell::new(0xcbf2_9ce4_8422_2325);
+static PRINTS: KCell<Vec<u64>> = KCell::new(Vec::new());
+/// The ui.held buttons of the last rehearsal: their middles and texts.
+static HELD: KCell<Vec<(i32, i32, String)>> = KCell::new(Vec::new());
+/// The rehearsed program asked for keys (gfx.key), and for the finger
+/// (gfx.mouse, gfx.touches, gfx.tap).
+static ASKED_KEYS: KCell<bool> = KCell::new(false);
+static ASKED_TOUCH: KCell<bool> = KCell::new(false);
 
 /// Shapes the rehearsal drew over an edge: (x, width, times).
 static CROSSING: KCell<Vec<(i32, i32, u32)>> = KCell::new(Vec::new());
@@ -262,7 +291,10 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     STICKING.with(|s| s.clear());
     PRESSED.with(|p| *p = 0);
     BUTTONS.with(|b| *b = 0);
-    let result = lua_run(name, code, access, false, 8_000).0;
+    HELD.with(|h| h.clear());
+    ASKED_KEYS.with(|k| *k = false);
+    ASKED_TOUCH.with(|t| *t = false);
+    let result = lua_run(name, code, access.clone(), false, 8_000).0;
     REHEARSE_NEXT.with(|r| *r = None);
     let frames = REHEARSED.with(|f| *f);
     REPORT.with(|r| *r = (frames, PRESSED.with(|p| *p), BUTTONS.with(|b| *b)));
@@ -293,8 +325,64 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
         Ok(()) if overlap.is_some() => Err(overlap.unwrap()),
         // a text that sticks out of its button or box
         Ok(()) if cramped.is_some() => Err(cramped.unwrap()),
+        // a game played with keys on a machine that has none
+        Ok(()) if ASKED_KEYS.with(|k| *k) && !ASKED_TOUCH.with(|t| *t) && crate::arch::llm::touch_only() => Err(String::from(
+            "the program reads only keys (gfx.key), and this machine has no keyboard: nothing the user does reaches it. Control it with the finger: buttons on the screen (ui.pad() for a player that runs and jumps, ui.held for what is held, ui.button for what is pressed once) or gfx.mouse, read in every frame of the loop."
+        )),
+        // buttons held that change nothing
+        Ok(()) if frames >= REHEARSAL_FRAMES => {
+            let sounded = SOUNDED.with(|s| *s);
+            let dead = responds(name, code, &access, canvas);
+            SOUNDED.with(|s| *s = sounded);
+            dead.map_or(Ok(()), Err)
+        }
         r => r,
     }
+}
+
+/// Runs the program once more, as a probe that holds `hold` (or nothing)
+/// after the ui.held buttons have been up for `settle` frames: the number
+/// of each frame looked at, or None if it did not get that far.
+fn probe(name: &str, code: &[u8], access: &Access, canvas: (i32, i32), settle: u32, hold: Option<(i32, i32)>) -> Option<Vec<u64>> {
+    REHEARSE_NEXT.with(|r| *r = Some(canvas));
+    PROBE_NEXT.with(|p| *p = Some((settle, hold)));
+    PRINTS.with(|p| p.clear());
+    let _ = lua_run(name, code, access.clone(), false, 8_000);
+    REHEARSE_NEXT.with(|r| *r = None);
+    PROBE_NEXT.with(|p| *p = None);
+    let prints = PRINTS.with(core::mem::take);
+    (prints.len() as u32 == HOLD_FRAMES + AFTER_HOLD).then_some(prints)
+}
+
+/// Whether the program answers its buttons: a finger is held on each
+/// button of ui.held in turn (as on an arrow of a game pad), and what the
+/// program draws and sounds is held against a run in which nobody touches
+/// the screen, with the same chance and the same clock. What it found if
+/// none of them changes anything; None when one answers, when there are
+/// none, or when the program does not run the same way twice (nothing can
+/// be told then). (A button may answer only at some moments, such as a
+/// ladder's up away from a ladder: one that does nothing is no fault as
+/// long as another one does.)
+fn responds(name: &str, code: &[u8], access: &Access, canvas: (i32, i32)) -> Option<String> {
+    let held = HELD.with(|h| h.clone());
+    if held.is_empty() {
+        return None;
+    }
+    let still = probe(name, code, access, canvas, SETTLE, None)?;
+    if probe(name, code, access, canvas, SETTLE, None)? != still {
+        return None;
+    }
+    if held.iter().any(|b| probe(name, code, access, canvas, SETTLE, Some((b.0, b.1))).is_none_or(|p| p != still)) {
+        return None;
+    }
+    let names: Vec<String> = held.iter().map(|b| alloc::format!("\"{}\"", b.2)).collect();
+    let which = match names.len() {
+        1 => alloc::format!("the button {} (ui.held)", names[0]),
+        n => alloc::format!("each of the buttons {} and {} (ui.held)", names[..n - 1].join(", "), names[n - 1]),
+    };
+    Some(alloc::format!(
+        "a finger held on {which} for {HOLD_FRAMES} frames changed nothing: the program drew and sounded exactly as when nobody touched the screen. None of its buttons answers, so it cannot be played. Read the buttons in every frame of the loop and act on what they return there, before drawing: for a player that runs and jumps, `local pad = ui.pad()`, `p.vx = (pad.right and 3 or 0) - (pad.left and 3 or 0)`, `if pad.jumped and p.on_ground then p.vy = -9 end`, `p.vy = math.min(p.vy + 0.5, 10)`, `game.move(p, p.vx, p.vy, solids)`, and draw the player at its new place (at p.x - cam). Make sure a press moves or changes what is seen at once, also right after the game starts."
+    ))
 }
 
 /// Forgets what the last rehearsal did (before one that may not run).
@@ -313,6 +401,7 @@ static SOUNDED: KCell<u32> = KCell::new(0);
 
 /// A rehearsed program makes a sound.
 pub fn rehearsal_sounded() {
+    rehearsal_print(b"sound");
     SOUNDED.with(|s| *s += 1);
 }
 
@@ -349,6 +438,27 @@ pub fn rehearsal_shape(what: &str, x: i32, y: i32, w: i32, h: i32) {
             s.push((x, y, w, h, String::from(what)));
         }
     });
+    let mut bytes = Vec::with_capacity(what.len() + 16);
+    bytes.extend_from_slice(what.as_bytes());
+    for v in [x, y, w, h] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    rehearsal_print(&bytes);
+}
+
+/// Something the rehearsed program draws or sounds goes into the number
+/// of its frame (FNV-1a).
+pub fn rehearsal_print(bytes: &[u8]) {
+    PRINT.with(|p| {
+        for &b in bytes {
+            *p = (*p ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    });
+}
+
+/// The rehearsed program asks whether a key is held.
+pub fn rehearsal_keys() {
+    ASKED_KEYS.with(|k| *k = true);
 }
 
 /// Frames in which a thing must be under a button for it to be the
@@ -536,14 +646,30 @@ pub fn rehearsal_turn() -> (i32, i32) {
 pub fn rehearsal_flip() -> bool {
     with_run(|r| {
         let Some(re) = r.rehearsal.as_mut() else { return true };
+        // (a probe keeps the number of each frame it looks at, and ends
+        // after the last)
+        let print = PRINT.with(|p| core::mem::replace(p, 0xcbf2_9ce4_8422_2325));
+        if let (Some((settle, _)), Some(from)) = (re.probe, re.held_from) {
+            let start = from + settle;
+            if re.frames > start {
+                PRINTS.with(|p| p.push(print));
+            }
+            if re.frames >= start + HOLD_FRAMES + AFTER_HOLD {
+                r.stop = Some(Stop::Exit);
+                return true;
+            }
+        }
         re.frames += 1;
         REHEARSED.with(|f| *f = re.frames);
         overlaps_of_frame(re.size);
         PAINTED.with(|p| *p = (p.0 + u32::from(p.1 > 0), 0));
-        if re.frames >= REHEARSAL_FRAMES {
+        // (a probe may need longer: the buttons come up within the
+        // rehearsal's frames, and then it waits and holds)
+        let last = if re.probe.is_some() { 2 * REHEARSAL_FRAMES } else { REHEARSAL_FRAMES };
+        if re.frames >= last {
             r.stop = Some(Stop::Exit);
         }
-        re.frames >= REHEARSAL_FRAMES
+        re.frames >= last
     }) != Some(false)
 }
 
@@ -552,6 +678,18 @@ pub fn rehearsal_flip() -> bool {
 pub fn rehearsal_mouse() -> (i32, i32, bool) {
     with_run(|r| {
         let Some(re) = r.rehearsal else { return (0, 0, false) };
+        ASKED_TOUCH.with(|t| *t = true);
+        // (a probe: once the held buttons are up, nobody touches the
+        // screen but the finger held on one of them for a while)
+        if let (Some((settle, hold)), Some(from)) = (re.probe, re.held_from) {
+            if re.frames > from {
+                let start = from + settle;
+                return match hold {
+                    Some((x, y)) if re.frames > start && re.frames <= start + HOLD_FRAMES => (x, y, true),
+                    _ => (-1, -1, false),
+                };
+            }
+        }
         let tap = (re.frames / 6) as i64;
         let mut x = (tap * 7919 % 97) as i32 * re.size.0 / 97;
         let mut y = (tap * 104729 % 89) as i32 * re.size.1 / 89;
@@ -574,6 +712,16 @@ pub fn rehearsal_mouse() -> (i32, i32, bool) {
 pub fn rehearsal_target(x: i32, y: i32, w: i32, h: i32, text: &str, kind: &str) {
     with_run(|r| {
         let Some(re) = r.rehearsal.as_mut() else { return };
+        if kind == "held" {
+            re.held_from.get_or_insert(re.frames);
+            if re.probe.is_none() {
+                HELD.with(|b| {
+                    if b.len() < PROBED && !b.iter().any(|o| (o.0, o.1) == (x, y)) {
+                        b.push((x, y, String::from(text)));
+                    }
+                });
+            }
+        }
         if w > 0 && h > 0 {
             SHOWN_BUTTONS.with(|b| {
                 if b.len() < 256 {
@@ -829,7 +977,7 @@ pub fn lua_run(name: &str, code: &[u8], access: Access, interactive: bool, timeo
     let now = cpu::time_ms();
     let deadline = if timeout_ms > 0 { now + timeout_ms } else { 0 };
     let key = NEXT_KEY.with(|k| core::mem::replace(k, *k + 1));
-    let rehearsal = REHEARSE_NEXT.with(|r| r.take()).map(|size| Rehearsal { frames: 0, size, slept: 0, targets: [(0, 0); TARGETS], n_targets: 0 });
+    let rehearsal = REHEARSE_NEXT.with(|r| r.take()).map(|size| Rehearsal { frames: 0, size, slept: 0, targets: [(0, 0); TARGETS], n_targets: 0, probe: PROBE_NEXT.with(|p| p.take()), held_from: None });
     RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access, rehearsal, was_down: false, tap: None }));
     sched::set_data(key);
     console::clear_break();

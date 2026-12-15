@@ -493,6 +493,9 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     })?;
     lua.register("gfx.pixel", |lua, a| {
         let (x, y, c) = (int(lua, a, 0)?, int(lua, a, 1)?, color(lua, a, 2, 0xFF_FFFF)?);
+        if run::rehearsing() {
+            run::rehearsal_print(&[x.to_le_bytes(), y.to_le_bytes()].concat());
+        }
         draw(|s| s.pixel(x, y, c))
     })?;
     lua.register("gfx.line", |lua, a| {
@@ -555,6 +558,7 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
     lua.register("gfx.key", |lua, a| {
         let name = bytes(lua, a, 0)?;
         if run::rehearsing() {
+            run::rehearsal_keys();
             return Ok(vec![Value::Bool(false)]);
         }
         match wm::app_key(&name).map_err(gfx_error)? {
@@ -765,6 +769,13 @@ const LINT: &str = include_str!("prelude/lint.lua");
 /// running it) is looked through; what is found stops the test run.
 const LINT_RUN: &str = "local src = tomos.__source() tomos.__source = nil local found = load(src) and lint(src, _G) lint = nil if found then error(found, 0) end";
 
+/// In a rehearsal the time of day follows the rehearsal's clock, and a
+/// seed left to chance is a fixed one: a run goes the same way each time.
+const SAME_EVERY_TIME: &str = "do local time, seed = os.time, math.randomseed \
+os.time = function(t) if t ~= nil then return time(t) end return 1700000000 + tomos.time_ms() // 1000 end \
+os.clock = function() return tomos.time_ms() / 1000 end \
+math.randomseed = function(...) if select('#', ...) == 0 then return seed(7) end return seed(...) end end";
+
 fn setup(lua: &mut Lua) -> Result<(), Error> {
     let intr = lua.interrupt_handle();
 
@@ -865,6 +876,9 @@ fn camera(code: &[u8]) -> bool {
 
 pub fn exec(name: &str, code: &[u8], mem_limit: usize) -> Result<(), String> {
     let limits = Limits::unmetered().memory(mem_limit).native_depth(200).stack_bytes(400 << 10);
+    // (a rehearsal runs the same way every time: the same chance, and a
+    // clock that follows its frames; see run::responds)
+    let limits = if run::rehearsing() { limits.hash_seed(0x7e5e_a75e) } else { limits };
     let mut lua = Lua::new(limits, Libs::ALL | Libs::IO | Libs::REQUIRE | Libs::DEBUG_INFO);
     if run::rehearsing() {
         // a program with a camera draws a world larger than its screen
@@ -872,6 +886,7 @@ pub fn exec(name: &str, code: &[u8], mem_limit: usize) -> Result<(), String> {
             run::rehearsal_world();
         }
         let looked = setup(&mut lua).and_then(|()| {
+            lua.exec(SAME_EVERY_TIME, "=rehearsal")?;
             let src = code.to_vec();
             lua.register("tomos.__source", move |lua, _| Ok(vec![lua.create_string(&src)?]))?;
             lua.exec(LINT, "=lint")?;
