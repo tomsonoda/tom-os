@@ -613,6 +613,8 @@ fn ask(conv: &[Message], tools: bool) -> Result<(Message, bool), String> {
         tool_call_id: None,
         raw: None,
     };
+    let mut reply = reply;
+    calls_in_text(&mut reply);
     let finish = choice.and_then(|c| c.get("finish_reason")).and_then(Json::as_str);
     Ok((reply, finish == Some(b"length")))
 }
@@ -672,7 +674,104 @@ fn streamed_reply(body: &[u8]) -> Result<(Message, bool), Option<Vec<u8>>> {
         c.args = b"{}".to_vec();
     }
     let content = (!content.is_empty() || calls.is_empty()).then_some(content);
-    Ok((Message { role: "assistant", content, calls, tool_call_id: None, raw: None }, finish == b"length"))
+    let mut reply = Message { role: "assistant", content, calls, tool_call_id: None, raw: None };
+    calls_in_text(&mut reply);
+    Ok((reply, finish == b"length"))
+}
+
+/// The calls a model wrote into the text of its answer, where the server
+/// did not read its way of writing them and passed them on as words: in
+/// tags, as Qwen's coders write them (`<tool_call><function=name>
+/// <parameter=p>value</parameter></function></tool_call>`), or with JSON
+/// inside (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`).
+/// They become calls, and are taken out of the text. Only whole calls: one
+/// cut off before its end stays text (and the answer is asked for again).
+fn calls_in_text(reply: &mut Message) {
+    if !reply.calls.is_empty() {
+        return;
+    }
+    let Some(text) = reply.content.as_deref() else { return };
+    let mut rest: Vec<u8> = Vec::with_capacity(text.len());
+    let mut calls = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let next = [&b"<tool_call>"[..], b"<function="].iter().filter_map(|tag| find(&text[at..], tag).map(|i| (at + i, *tag))).min_by_key(|f| f.0);
+        let Some((start, tag)) = next else { break };
+        let close: &[u8] = if tag == b"<tool_call>" { b"</tool_call>" } else { b"</function>" };
+        let Some(len) = find(&text[start..], close) else { break };
+        let inner = &text[start + tag.len()..start + len];
+        let inner = if tag == b"<function=" { &text[start..start + len + close.len()] } else { inner };
+        let Some(call) = one_call(inner, calls.len()) else { break };
+        calls.push(call);
+        rest.extend_from_slice(&text[at..start]);
+        at = start + len + close.len();
+    }
+    if calls.is_empty() {
+        return;
+    }
+    rest.extend_from_slice(&text[at..]);
+    let rest = rest.trim_ascii();
+    reply.content = (!rest.is_empty()).then(|| rest.to_vec());
+    reply.calls = calls;
+}
+
+/// Where `what` first is in `text`.
+fn find(text: &[u8], what: &[u8]) -> Option<usize> {
+    text.windows(what.len()).position(|w| w == what)
+}
+
+/// One call written as text (the inside of `<tool_call>`, or a whole
+/// `<function=...>...</function>`).
+fn one_call(inner: &[u8], n: usize) -> Option<ToolCall> {
+    let id = format!("text_call{n}").into_bytes();
+    let inner = inner.trim_ascii();
+    if inner.starts_with(b"{") {
+        let j = json::parse(inner)?;
+        let name = j.get("name").and_then(Json::as_str)?.to_vec();
+        let args = match j.get("arguments").or(j.get("parameters")) {
+            Some(Json::Str(s)) => s.clone(),
+            Some(a) => {
+                let mut out = Vec::new();
+                json::write(&mut out, a);
+                out
+            }
+            None => b"{}".to_vec(),
+        };
+        return Some(ToolCall { id, name, args });
+    }
+    let body = inner.strip_prefix(b"<function=")?;
+    let end = body.iter().position(|&c| c == b'>')?;
+    let name = body[..end].trim_ascii().to_vec();
+    let mut body = &body[end + 1..];
+    let mut args = b"{".to_vec();
+    while let Some(i) = find(body, b"<parameter=") {
+        let p = &body[i + b"<parameter=".len()..];
+        let e = p.iter().position(|&c| c == b'>')?;
+        let key = p[..e].trim_ascii();
+        let v = &p[e + 1..];
+        let close = find(v, b"</parameter>")?;
+        // (the value is written between a newline after the tag and one
+        // before the closing tag)
+        let mut value = &v[..close];
+        value = value.strip_prefix(b"\n").unwrap_or(value);
+        value = value.strip_suffix(b"\n").unwrap_or(value);
+        if args.len() > 1 {
+            args.push(b',');
+        }
+        let whole = value.trim_ascii();
+        if !whole.is_empty() && whole.iter().all(u8::is_ascii_digit) && (key == b"from" || key == b"to") {
+            json::quote(&mut args, key);
+            args.push(b':');
+            args.extend_from_slice(whole);
+        } else {
+            json::quote(&mut args, key);
+            args.push(b':');
+            json::quote(&mut args, value);
+        }
+        body = &v[close + b"</parameter>".len()..];
+    }
+    args.push(b'}');
+    (!name.is_empty()).then_some(ToolCall { id, name, args })
 }
 
 // ----------------------------------------------------------------- tools

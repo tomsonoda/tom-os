@@ -85,6 +85,14 @@ def main():
         def not_shown(text, since):
             shown = vm.raw.decode("utf-8", "replace").split(since)[-1]
             assert text not in shown, "%r was shown" % text
+        step("a call written into the text, in tags, is made (and the tags are not shown)", lambda: (
+            vm.command("/clear", PROMPT),
+            vm.command("tags", "Let me check first", "result: 42", PROMPT, timeout=60),
+            not_shown("<tool_call>", "tags")))
+        step("a call written into the text as JSON in tags is made too", lambda: (
+            vm.command("/clear", PROMPT),
+            vm.command("tags json", "result: 42", PROMPT, timeout=60),
+            not_shown("<tool_call>", "tags json")))
         step("an answer cut off before it called anything is asked for again, in parts", lambda: (
             vm.command("/clear", PROMPT),
             vm.command("too long", "the answer was cut off", "in parts now", PROMPT, timeout=60),

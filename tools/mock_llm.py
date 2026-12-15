@@ -204,6 +204,16 @@ def reply_for(req):
 
     if user_text.startswith("(Your answer was cut off") and "smaller parts" in user_text:
         return {"role": "assistant", "content": "in parts now"}, False
+    if user_text in ("tags", "tags json"):
+        # tests/edit_test.py: a call written into the text of the answer (a
+        # server that does not read the model's way of writing calls)
+        if tool_results:
+            return {"role": "assistant", "content": "result: " + tool_results[-1]["content"]}, False
+        if user_text == "tags":
+            call = "<tool_call>\n<function=run_lua>\n<parameter=code>\nprint(6 * 7)\n</parameter>\n</function>\n</tool_call>"
+        else:
+            call = '<tool_call>\n{"name": "run_lua", "arguments": {"code": "print(6 * 7)"}}\n</tool_call>'
+        return {"role": "assistant", "content": "Let me check first. " + call}, False
     if user_text == "too long":
         # tests/edit_test.py: an answer cut off before any call (a long
         # think through the gateway) is asked for again, in parts
