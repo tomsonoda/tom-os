@@ -57,8 +57,13 @@ pub fn init() -> Option<String> {
                     FILE => fs::load(name, data),
                     RECEIVED => fs::set_origin(&name, Origin::decode(&data).unwrap_or_default()),
                     SETTING => {
-                        if let Ok(key) = core::str::from_utf8(&name) {
-                            agent::set(key, &data);
+                        match core::str::from_utf8(&name) {
+                            // (work on a request that stopped, kept to go on with)
+                            Ok("work") => agent::load_work(&data),
+                            Ok(key) => {
+                                agent::set(key, &data);
+                            }
+                            Err(_) => {}
                         }
                         SETTINGS.with(|s| s.insert(name, data));
                     }

@@ -121,7 +121,25 @@ def from_claude(response):
                          "finish_reason": "tool_calls" if calls else "stop"}]}
 
 
-def complete(req, progress):
+def stalled(e):
+    """The stream stopped sending anything for longer than the client waits
+    (raised from inside the stream, so not always as the SDK's own type)."""
+    return isinstance(e, anthropic.APITimeoutError) or type(e).__name__.endswith("Timeout")
+
+
+def complete(req, progress, note):
+    """Asks Claude; if the answer stalls (nothing at all for the client's
+    timeout), asks once more with less thinking, rather than failing."""
+    try:
+        return complete_once(req, progress, None)
+    except Exception as e:
+        if not stalled(e) or args.effort == "low":
+            raise
+        note("Claude sent nothing for %.0f s; asking again with effort low" % client.timeout)
+        return complete_once(req, progress, "low")
+
+
+def complete_once(req, progress, effort):
     """Asks Claude, streaming so long replies neither time out nor go silent.
     progress(chars) is called as text and tool arguments arrive."""
     system, messages, tools = to_claude(req)
@@ -135,7 +153,7 @@ def complete(req, progress):
         thinking={"type": "adaptive", "display": "summarized"},
         # Requests without tools are short jobs such as tom-os's kana-to-kanji
         # conversion, where a quick answer matters more than deep thinking.
-        output_config={"effort": args.effort if tools else "low"},
+        output_config={"effort": (effort or args.effort) if tools else "low"},
         system=system,
         messages=messages,
         # If a safety classifier declines, retry on the fallback model the API picks.
@@ -229,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
             if req is None:
                 payload = error("request body is not valid JSON")
             else:
-                payload = complete(req, progress)
+                payload = complete(req, progress, self.note)
                 msg = payload["choices"][0]["message"]
                 calls = [c["function"]["name"] for c in msg.get("tool_calls", [])]
                 self.note("reply after %.0f s: %s" % (time.time() - start,
@@ -277,7 +295,8 @@ def main():
     args = ap.parse_args()
     # Streaming replies: the timeout applies between pieces of the reply, not
     # to the whole reply, so a stalled request fails instead of hanging.
-    client = anthropic.Anthropic(timeout=300.0, max_retries=2)
+    # (Claude can think for minutes; the SDK's own default is 10 minutes)
+    client = anthropic.Anthropic(timeout=600.0, max_retries=2)
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     print("Claude gateway on http://%s:%d  model=%s effort=%s" % (args.bind, args.port, args.model, args.effort))
     print("Waiting for tom-os. Writing a whole app can take a minute or two per reply.", flush=True)

@@ -57,6 +57,17 @@ PLAN_GAME_APP = "local W, H = gfx.mode()\nwhile true do\n  music.loop(music.samp
 PLAN_APP = "local W, H = gfx.mode()\nwhile true do\n  gfx.clear(0)\n  gfx.circle(W // 2, H // 2, 8, 0xFFFFFF, true)\n  gfx.flip()\nend\n"
 
 
+# ("plan flaky": the plan, and the answer after the program is written,
+# fail the first time each; tests/planning_test.py goes on with "continue")
+FLAKY = set()
+
+
+def flaky(what):
+    if what not in FLAKY:
+        FLAKY.add(what)
+        raise RuntimeError("flaky %s" % what)
+
+
 def reply_for(req):
     """Returns (message, use_chunked_encoding)."""
     msgs = req["messages"]
@@ -81,6 +92,8 @@ def reply_for(req):
                 return {"role": "assistant", "content": "Kind: 3D, flying through a world.\nIdea: fly between towers.\nControls: held buttons.\nScenes: one."}, True
             return {"role": "assistant", "content": "Kind: 2D, nothing needs depth.\nIdea: a ball to look at.\nControls: none.\nScenes: one."}, True
         if user_text.startswith("plan "):
+            if user_text.startswith("plan flaky"):
+                flaky("plan")
             return {"role": "assistant", "content": "Screen: one ball in the middle, from W and H.\nState: x, y.\nEnd: none."}, True
         return {"role": "assistant", "content": "NO"}, False
     if user_text.startswith("You are reviewing") or "You are reviewing a program another model wrote" in user_text:
@@ -102,6 +115,8 @@ def reply_for(req):
             # ("plan broken": one that ends by itself, which the inspection sends back)
             code = "local W, H = gfx.mode()\ngfx.circle(100, 100, 8, 0xFFFFFF)\ngfx.flip()\n" if user_text.startswith("plan broken") else PLAN_APP
             return tool_call("call_plan", "write_file", {"path": "apps/plan/main.lua", "content": code}), True
+        if user_text.startswith("plan flaky"):
+            flaky("writing")
         # (a design that says 3D brings the 3D app to start from)
         return {"role": "assistant", "content": "planned: %s, 3d: %s" % ("one ball in the middle" in planned, 'gfx.mode("Coins 3D")' in msgs[last_user]["content"])}, False
     user_text, _, recipe = user_text.partition("\n\nAn app of this kind that works on this machine")

@@ -39,7 +39,8 @@ Japanese input: Option/Alt+Space switches romaji -> kana (あ) on and off.
   /receive       fetch an app somebody there offers (asks before adding it)
   /key           the code of this device's key, with which apps made here are
                  signed when they are passed on
-  /clear         forget the conversation
+  /clear         forget the conversation (and work that stopped)
+  /work          the work that stopped, kept to go on with: type continue
   /info          memory, network and LLM settings
   /wifi [name]   list Wi-Fi networks, or join one (Nothing Phone 3a);
                  /wifi forget  leaves it and forgets its key
@@ -583,6 +584,7 @@ fn command(line: &[u8]) {
             }
         }
         "/receive" => receive(arg.trim()),
+        "/work" => console(agent::describe_work().as_bytes()),
         "/clear" => {
             agent::reset();
             console(b"conversation cleared\n");

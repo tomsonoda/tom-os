@@ -86,6 +86,36 @@ def main():
             vm.expect("[inspection] passed", 60),
             vm.expect(" sounds", 5),
             vm.expect(PROMPT, 60)))
+        def resumed():
+            vm.command("/clear", PROMPT)
+            vm.command("/work", "no work is kept", PROMPT)
+            vm.send("plan flaky\n")
+            vm.expect("[1/5 design]", 60)
+            vm.expect("the plan was not", 60)
+            vm.expect('type "continue" to go on from here', 10)
+            vm.expect(PROMPT, 10)
+            vm.command("/work", 'kept: "plan flaky", the design made, before the plan', PROMPT)
+            start = vm.pos
+            vm.send("continue\n")
+            vm.expect("[taking up the work where it stopped]", 10)
+            vm.expect("[2/5 plan]", 60)
+            vm.expect("[write_file] apps/plan/main.lua", 60)
+            vm.expect("flaky writing", 60)
+            vm.expect('type "continue" to go on from here', 10)
+            vm.expect(PROMPT, 10)
+            vm.command("/work", 'kept: "plan flaky", while writing, 3 messages', PROMPT)
+            vm.send("続けて\n")
+            vm.expect("planned: True", 60)
+            vm.expect("[4/5 check]", 60)
+            vm.expect("[5/5 finish]", 120)
+            vm.expect("[inspection] passed", 60)
+            vm.expect(PROMPT, 60)
+            assert "[1/5 design]" not in vm.out[start:], "the design is not made again"
+            assert vm.out[start:].count("[2/5 plan]") == 1 and vm.out[start:].count("[write_file]") == 1
+            vm.command("/work", "no work is kept", PROMPT)
+            # (another request leaves work that stopped; /clear forgets it)
+            vm.command("/clear", PROMPT)
+        step("work that stops is kept, and \"continue\" goes on with it from where it stopped", resumed)
         print("all %d steps passed" % steps)
     finally:
         vm.proc.kill()

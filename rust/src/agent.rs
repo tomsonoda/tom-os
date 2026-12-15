@@ -60,6 +60,162 @@ static TAINTED: AtomicBool = AtomicBool::new(false);
 pub fn reset() {
     CONVERSATION.with(|c| c.clear());
     TAINTED.store(false, Ordering::Relaxed);
+    PENDING.with(|p| *p = None);
+    forget_work();
+}
+
+// ------------------------------------------------- work kept over a restart
+
+/// The most a kept piece of work may take (a larger one is kept only until
+/// the machine stops).
+const WORK_MOST: usize = 4 << 20;
+
+fn put(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+fn put_opt(out: &mut Vec<u8>, data: Option<&[u8]>) {
+    match data {
+        Some(d) => {
+            out.push(1);
+            put(out, d);
+        }
+        None => out.push(0),
+    }
+}
+
+fn put_n(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn n(&mut self) -> Option<usize> {
+        let (head, rest) = self.0.split_at_checked(4)?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(head.try_into().ok()?) as usize)
+    }
+    fn byte(&mut self) -> Option<u8> {
+        let (&b, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(b)
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.n()?;
+        let (data, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(data.to_vec())
+    }
+    fn opt(&mut self) -> Option<Option<Vec<u8>>> {
+        match self.byte()? {
+            0 => Some(None),
+            1 => Some(Some(self.bytes()?)),
+            _ => None,
+        }
+    }
+}
+
+const ROLES: [&str; 4] = ["user", "assistant", "tool", "system"];
+const STAGES: [Stage; 4] = [Stage::Review, Stage::Finish, Stage::Final, Stage::Gate];
+const PHASES: [Phase; 4] = [Phase::Design, Phase::Plan, Phase::Ask, Phase::Work];
+
+/// The work that stopped, as bytes: only the latest topic, the request and
+/// what was done for it (what was said before is not kept over a restart).
+fn encode_work(conv: &[Message], p: &Pending) -> Vec<u8> {
+    let from = if p.phase == Phase::Work { conv.len() - work(conv, p.mark, &p.request).len() } else { conv.len() };
+    let conv = &conv[from..];
+    let mut out = Vec::from(*b"work1");
+    put_n(&mut out, conv.len());
+    for m in conv {
+        out.push(ROLES.iter().position(|r| *r == m.role).unwrap_or(0) as u8);
+        put_opt(&mut out, m.content.as_deref());
+        put_n(&mut out, m.calls.len());
+        for c in &m.calls {
+            put(&mut out, &c.id);
+            put(&mut out, &c.name);
+            put(&mut out, &c.args);
+        }
+        put_opt(&mut out, m.tool_call_id.as_deref());
+        put_opt(&mut out, m.raw.as_deref());
+    }
+    put(&mut out, &p.request);
+    put(&mut out, &p.asked);
+    out.push(p.recipe_given as u8);
+    out.push(PHASES.iter().position(|x| *x == p.phase).unwrap_or(0) as u8);
+    out.push(STAGES.iter().position(|x| *x == p.q.stage).unwrap_or(3) as u8);
+    out.push(p.q.new_app as u8);
+    put_opt(&mut out, p.q.design.as_deref());
+    for n in [p.q.corrected, p.q.finish_at.saturating_sub(from), p.q.gate_tries, p.mark.saturating_sub(from), p.step] {
+        put_n(&mut out, n);
+    }
+    out.push(p.checking as u8);
+    out.push(TAINTED.load(Ordering::Relaxed) as u8);
+    out
+}
+
+fn decode_work(data: &[u8]) -> Option<(Vec<Message>, Pending, bool)> {
+    let mut r = Reader(data.strip_prefix(b"work1")?);
+    let mut conv = Vec::new();
+    for _ in 0..r.n()? {
+        let role = *ROLES.get(r.byte()? as usize)?;
+        let content = r.opt()?;
+        let mut calls = Vec::new();
+        for _ in 0..r.n()? {
+            calls.push(ToolCall { id: r.bytes()?, name: r.bytes()?, args: r.bytes()? });
+        }
+        conv.push(Message { role, content, calls, tool_call_id: r.opt()?, raw: r.opt()? });
+    }
+    let (request, asked, recipe_given) = (r.bytes()?, r.bytes()?, r.byte()? != 0);
+    let phase = *PHASES.get(r.byte()? as usize)?;
+    let stage = *STAGES.get(r.byte()? as usize)?;
+    let new_app = r.byte()? != 0;
+    let design = r.opt()?;
+    let (corrected, finish_at, gate_tries, mark, step) = (r.n()?, r.n()?, r.n()?, r.n()?, r.n()?);
+    let checking = r.byte()? != 0;
+    let tainted = r.byte()? != 0;
+    let q = Quality { stage, new_app, design, corrected, finish_at, gate_tries };
+    let p = Pending { request, asked, recipe_given, phase, q, mark: mark.min(conv.len()), step, checking };
+    Some((conv, p, tainted))
+}
+
+/// Keeps the work as it is now, to be taken up after a restart too.
+fn keep_work(conv: &[Message], p: &Pending) {
+    let data = encode_work(conv, p);
+    crate::store::set("work", (data.len() <= WORK_MOST).then_some(&data[..]));
+}
+
+fn forget_work() {
+    if crate::store::setting("work").is_some() {
+        crate::store::set("work", None);
+    }
+}
+
+/// For /work: what is kept to go on with.
+pub fn describe_work() -> String {
+    let Some((conv, p, _)) = crate::store::setting("work").and_then(|d| decode_work(&d)) else {
+        return String::from("no work is kept (work that stops is kept until it is done, another request is made, or /clear)\n");
+    };
+    let at = match p.phase {
+        Phase::Design => "before the design",
+        Phase::Plan => "the design made, before the plan",
+        Phase::Ask => "before the writing",
+        Phase::Work if p.checking => "the program written, at its check",
+        Phase::Work => "while writing",
+    };
+    format!("kept: \"{}\", {at}, {} messages, {} rounds; type \"continue\" to go on\n", clip(&p.request, 60), conv.len(), p.step)
+}
+
+/// The work kept when the machine stopped (from store.rs, at boot).
+pub fn load_work(data: &[u8]) {
+    let Some((conv, p, tainted)) = decode_work(data) else { return };
+    kprint!("{}[work on \"{}\" was kept when tom-os stopped: type \"continue\" to go on with it]\n{}", ui::ERROR, clip(&p.request, 60), ui::END);
+    CONVERSATION.with(|c| *c = conv);
+    if tainted {
+        TAINTED.store(true, Ordering::Relaxed);
+    }
+    PENDING.with(|w| *w = Some(p));
 }
 
 // -------------------------------------------------------------- settings
@@ -1246,33 +1402,6 @@ fn is_3d(design: &[u8]) -> bool {
     heading_says(design, "kind", "3d")
 }
 
-/// Steps 1 and 2 for a new app: its design, then a plan made from it (a
-/// model that plans first writes a program that holds together far more
-/// often); both are added to the request. The design; None if it is not
-/// a new app.
-fn design_and_plan(asked: &mut Vec<u8>, recipe_given: bool) -> Result<Option<Vec<u8>>, String> {
-    let Some(design) = written_first(asked, DESIGN_ASK, "designing,")? else { return Ok(None) };
-    step_note(1);
-    shown(&design);
-    // a 3D game with no app to start from gets the 3D one
-    if !recipe_given && wm::active() && is_3d(&design) {
-        if let Some(world) = RECIPES.iter().find(|r| r.0 == "world3d") {
-            asked.extend_from_slice(RECIPE_HEAD.as_bytes());
-            asked.extend_from_slice(world.1.as_bytes());
-            asked.extend_from_slice(b"```");
-        }
-    }
-    asked.extend_from_slice(DESIGN_HEAD.as_bytes());
-    asked.extend_from_slice(&design);
-    if let Some(plan) = written_first(asked, PLAN_ASK, "planning,")? {
-        step_note(2);
-        shown(&plan);
-        asked.extend_from_slice(PLAN_HEAD.as_bytes());
-        asked.extend_from_slice(&plan);
-    }
-    Ok(Some(design))
-}
-
 /// An answer without the thoughts some models write into it all the same
 /// (up to "</think>").
 fn without_thoughts(text: Vec<u8>) -> Vec<u8> {
@@ -1323,10 +1452,22 @@ fn review(request: &[u8], path: &[u8], design: Option<&[u8]>) -> Result<Option<V
 }
 
 fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
+    // "continue" after work that stopped (an error, the last step, a
+    // restart) takes it up where it was
+    let pending = PENDING.with(Option::take);
+    if let Some(p) = pending {
+        if is_continue(user_text) {
+            note("  [taking up the work where it stopped]");
+            return work_on(conv, p);
+        }
+        // (something else asked: the work that stopped is left as it is)
+        forget_work();
+    }
     let mark = conv.len();
     let mut asked = user_text.to_vec();
     let mut recipe_given = false;
-    if mark == 0 || conv.iter().all(|m| m.role != "user") {
+    let first = conv.iter().all(|m| m.role != "user");
+    if first {
         // (with the first request only: later ones change what is there)
         if let Some(recipe) = recipe(user_text).filter(|_| wm::active()) {
             recipe_given = true;
@@ -1335,88 +1476,185 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
             asked.extend_from_slice(b"```");
         }
     }
+    let p = Pending {
+        request: user_text.to_vec(),
+        asked,
+        recipe_given,
+        // a new app is designed and planned first, in words (steps 1 and 2)
+        phase: if first { Phase::Design } else { Phase::Ask },
+        q: Quality { stage: Stage::Gate, new_app: false, design: None, corrected: 0, finish_at: 0, gate_tries: 0 },
+        mark,
+        step: 0,
+        checking: false,
+    };
+    work_on(conv, p);
+}
+
+/// Whether the user asks to go on with work that stopped.
+fn is_continue(text: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(text).trim().to_lowercase();
+    text.len() <= 40 && ["continue", "go on", "resume", "keep going", "続け", "続き", "つづけ", "つづき", "再開"].iter().any(|w| text.contains(w))
+}
+
+/// Where the work on one request is: what it asked, how far it got.
+struct Pending {
+    /// what the user typed
+    request: Vec<u8>,
+    /// what the model is asked: the request, an app to start from, and the
+    /// design and the plan once they are made
+    asked: Vec<u8>,
+    recipe_given: bool,
+    phase: Phase,
+    q: Quality,
+    /// where the request begins in the conversation
+    mark: usize,
+    /// rounds of tool calls made for it
+    step: usize,
+    /// the model has stopped calling tools, and its work is to be checked
+    checking: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    /// step 1: the design is to be made
+    Design,
+    /// step 2: the plan is to be made
+    Plan,
+    /// the model is to be given the request
+    Ask,
+    /// the model works on it (steps 3 to 5)
+    Work,
+}
+
+/// Work that stopped, kept until "continue" (only the shell's thread).
+static PENDING: KCell<Option<Pending>> = KCell::new(None);
+
+/// Keeps work that stopped, and tells the user how to go on with it.
+fn stopped(conv: &[Message], p: Pending, why: &str) {
+    kprint!("{}[{why}]\n{}", ui::ERROR, ui::END);
+    note("  [what was done so far is kept: type \"continue\" to go on from here]");
+    keep_work(conv, &p);
+    PENDING.with(|w| *w = Some(p));
+}
+
+fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
     crate::console::clear_break();
     let helped = !direct();
-    // a new app is designed and planned first, in words (steps 1 and 2)
-    let mut design = None;
-    if conv.iter().all(|m| m.role != "user") {
-        match design_and_plan(&mut asked, recipe_given) {
-            Ok(made) => design = made,
-            Err(e) => {
-                kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
-                return;
+    if p.phase == Phase::Design {
+        match written_first(&p.asked, DESIGN_ASK, "designing,") {
+            Err(e) => return stopped(conv, p, &format!("error] {e}\n[the design was not made")),
+            Ok(None) => p.phase = Phase::Ask,
+            Ok(Some(design)) => {
+                step_note(1);
+                shown(&design);
+                // a 3D game with no app to start from gets the 3D one
+                if !p.recipe_given && wm::active() && is_3d(&design) {
+                    if let Some(world) = RECIPES.iter().find(|r| r.0 == "world3d") {
+                        p.asked.extend_from_slice(RECIPE_HEAD.as_bytes());
+                        p.asked.extend_from_slice(world.1.as_bytes());
+                        p.asked.extend_from_slice(b"```");
+                    }
+                }
+                p.asked.extend_from_slice(DESIGN_HEAD.as_bytes());
+                p.asked.extend_from_slice(&design);
+                p.q.design = Some(design);
+                p.q.new_app = true;
+                p.phase = Phase::Plan;
+                keep_work(conv, &p);
             }
         }
     }
-    let new_app = design.is_some();
-    if new_app {
-        step_note(3);
+    if p.phase == Phase::Plan {
+        match written_first(&p.asked, PLAN_ASK, "planning,") {
+            Err(e) => return stopped(conv, p, &format!("error] {e}\n[the design is made; the plan was not")),
+            Ok(Some(plan)) => {
+                step_note(2);
+                shown(&plan);
+                p.asked.extend_from_slice(PLAN_HEAD.as_bytes());
+                p.asked.extend_from_slice(&plan);
+            }
+            Ok(None) => {}
+        }
+        p.phase = Phase::Ask;
     }
-    conv.push(Message { role: "user", content: Some(asked), calls: Vec::new(), tool_call_id: None, raw: None });
-    // (what is left to do when the model stops calling tools: the check
-    // after a program was written or changed; the finish of a new app.
-    // Claude's own changes to an app are not read once more.)
-    let mut q = Quality {
-        stage: if helped || new_app { Stage::Review } else { Stage::Gate },
-        new_app,
-        design,
-        corrected: 0,
-        finish_at: 0,
-        gate_tries: 0,
-    };
-    let most = if helped || new_app { MAX_STEPS_HELPED } else { MAX_STEPS };
+    if p.phase == Phase::Ask {
+        if p.q.new_app {
+            step_note(3);
+        }
+        p.mark = conv.len();
+        conv.push(Message { role: "user", content: Some(p.asked.clone()), calls: Vec::new(), tool_call_id: None, raw: None });
+        // (what is left to do when the model stops calling tools: the check
+        // after a program was written or changed; the finish of a new app.
+        // Claude's own changes to an app are not read once more.)
+        p.q.stage = if helped || p.q.new_app { Stage::Review } else { Stage::Gate };
+        p.phase = Phase::Work;
+    }
+    let most = if helped || p.q.new_app { MAX_STEPS_HELPED } else { MAX_STEPS };
+    let user_text = p.request.clone();
+    let user_text = &user_text[..];
 
-    for step in 0..most {
-        let result = waiting("writing,", || llm_call(conv));
-        let cut = match result {
-            Ok(cut) => cut,
+    while p.step < most {
+        if !p.checking {
+            let result = waiting("writing,", || llm_call(conv));
+            let cut = match result {
+                Ok(cut) => cut,
+                // (nothing of the unfinished answer is in the conversation: it
+                // ends where the work stopped, and goes on from there)
+                Err(e) => return stopped(conv, p, &format!("error] {e}")),
+            };
+            if cut {
+                note("  [the answer was cut off: it was as long as one may be]");
+            }
+            let Some(reply) = conv.last() else { return };
+            if let Some(text) = reply.content.as_deref().filter(|t| !t.is_empty()) {
+                console(ui::REPLY.as_bytes());
+                console(text);
+                console(b"\n");
+                console(ui::END.as_bytes());
+            }
+            if !reply.calls.is_empty() {
+                let at = conv.len() - 1;
+                for k in 0..conv[at].calls.len() {
+                    let result = exec_tool(&conv[at].calls[k], cut && k + 1 == conv[at].calls.len());
+                    trace(&conv[at].calls[k], &result);
+                    let id = conv[at].calls[k].id.clone();
+                    conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id), raw: None });
+                }
+                p.step += 1;
+                if most - p.step == LAST_STEPS {
+                    if let Some(last) = conv.last_mut().and_then(|m| m.content.as_mut()) {
+                        last.extend_from_slice(STEPS_LEFT.as_bytes());
+                    }
+                }
+                keep_work(conv, &p);
+                continue;
+            }
+        }
+        // the model has stopped calling tools: what is left to check
+        p.checking = true;
+        let stage = p.q.stage;
+        match after_work(&mut p.q, conv, p.mark, user_text) {
+            Ok(Some(text)) => {
+                p.checking = false;
+                conv.push(Message { role: "user", content: Some(text.into_bytes()), calls: Vec::new(), tool_call_id: None, raw: None });
+                p.step += 1;
+                keep_work(conv, &p);
+            }
+            Ok(None) => return forget_work(),
+            // (the check that failed is made again on "continue")
             Err(e) => {
-                kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
-                conv.truncate(mark); // drop the unfinished exchange so the history stays well-formed
-                return;
-            }
-        };
-        if cut {
-            note("  [the answer was cut off: it was as long as one may be]");
-        }
-        let Some(reply) = conv.last() else { return };
-        if let Some(text) = reply.content.as_deref().filter(|t| !t.is_empty()) {
-            console(ui::REPLY.as_bytes());
-            console(text);
-            console(b"\n");
-            console(ui::END.as_bytes());
-        }
-        if reply.calls.is_empty() {
-            match after_work(&mut q, conv, mark, user_text) {
-                Ok(Some(text)) => {
-                    conv.push(Message { role: "user", content: Some(text.into_bytes()), calls: Vec::new(), tool_call_id: None, raw: None });
-                    continue;
-                }
-                Ok(None) => return,
-                Err(e) => {
-                    kprint!("{}[error] {e}\n{}", ui::ERROR, ui::END);
-                    return;
-                }
-            }
-        }
-        let at = conv.len() - 1;
-        for k in 0..conv[at].calls.len() {
-            let result = exec_tool(&conv[at].calls[k], cut && k + 1 == conv[at].calls.len());
-            trace(&conv[at].calls[k], &result);
-            let id = conv[at].calls[k].id.clone();
-            conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id), raw: None });
-        }
-        if most - step - 1 == LAST_STEPS {
-            if let Some(last) = conv.last_mut().and_then(|m| m.content.as_mut()) {
-                last.extend_from_slice(STEPS_LEFT.as_bytes());
+                p.q.stage = stage;
+                return stopped(conv, p, &format!("error] {e}"));
             }
         }
     }
-    kprint!("{}[stopped after {most} steps]\n{}", ui::ERROR, ui::END);
     // (what was made is inspected all the same, and the user told)
-    if let Some(path) = written_app(work(conv, mark, user_text)) {
-        inspected(&q, &path);
+    if let Some(path) = written_app(work(conv, p.mark, user_text)) {
+        inspected(&p.q, &path);
     }
+    // ("continue" gives it as many steps again)
+    p.step = 0;
+    stopped(conv, p, &format!("stopped after {most} steps"));
 }
 
 /// The work on a request: the conversation from the request on. (A long
