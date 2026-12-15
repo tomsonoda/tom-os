@@ -126,6 +126,13 @@ def main():
             # (a calculator is a kind of app there is a recipe for)
             vm.expect("echo: 電卓を作って (with a recipe of 6")
             vm.expect(PROMPT)
+            # (and the newer kinds: music that plays itself, a breathing timer, a metronome)
+            time.sleep(0.5)
+            for ask in ("ヒーリング音楽を作って", "瞑想タイマーを作って", "メトロノームを作って"):
+                vm.command("/clear", PROMPT)   # (a recipe comes with the first request)
+                vm.send(ask + "\n")
+                vm.expect("echo: %s (with a recipe of" % ask)
+                vm.expect(PROMPT)
             time.sleep(0.5)
             scr.grab()
             colours = {scr.pixel(x, y) for x in range(0, W, 4) for y in range(STATUS_H, 300, 4)}

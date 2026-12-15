@@ -130,7 +130,9 @@ def complete(req, progress):
     params = dict(
         model=args.model,
         max_tokens=MAX_TOKENS,
-        thinking={"type": "adaptive"},
+        # Summarized thinking streams while Claude thinks: without it a long
+        # think sends nothing for minutes and the connection times out.
+        thinking={"type": "adaptive", "display": "summarized"},
         # Requests without tools are short jobs such as tom-os's kana-to-kanji
         # conversion, where a quick answer matters more than deep thinking.
         output_config={"effort": args.effort if tools else "low"},
@@ -147,6 +149,8 @@ def complete(req, progress):
         for event in stream:
             if event.type == "text":
                 chars += len(event.text)
+            elif event.type == "thinking":
+                chars += len(event.thinking)
             elif event.type == "input_json":
                 chars += len(event.partial_json)
             else:
@@ -211,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
                 now = time.time()
                 if now - state["last_note"] >= 15:
                     state["last_note"] = now
-                    self.note("still waiting for Claude: %.0f s, %d characters so far"
+                    self.note("still waiting for Claude: %.0f s, %d characters so far (thinking included)"
                               % (now - start, state["chars"]))
 
         def progress(chars):
@@ -244,6 +248,9 @@ class Handler(BaseHTTPRequestHandler):
             payload = error("the gateway could not reach the Claude API: %s" % e)
         except ValueError:  # unparseable streamed tool arguments
             payload = error("Claude's reply could not be read; please try again")
+        except Exception as e:  # e.g. the stream stalled (a read timeout mid-reply)
+            payload = error("the gateway failed while Claude answered (%s: %s); please try again"
+                            % (type(e).__name__, e))
         finally:
             stop.set()
             ka.join()
@@ -270,7 +277,7 @@ def main():
     args = ap.parse_args()
     # Streaming replies: the timeout applies between pieces of the reply, not
     # to the whole reply, so a stalled request fails instead of hanging.
-    client = anthropic.Anthropic(timeout=120.0, max_retries=2)
+    client = anthropic.Anthropic(timeout=300.0, max_retries=2)
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     print("Claude gateway on http://%s:%d  model=%s effort=%s" % (args.bind, args.port, args.model, args.effort))
     print("Waiting for tom-os. Writing a whole app can take a minute or two per reply.", flush=True)

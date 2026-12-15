@@ -420,7 +420,10 @@ fn ask(conv: &[Message], tools: bool) -> Result<(Message, bool), String> {
     let failed = |detail: Option<&[u8]>| match detail {
         Some(d) if status == 200 => format!("LLM error: {}", clip(d, 300)),
         Some(d) => format!("LLM returned HTTP {status}: {}", clip(d, 300)),
-        None if body.is_empty() => format!("LLM returned HTTP {status}: (empty response)"),
+        // (a gateway sends spaces while it waits: only those, and the
+        // answer ended, means it failed on its side)
+        None if body.trim_ascii().is_empty() && status == 200 => String::from("LLM error: the answer ended before anything was said (the server or gateway failed; its own window says why)"),
+        None if body.trim_ascii().is_empty() => format!("LLM returned HTTP {status}: (empty response)"),
         None => format!("LLM returned HTTP {status}: {}", clip(&body, 300)),
     };
     let error_of = |r: &Json| {
@@ -832,7 +835,7 @@ pub fn traced() -> String {
 /// changes a program that works far better than it writes one from a
 /// description. `prompts/recipes/index.txt` says which words in a request
 /// choose which (tools/llm_eval.py reads the same files).
-const RECIPES: [(&str, &str); 28] = [
+const RECIPES: [(&str, &str); 31] = [
     ("world3d", include_str!("prompts/recipes/world3d.lua")),
     ("keys", include_str!("prompts/recipes/keys.lua")),
     ("breakout", include_str!("prompts/recipes/breakout.lua")),
@@ -860,6 +863,9 @@ const RECIPES: [(&str, &str); 28] = [
     ("cards", include_str!("prompts/recipes/cards.lua")),
     ("slot", include_str!("prompts/recipes/slot.lua")),
     ("board", include_str!("prompts/recipes/board.lua")),
+    ("healing", include_str!("prompts/recipes/healing.lua")),
+    ("meditate", include_str!("prompts/recipes/meditate.lua")),
+    ("metronome", include_str!("prompts/recipes/metronome.lua")),
     ("list", include_str!("prompts/recipes/list.lua")),
 ];
 const RECIPE_INDEX: &str = include_str!("prompts/recipes/index.txt");

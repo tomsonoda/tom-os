@@ -25,4 +25,7 @@ shop: management 経営 shop_game お店 tycoon 育成 lemonade
 cards: card_game カードゲーム トランプ blackjack ブラックジャック poker ポーカー 大富豪 ババ抜き
 slot: slot_machine スロット pachinko パチンコ casino カジノ
 board: tic-tac-toe tictactoe 三目 ○× マルバツ memory_card pairs 神経衰弱 board_game othello reversi オセロ minesweeper マインスイーパー 2048 chess チェス 将棋 shogi 囲碁 gomoku 五目
+healing: healing_music healing_sound ヒーリング 癒し 癒やし relaxing_music relaxation リラックス ambient 環境音 雨音 rain_sound 波の音 sleep_music 睡眠用
+meditate: meditation meditate 瞑想 めいそう mindfulness マインドフルネス breathing 呼吸法 深呼吸 yoga ヨガ 座禅
+metronome: metronome メトロノーム click_track
 list: to-do todo to_do_list memo notepad メモ 日記 diary
