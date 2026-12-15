@@ -30,8 +30,8 @@ local boxes, last_boxes = {}, {}
 -- (When a program is tried out of sight, the taps are told where the
 -- buttons are, so that each one is pressed, and when ui draws its own
 -- parts, which are not the app's.)
-local target, ui_drawing = gfx.__target, gfx.__ui
-gfx.__target, gfx.__ui = nil, nil
+local target, ui_drawing, cramped = gfx.__target, gfx.__ui, gfx.__cramped
+gfx.__target, gfx.__ui, gfx.__cramped = nil, nil, nil
 -- (the button of ui.message lies over the game on purpose)
 local modal = false
 local flip = gfx.flip
@@ -70,12 +70,261 @@ local function finger_on(n, x, y, w, h)
 end
 
 
+-- The letters of a text (code points; bytes if it is not UTF-8).
+local function letters(text)
+  local out = {}
+  if not pcall(function() for _, c in utf8.codes(text) do out[#out + 1] = c end end) then
+    out = {}
+    for i = 1, #text do out[i] = text:byte(i) < 128 and text:byte(i) or 63 end
+  end
+  return out
+end
+
+-- How wide letters i..j are drawn at scale 1: 8 dots a letter, 16 a
+-- wide one (a kana, a kanji, a full-width sign).
+local function span(cs, i, j)
+  local tw = 0
+  for k = i or 1, j or #cs do tw = tw + (cs[k] < 128 and 8 or 16) end
+  return tw
+end
+
+-- How wide a text is drawn (at `scale`, 1 unless told): for an app that
+-- puts text in boxes of its own.
+function ui.width(text, scale)
+  return span(letters(tostring(text or ""))) * math.max(1, math.floor(scale or 1))
+end
+
+-- Pictures for buttons, drawn to fit any size: a button whose text is
+-- ":left" (or ":play Start", a picture and a word) shows the picture.
+-- A picture tells what a button does in every language, and stays
+-- inside the button however small it is.
+local icons = {}
+local floor, sqrt2, pi = math.floor, math.sqrt, math.pi
+
+-- (a line `t` dots thick)
+local function thick(x1, y1, x2, y2, t, c)
+  local dx, dy = x2 - x1, y2 - y1
+  local len = sqrt2(dx * dx + dy * dy)
+  if len < 1 then gfx.circle(floor(x1), floor(y1), math.max(1, t // 2), c, true) return end
+  local nx, ny = -dy / len * t / 2, dx / len * t / 2
+  gfx.tri(floor(x1 + nx), floor(y1 + ny), floor(x2 + nx), floor(y2 + ny), floor(x2 - nx), floor(y2 - ny), c)
+  gfx.tri(floor(x1 + nx), floor(y1 + ny), floor(x2 - nx), floor(y2 - ny), floor(x1 - nx), floor(y1 - ny), c)
+end
+local function tri(c, ...)
+  local p = { ... }
+  for i = 1, 6 do p[i] = floor(p[i]) end
+  gfx.tri(p[1], p[2], p[3], p[4], p[5], p[6], c)
+end
+local function fill(x, y, w, h, c) gfx.rect(floor(x), floor(y), math.max(1, floor(w)), math.max(1, floor(h)), c) end
+-- (an arc of a circle from angle a to b, with an arrowhead at b)
+local function arc(cx, cy, r, a, b, t, c, head)
+  local n = 12
+  local px, py = cx + math.cos(a) * r, cy + math.sin(a) * r
+  for i = 1, n do
+    local u = a + (b - a) * i / n
+    local qx, qy = cx + math.cos(u) * r, cy + math.sin(u) * r
+    thick(px, py, qx, qy, t, c)
+    px, py = qx, qy
+  end
+  if head then
+    local d = b > a and 1 or -1
+    local tx, ty = -math.sin(b) * d, math.cos(b) * d -- the way it goes on
+    local ox, oy = math.cos(b), math.sin(b)
+    local k = t * 1.6
+    tri(c, px + tx * k * 1.2, py + ty * k * 1.2, px + ox * k, py + oy * k, px - ox * k, py - oy * k)
+  end
+end
+local function speaker(cx, cy, r, c)
+  fill(cx - r * 0.85, cy - r * 0.3, r * 0.4, r * 0.6, c)
+  tri(c, cx - r * 0.5, cy - r * 0.3, cx + r * 0.05, cy - r * 0.8, cx + r * 0.05, cy + r * 0.8)
+  tri(c, cx - r * 0.5, cy - r * 0.3, cx + r * 0.05, cy + r * 0.8, cx - r * 0.5, cy + r * 0.3)
+end
+function icons.left(cx, cy, r, t, c) tri(c, cx - r * 0.8, cy, cx + r * 0.6, cy - r * 0.8, cx + r * 0.6, cy + r * 0.8) end
+function icons.right(cx, cy, r, t, c) tri(c, cx + r * 0.8, cy, cx - r * 0.6, cy - r * 0.8, cx - r * 0.6, cy + r * 0.8) end
+function icons.up(cx, cy, r, t, c) tri(c, cx, cy - r * 0.8, cx - r * 0.8, cy + r * 0.6, cx + r * 0.8, cy + r * 0.6) end
+function icons.down(cx, cy, r, t, c) tri(c, cx, cy + r * 0.8, cx - r * 0.8, cy - r * 0.6, cx + r * 0.8, cy - r * 0.6) end
+function icons.back(cx, cy, r, t, c)
+  thick(cx - r * 0.3, cy, cx + r * 0.8, cy, t, c)
+  tri(c, cx - r * 0.85, cy, cx - r * 0.2, cy - r * 0.6, cx - r * 0.2, cy + r * 0.6)
+end
+function icons.next(cx, cy, r, t, c)
+  thick(cx - r * 0.8, cy, cx + r * 0.3, cy, t, c)
+  tri(c, cx + r * 0.85, cy, cx + r * 0.2, cy - r * 0.6, cx + r * 0.2, cy + r * 0.6)
+end
+-- (turning clockwise: a piece, a picture; again: once more, from the start)
+function icons.turn(cx, cy, r, t, c) arc(cx, cy, r * 0.7, -pi * 0.8, pi * 0.55, t, c, true) end
+function icons.again(cx, cy, r, t, c) arc(cx, cy, r * 0.7, pi * 1.8, pi * 0.45, t, c, true) end
+function icons.drop(cx, cy, r, t, c)
+  tri(c, cx, cy + r * 0.35, cx - r * 0.7, cy - r * 0.8, cx + r * 0.7, cy - r * 0.8)
+  fill(cx - r * 0.8, cy + r * 0.55, r * 1.6, math.max(2, t), c)
+end
+function icons.jump(cx, cy, r, t, c)
+  tri(c, cx, cy - r * 0.85, cx - r * 0.75, cy + r * 0.05, cx + r * 0.75, cy + r * 0.05)
+  fill(cx - r * 0.25, cy, r * 0.5, r * 0.45, c)
+  fill(cx - r * 0.8, cy + r * 0.65, r * 1.6, math.max(2, t), c)
+end
+function icons.fire(cx, cy, r, t, c)
+  gfx.circle(floor(cx), floor(cy), floor(r * 0.35), c, true)
+  for i = 0, 7 do
+    local a = i * pi / 4
+    thick(cx + math.cos(a) * r * 0.5, cy + math.sin(a) * r * 0.5, cx + math.cos(a) * r * 0.85, cy + math.sin(a) * r * 0.85, math.max(2, t // 2), c)
+  end
+end
+function icons.play(cx, cy, r, t, c) tri(c, cx + r * 0.8, cy, cx - r * 0.55, cy - r * 0.8, cx - r * 0.55, cy + r * 0.8) end
+function icons.pause(cx, cy, r, t, c)
+  fill(cx - r * 0.6, cy - r * 0.75, r * 0.4, r * 1.5, c)
+  fill(cx + r * 0.2, cy - r * 0.75, r * 0.4, r * 1.5, c)
+end
+function icons.stop(cx, cy, r, t, c) fill(cx - r * 0.65, cy - r * 0.65, r * 1.3, r * 1.3, c) end
+function icons.ok(cx, cy, r, t, c)
+  thick(cx - r * 0.75, cy, cx - r * 0.2, cy + r * 0.55, t, c)
+  thick(cx - r * 0.2, cy + r * 0.55, cx + r * 0.8, cy - r * 0.6, t, c)
+end
+function icons.close(cx, cy, r, t, c)
+  thick(cx - r * 0.6, cy - r * 0.6, cx + r * 0.6, cy + r * 0.6, t, c)
+  thick(cx - r * 0.6, cy + r * 0.6, cx + r * 0.6, cy - r * 0.6, t, c)
+end
+function icons.plus(cx, cy, r, t, c)
+  fill(cx - r * 0.7, cy - t / 2, r * 1.4, t, c)
+  fill(cx - t / 2, cy - r * 0.7, t, r * 1.4, c)
+end
+function icons.minus(cx, cy, r, t, c) fill(cx - r * 0.7, cy - t / 2, r * 1.4, t, c) end
+function icons.sound(cx, cy, r, t, c)
+  speaker(cx - r * 0.15, cy, r, c)
+  arc(cx + r * 0.05, cy, r * 0.45, -pi / 4, pi / 4, math.max(2, t // 2), c)
+  arc(cx + r * 0.05, cy, r * 0.8, -pi / 4, pi / 4, math.max(2, t // 2), c)
+end
+function icons.mute(cx, cy, r, t, c)
+  speaker(cx - r * 0.15, cy, r, c)
+  thick(cx + r * 0.3, cy - r * 0.35, cx + r * 0.9, cy + r * 0.35, math.max(2, t // 2), c)
+  thick(cx + r * 0.3, cy + r * 0.35, cx + r * 0.9, cy - r * 0.35, math.max(2, t // 2), c)
+end
+function icons.home(cx, cy, r, t, c)
+  tri(c, cx, cy - r * 0.85, cx - r * 0.85, cy - r * 0.05, cx + r * 0.85, cy - r * 0.05)
+  fill(cx - r * 0.6, cy - r * 0.1, r * 1.2, r * 0.9, c)
+end
+function icons.menu(cx, cy, r, t, c)
+  for i = -1, 1 do fill(cx - r * 0.75, cy + i * r * 0.55 - t / 2, r * 1.5, t, c) end
+end
+function icons.star(cx, cy, r, t, c)
+  local p = {}
+  for i = 0, 9 do
+    local a = -pi / 2 + i * pi / 5
+    local d = (i % 2 == 0) and r * 0.9 or r * 0.38
+    p[i] = { cx + math.cos(a) * d, cy + math.sin(a) * d }
+  end
+  for i = 0, 9 do
+    local q = p[(i + 1) % 10]
+    tri(c, cx, cy, p[i][1], p[i][2], q[1], q[2])
+  end
+end
+function icons.heart(cx, cy, r, t, c)
+  gfx.circle(floor(cx - r * 0.4), floor(cy - r * 0.25), floor(r * 0.45), c, true)
+  gfx.circle(floor(cx + r * 0.4), floor(cy - r * 0.25), floor(r * 0.45), c, true)
+  tri(c, cx - r * 0.84, cy - r * 0.1, cx + r * 0.84, cy - r * 0.1, cx, cy + r * 0.85)
+end
+function icons.music(cx, cy, r, t, c)
+  gfx.circle(floor(cx - r * 0.3), floor(cy + r * 0.5), floor(r * 0.3), c, true)
+  fill(cx - r * 0.05, cy - r * 0.8, math.max(2, t * 0.7), r * 1.3, c)
+  tri(c, cx - r * 0.05, cy - r * 0.8, cx + r * 0.6, cy - r * 0.35, cx - r * 0.05, cy - r * 0.35)
+end
+function icons.help(cx, cy, r, t, c)
+  arc(cx, cy - r * 0.35, r * 0.4, -pi, pi * 0.5, t, c)
+  thick(cx, cy + r * 0.05, cx, cy + r * 0.3, t, c)
+  fill(cx - t / 2, cy + r * 0.55, t, t, c)
+end
+-- (other names a model may well use for the same pictures)
+icons.restart, icons.retry, icons.rotate, icons.reset = icons.again, icons.again, icons.turn, icons.again
+icons.check, icons.yes, icons.no, icons.cancel, icons.cross = icons.ok, icons.ok, icons.close, icons.close, icons.close
+icons.start, icons.shoot, icons.add, icons.remove, icons.hint = icons.play, icons.fire, icons.plus, icons.minus, icons.help
+
+-- The names of the pictures, for the program and for whoever writes one.
+ui.icons = {}
+for name in pairs(icons) do ui.icons[#ui.icons + 1] = name end
+table.sort(ui.icons)
+
+-- A text in a box: on one line if it fits (at `scale`, smaller if it
+-- must), else on two, and never out of the box; a text that still does
+-- not fit is cut, and a rehearsal is told. ":name" is a picture.
 local function label(x, y, w, h, text, color, scale)
   text = tostring(text or "")
-  scale = scale or 1
-  local tw = 0
-  for _, c in utf8.codes(text) do tw = tw + (c < 128 and 8 or 16) * scale end
-  gfx.text(x + (w - tw) // 2, y + (h - 16 * scale) // 2, text, color or 0xFFFFFF, scale)
+  color = color or 0xFFFFFF
+  local name, caption = text:match("^:([%a]+)%s*(.*)$")
+  if name and icons[name:lower()] then
+    local draw = icons[name:lower()]
+    local cw = span(letters(caption))
+    local r
+    if caption ~= "" and h >= 56 and cw <= w - 4 then
+      -- a picture above, the word below
+      r = math.min(w, h - 24) * 0.32
+      draw(x + w / 2, y + (h - 20) / 2, r, math.max(2, floor(r / 4)), color)
+      gfx.text(x + (w - cw) // 2, y + h - 20, caption, color)
+    elseif caption ~= "" and cw + h <= w - 4 then
+      -- a picture before the word
+      r = h * 0.3
+      local left = x + (w - cw - h * 0.8) // 2
+      draw(left + r, y + h / 2, r, math.max(2, floor(r / 4)), color)
+      gfx.text(floor(left + h * 0.8), y + (h - 16) // 2, caption, color)
+    else
+      r = math.min(w, h) * 0.32
+      draw(x + w / 2, y + h / 2, r, math.max(2, floor(r / 4)), color)
+    end
+    return
+  end
+  if name and cramped and #text <= 16 and not text:find("%s") then cramped(text, -1, w, h) end
+  local cs = letters(text)
+  local tw = span(cs)
+  local room = w - 4
+  -- one line, as large as asked if it fits
+  local s = math.max(1, floor(scale or 1))
+  while s > 1 and (tw * s > room or 16 * s > h) do s = s - 1 end
+  if tw * s <= room then
+    gfx.text(x + (w - tw * s) // 2, y + (h - 16 * s) // 2, text, color, s)
+    return
+  end
+  -- two lines: broken at the space nearest the middle, or between two
+  -- wide letters (Japanese breaks anywhere); never inside a word
+  if h >= 36 and #cs >= 2 then
+    local best, best_d
+    local spaced = false
+    for i = 1, #cs do if cs[i] == 32 then spaced = true end end
+    for i = 1, #cs - 1 do
+      -- (at a space where there is one: "もういちど あそぶ" breaks there)
+      local ok = cs[i + 1] == 32 or cs[i] == 32 or (not spaced and cs[i] >= 128 and cs[i + 1] >= 128)
+      if ok then
+        local d = math.abs(span(cs, 1, i) - tw / 2)
+        if not best or d < best_d then best, best_d = i, d end
+      end
+    end
+    if best then
+      local a, b = {}, {}
+      for i = 1, #cs do
+        if i <= best then a[#a + 1] = cs[i] else b[#b + 1] = cs[i] end
+      end
+      while a[#a] == 32 do a[#a] = nil end
+      while b[1] == 32 do table.remove(b, 1) end
+      local wa, wb = span(a), span(b)
+      if #a > 0 and #b > 0 and wa <= room and wb <= room then
+        local top = y + (h - 34) // 2
+        gfx.text(x + (w - wa) // 2, top, utf8.char(table.unpack(a)), color)
+        gfx.text(x + (w - wb) // 2, top + 18, utf8.char(table.unpack(b)), color)
+        return
+      end
+    end
+  end
+  -- it does not fit: as much of it as fits, and ".." (the writer is told)
+  if cramped then cramped(text, tw, w, h) end
+  local keep = {}
+  local used = 16
+  for i = 1, #cs do
+    local cw = cs[i] < 128 and 8 or 16
+    if used + cw > room then break end
+    keep[#keep + 1] = cs[i]
+    used = used + cw
+  end
+  local shown = (#keep > 0 and utf8.char(table.unpack(keep)) or "") .. ".."
+  local sw = span(keep) + 16
+  gfx.text(x + (w - sw) // 2, y + (h - 16) // 2, shown, color)
 end
 
 -- Text in the middle of a box.
@@ -206,9 +455,10 @@ function ui.pad()
   local y = H - h
   local bw = W // 4
   later[#later + 1] = function() gfx.rect(0, y, W, h, 0x202020) end
-  local left = ui.held(4, y + 8, bw - 8, h - 16, "<")
-  local right = ui.held(bw + 4, y + 8, bw - 8, h - 16, ">")
-  local jump = ui.held(2 * bw + 4, y + 8, W - 2 * bw - 8, h - 16, "JUMP", 0x8A3A3A)
+  -- (pictures: what each does is seen at once, in any language)
+  local left = ui.held(4, y + 8, bw - 8, h - 16, ":left")
+  local right = ui.held(bw + 4, y + 8, bw - 8, h - 16, ":right")
+  local jump = ui.held(2 * bw + 4, y + 8, W - 2 * bw - 8, h - 16, ":jump", 0x8A3A3A)
   -- (a keyboard, where there is one, does the same)
   left = left or gfx.key("left")
   right = right or gfx.key("right")

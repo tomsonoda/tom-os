@@ -95,6 +95,33 @@ static UNDER: KCell<Vec<(String, u32)>> = KCell::new(Vec::new());
 static OVERLAP: KCell<Option<String>> = KCell::new(None);
 /// What the last rehearsal drew where nobody can see it.
 static BEYOND: KCell<Option<String>> = KCell::new(None);
+/// The first text that does not fit in its button or box.
+static CRAMPED: KCell<Option<String>> = KCell::new(None);
+/// Boxes a text stuck out of, and in how many frames.
+static STICKING: KCell<Vec<((i32, i32, i32, i32), u32)>> = KCell::new(Vec::new());
+
+/// How a text is made to fit; said with every text found too wide.
+const FIT: &str = "Every text must lie inside its button or box: measure it (ui.width(text, scale): 8 dots a letter, 16 a kana or kanji, times the scale) and use fewer or shorter words, scale 1 instead of 2, or a wider box computed from W. Better still, where a picture says what a button does (moving, turning, jumping, dropping, playing, again, sound, closing), give the button a picture instead of words: ui.button(x, y, w, h, \":left\") (the pictures are listed in ui.icons).";
+
+/// The kit drew a button's (or a label's) text that does not fit: `w`
+/// is how wide the text is at the smallest size, -1 for a picture that
+/// does not exist.
+pub fn rehearsal_cramped(text: &str, need: i32, w: i32, h: i32) {
+    if !rehearsing() {
+        return;
+    }
+    CRAMPED.with(|c| {
+        c.get_or_insert_with(|| if need < 0 {
+            alloc::format!(
+                "the button \"{text}\" asks for a picture that does not exist, so its words are shown instead. The pictures are :left, :right, :up, :down, :turn, :again, :drop, :jump, :fire, :play, :pause, :stop, :ok, :close, :plus, :minus, :sound, :mute, :home, :menu, :back, :next, :star, :heart, :music and :help (a word may follow, \":play Start\")."
+            )
+        } else {
+            alloc::format!(
+                "the text \"{text}\" is {need} dots wide even at the smallest size, but its button (or box) is only {w} x {h}, so it does not fit and is cut short. {FIT}"
+            )
+        });
+    });
+}
 
 /// The rehearsed program draws a world larger than the screen: it has
 /// drawn a shape a whole screen or more beyond an edge (a map, a level, a
@@ -231,6 +258,8 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     UI_DRAWING.with(|u| *u = false);
     UNDER.with(|u| u.clear());
     OVERLAP.with(|o| *o = None);
+    CRAMPED.with(|c| *c = None);
+    STICKING.with(|s| s.clear());
     PRESSED.with(|p| *p = 0);
     BUTTONS.with(|b| *b = 0);
     let result = lua_run(name, code, access, false, 8_000).0;
@@ -240,6 +269,7 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     let painted = PAINTED.with(|p| p.0);
     let small = SMALL.with(|s| s.take());
     let overlap = OVERLAP.with(|o| o.take());
+    let cramped = CRAMPED.with(|c| c.take());
     // (a program that waits for something a rehearsal does not give, or one
     // whose frames are slow on a busy machine, is stopped by the time limit:
     // it did not end by itself)
@@ -261,6 +291,8 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
         Ok(()) if small.is_some() => Err(small.unwrap()),
         // the game (or its score) under its buttons
         Ok(()) if overlap.is_some() => Err(overlap.unwrap()),
+        // a text that sticks out of its button or box
+        Ok(()) if cramped.is_some() => Err(cramped.unwrap()),
         r => r,
     }
 }
@@ -340,6 +372,7 @@ fn overlaps_of_frame(size: (i32, i32)) {
         meet && !holds(a, b) && !holds(b, a)
     };
     let big = (size.0 as i64 * size.1 as i64) / 3;
+    sticking_out(&shapes, big);
     let mut seen: Vec<String> = Vec::new();
     for (i, b) in buttons.iter().enumerate() {
         if b.5 == "modal" {
@@ -372,6 +405,59 @@ fn overlaps_of_frame(size: (i32, i32)) {
                 seen.push(short);
                 count_under(alloc::format!("the buttons \"{}\" and \"{}\" lie partly on each other", b.4, c.4), &b.4);
             }
+        }
+    }
+}
+
+/// The app's own text that sticks out of the box it is written on (a
+/// button of its own: a rectangle with a word on it). The box is the last
+/// one drawn before the text that holds its middle and all of its height;
+/// text that goes on over a box next to it (a row of cells, tiles) is no
+/// matter, nor is a box as large as a third of the screen (a background).
+fn sticking_out(shapes: &[(i32, i32, i32, i32, String)], big: i64) {
+    let is_box = |s: &(i32, i32, i32, i32, String)| s.4 == "a rectangle" || s.4 == "a frame (gfx.box)";
+    for (k, t) in shapes.iter().enumerate() {
+        if !t.4.starts_with("the text") {
+            continue;
+        }
+        let (tx, ty, tw, th) = (t.0, t.1, t.2, t.3);
+        let (mid, row) = (tx + tw / 2, ty + th / 2);
+        let Some(at) = shapes[..k].iter().rposition(|s| is_box(s) && s.0 <= mid && mid < s.0 + s.2 && s.1 <= ty && ty + th <= s.1 + s.3) else {
+            continue;
+        };
+        let b = &shapes[at];
+        if (b.2 as i64) * (b.3 as i64) >= big {
+            continue;
+        }
+        let (left, right) = (tx < b.0 - 2, tx + tw > b.0 + b.2 + 2);
+        if !left && !right {
+            continue;
+        }
+        let next_to = |px: i32| shapes[..k].iter().enumerate().any(|(j, s)| j != at && is_box(s) && s.0 <= px && px < s.0 + s.2 && s.1 <= row && row < s.1 + s.3);
+        if (right && (1..=6).any(|d| next_to(b.0 + b.2 - 1 + d))) || (left && (1..=6).any(|d| next_to(b.0 - d))) {
+            continue;
+        }
+        // (the same box in enough frames: the layout, not a moment)
+        let place = (b.0, b.1, b.2, b.3);
+        let reached = STICKING.with(|s| match s.iter().position(|e| e.0 == place) {
+            Some(i) => {
+                s[i].1 += 1;
+                s[i].1 == UNDER_FRAMES
+            }
+            None if s.len() < 64 => {
+                s.push((place, 1));
+                false
+            }
+            None => false,
+        });
+        if reached {
+            CRAMPED.with(|c| {
+                c.get_or_insert_with(|| alloc::format!(
+                    "{} drawn at x = {tx} is {tw} dots wide, but {} it is written on (at x = {}, y = {}, {} x {}) is only {} wide, so the text sticks out of it{}. {FIT}",
+                    t.4, if b.4 == "a rectangle" { "the rectangle" } else { "the frame" }, b.0, b.1, b.2, b.3, b.2,
+                    match (left, right) { (true, true) => " on both sides", (true, false) => " on the left", _ => " on the right" }
+                ));
+            });
         }
     }
 }

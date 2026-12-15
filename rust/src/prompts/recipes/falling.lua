@@ -1,6 +1,10 @@
 -- A falling-block puzzle: pieces of four squares fall into a well; a
 -- full row is cleared. Buttons move, turn and drop. The well is a table
 -- of rows, each a table of colours (0: empty).
+-- It teaches itself while it is played: the buttons show pictures of
+-- what they do, a button not yet tried glows until it is pressed once,
+-- a shadow shows where the piece will land, and the first pieces fall
+-- slowly. The music is its own (never another game's).
 local W, H = gfx.mode("Blocks")
 local COLS, ROWS = 10, 20
 local PAD = 110
@@ -14,6 +18,15 @@ local SHAPES = {
 }
 local COLORS = { 0x40E0E0, 0xE0E040, 0xA040E0, 0x4060E0, 0xE09030, 0x40E040, 0xE04040 }
 local well, piece, timer, score, lines, over
+-- the buttons the player has tried (kept from one game to the next)
+local tried = {}
+local frame = 0
+-- (written for this app: A minor, steady, 16 beats in every part)
+local THEME = { bpm = 132, parts = {
+  { wave = "square", volume = 0.13, notes = "A4:0.5 C5:0.5 E5:1 D5:0.5 C5:0.5 D5:1 E5:0.5 G5:0.5 F5:1 E5:1 D5:0.5 E5:0.5 C5:1 A4:1 B4:0.5 C5:0.5 D5:1 G4:1 A4:3" },
+  { wave = "triangle", volume = 0.28, notes = "A2:1 E3:1 A2:1 E3:1 F2:1 C3:1 F2:1 C3:1 D3:1 A2:1 D3:1 A2:1 E2:1 B2:1 A2:2" },
+  { wave = "noise", volume = 0.05, notes = "x:1 R:0.5 x:0.5 x:1 R:0.5 x:0.5 x:1 R:0.5 x:0.5 x:1 R:0.5 x:0.5 x:1 R:0.5 x:0.5 x:1 R:0.5 x:0.5 x:1 R:0.5 x:0.5 x:1 R:0.5 x:0.5" },
+} }
 
 local function cells(p)
   local out = {}
@@ -37,7 +50,7 @@ local function new_piece()
   piece = { cells = c, x = COLS // 2 - 1, y = 0, color = COLORS[k], size = k == 1 and 4 or k == 2 and 0 or 3 }
   if not fits(piece) then
     over = true
-    sound.melody("E4:150 C4:150 A3:300")
+    music.jingle(music.samples.lose)
   end
 end
 
@@ -66,7 +79,7 @@ local function land()
   for _, c in ipairs(cells(piece)) do
     if c[2] < 0 then -- it stopped sticking out of the top: the well is full
       over = true
-      sound.melody("E4:150 C4:150 A3:300")
+      music.jingle(music.samples.lose)
       return
     end
     well[c[2] + 1][c[1] + 1] = piece.color
@@ -88,20 +101,38 @@ local function land()
   if cleared > 0 then
     lines = lines + cleared
     score = score + ({ 100, 300, 500, 800 })[cleared]
-    sound.tone(880, 80)
+    if cleared >= 4 then music.jingle(music.samples.levelup) else music.sfx.coin() end
   else
     sound.tone(200, 30)
   end
   new_piece()
 end
 
+-- Where the piece would land: its shadow, so the player sees what a
+-- drop will do before trying it.
+local function landing()
+  local p = { cells = piece.cells, x = piece.x, y = piece.y }
+  while true do
+    local q = { cells = p.cells, x = p.x, y = p.y + 1 }
+    if not fits(q) then return p end
+    p = q
+  end
+end
+
 reset()
 while true do
+  frame = frame + 1
+  music.loop(THEME)
   local y, bw = H - PAD + 10, W // 4
-  local left = ui.button(4, y, bw - 8, PAD - 20, "<")
-  local turn = ui.button(bw + 4, y, bw - 8, PAD - 20, "TURN")
-  local drop = ui.button(2 * bw + 4, y, bw - 8, PAD - 20, "DROP", 0x8A3A3A)
-  local right = ui.button(3 * bw + 4, y, bw - 8, PAD - 20, ">")
+  -- (pictures, not words: they say what each does, in any language)
+  local names = { "left", "turn", "drop", "right" }
+  local left = ui.button(4, y, bw - 8, PAD - 20, ":left")
+  local turn = ui.button(bw + 4, y, bw - 8, PAD - 20, ":turn")
+  local drop = ui.button(2 * bw + 4, y, bw - 8, PAD - 20, ":drop", 0x8A3A3A)
+  local right = ui.button(3 * bw + 4, y, bw - 8, PAD - 20, ":right")
+  for i, pressed in ipairs({ left, turn, drop, right }) do
+    if pressed then tried[names[i]] = true end
+  end
   if not over then
     if left then try(-1, 0) end
     if right then try(1, 0) end
@@ -111,7 +142,9 @@ while true do
       land()
     else
       timer = timer + 1
-      if timer >= math.max(8, 40 - lines * 2) then -- faster with every row cleared
+      -- (slow at first, while the buttons are learnt; faster with every
+      -- row cleared)
+      if timer >= math.max(8, (tried.drop and 40 or 60) - lines * 2) then
         timer = 0
         if not try(0, 1) then land() end
       end
@@ -126,8 +159,20 @@ while true do
     end
   end
   if not over then
+    for _, c in ipairs(cells(landing())) do
+      if c[2] >= 0 then gfx.box(OX + c[1] * S, OY + c[2] * S, S - 1, S - 1, 0x606070) end
+    end
     for _, c in ipairs(cells(piece)) do
       if c[2] >= 0 then gfx.rect(OX + c[1] * S, OY + c[2] * S, S - 1, S - 1, piece.color) end
+    end
+    -- a button not tried yet glows, so that the player tries it
+    if frame % 40 < 20 then
+      for i, name in ipairs(names) do
+        if not tried[name] then
+          gfx.box((i - 1) * bw + 1, y - 3, bw - 2, PAD - 14, 0xFFD040)
+          gfx.box((i - 1) * bw + 2, y - 2, bw - 4, PAD - 16, 0xFFD040)
+        end
+      end
     end
   end
   gfx.text(8, 8, "SCORE " .. score .. "   LINES " .. lines, 0xFFFFFF)

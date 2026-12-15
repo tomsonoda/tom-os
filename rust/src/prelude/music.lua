@@ -141,7 +141,8 @@ end
 music.sfx = {}
 -- (a tone after `delay` ms)
 local function later(hz, ms, wave, v, delay) sound.tone(hz, ms, { wave = wave, volume = v, delay = delay }) end
-function music.sfx.coin() later(988, 60, "square", 0.3, 0) later(1319, 120, "square", 0.3, 60) end
+-- (a bright rise of three notes, D6 G6 D7, made for tom-os)
+function music.sfx.coin() later(1175, 45, "square", 0.28, 0) later(1568, 45, "square", 0.28, 45) later(2349, 100, "triangle", 0.3, 90) end
 function music.sfx.jump() for i = 0, 5 do later(300 + i * 80, 25, "square", 0.25, i * 20) end end
 function music.sfx.hit() later(120, 120, "noise", 0.5, 0) end
 function music.sfx.explode() later(80, 400, "noise", 0.6, 0) end

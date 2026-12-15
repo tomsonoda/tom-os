@@ -819,6 +819,13 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
             run::rehearsal_target(int(lua, a, 0)?, int(lua, a, 1)?, opt_int(lua, a, 2, 0)?, opt_int(lua, a, 3, 0)?, &text, &kind);
             Ok(vec![])
         })?;
+        // (a text that does not fit in its button or box, or a picture
+        // that does not exist: width -1)
+        lua.register("gfx.__cramped", |lua, a| {
+            let text = String::from_utf8_lossy(&display(lua, a.get(0))).chars().take(40).collect::<String>();
+            run::rehearsal_cramped(&text, int(lua, a, 1)?, int(lua, a, 2)?, int(lua, a, 3)?);
+            Ok(vec![])
+        })?;
         // (and when it draws its own parts, which are not the app's)
         lua.register("gfx.__ui", |_, a| {
             run::rehearsal_ui(a.first().is_some_and(|v| v.truthy()));

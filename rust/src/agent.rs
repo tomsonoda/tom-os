@@ -1805,7 +1805,7 @@ fn inspected(q: &Quality, path: &[u8]) -> Option<String> {
         // (a program without graphics is not tried: it may wait for input)
         None if frames == 0 => {}
         None => note(&format!(
-            "  [inspection] passed: tried for {frames} frames with {presses} taps on its {buttons} buttons and elsewhere: no error, the screen drawn, nothing under the buttons, no text cut off, buttons big enough, {sounds} sounds{edge}{read}"
+            "  [inspection] passed: tried for {frames} frames with {presses} taps on its {buttons} buttons and elsewhere: no error, the screen drawn, nothing under the buttons, no text cut off or out of its button, buttons big enough, no borrowed melody, {sounds} sounds{edge}{read}"
         )),
         Some(e) => {
             kprint!("{}  [inspection] NOT passed: {e}\n{}", ui::ERROR, ui::END);

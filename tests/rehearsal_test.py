@@ -100,6 +100,14 @@ def main():
              lambda: tried("nopart", "does not work yet", "line 8 uses gfx.wait, which does not exist", "gfx has: box, circle"))
         step("a function nothing calls is found by reading",
              lambda: tried("unused", "does not work yet", "line 4 makes the function launch_ball, but nothing ever calls it"))
+        step("music that is the melody of a known song (Tetris's) is found by reading, in any key",
+             lambda: tried("song", "does not work yet", "line 5: the notes of this music are the melody of Korobeiniki", "Compose a new melody"))
+        step("words wider than their button are sent back",
+             lambda: tried("longlabel", "does not work yet", 'the text "INCREASEBYONE" is 104 dots wide', "ui.icons"))
+        step("words that stick out of a box of the app's own are sent back",
+             lambda: tried("ownbutton", "does not work yet", 'is 128 dots wide, but the rectangle it is written on', "sticks out of it on both sides"))
+        step("pictures in buttons of any size, and words on two lines, pass",
+             lambda: tried("icons", FINE))
         def silent():
             tried("loud", FINE)
             vm.command("/lua print(sound.playing())", "false", PROMPT)

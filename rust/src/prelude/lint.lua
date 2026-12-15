@@ -78,6 +78,104 @@ local function tokens(src)
   return out
 end
 
+-- Melodies an app must not copy: music that belongs to somebody else, or
+-- that everyone knows as another game's (the folk song of Tetris is
+-- free, but it says "Tetris", not this app). Each is the order of its
+-- notes, as MIDI numbers, a note held or repeated counted once: they are
+-- compared by the steps between notes, so a melody moved to another key,
+-- or played in another rhythm, is found too.
+local KNOWN = {
+  { "Korobeiniki, the music known from Tetris",
+    { 76, 71, 72, 74, 72, 71, 69, 72, 76, 74, 72, 71, 72, 74, 76, 72, 69 } },
+  { "the second half of Korobeiniki, the music known from Tetris",
+    { 74, 77, 81, 79, 77, 76, 72, 76, 74, 72, 71, 72, 74, 76, 72, 69 } },
+  { "the theme of Super Mario Bros. (Nintendo)",
+    { 72, 67, 64, 69, 71, 70, 69, 67, 76, 79, 81, 77, 79, 76, 72, 74, 71 } },
+  { "the underground music of Super Mario Bros. (Nintendo)",
+    { 60, 72, 57, 69, 58, 70, 53, 65, 50, 62, 51, 63 } },
+  { "the music of The Legend of Zelda when a secret is found (Nintendo)",
+    { 79, 78, 75, 69, 68, 76, 80, 84 } },
+  { "the start music of Pac-Man (Bandai Namco)",
+    { 71, 83, 78, 75, 83, 78, 75, 72, 84, 79, 76, 84, 79, 76 } },
+}
+-- (how many steps in a row must be the same: fewer for a short one)
+local LEAST = 9
+local STEP = { C = 0, D = 2, E = 4, F = 5, G = 7, A = 9, B = 11 }
+
+-- The notes the program writes, in order: from every text that holds
+-- note names (a song's "E5:1 B4:0.5", or {"E5", "B4"}), the highest of
+-- a chord, rests and drums left out; a held or repeated note once. Each
+-- text is a run of its own (a melody, a bass), and the line it is on.
+local function note_runs(t)
+  local runs = {}
+  for i = 1, #t do
+    if t[i][1] == "str" then
+      local run = {}
+      for tok in t[i][2]:gmatch("%S+") do
+        local top
+        -- (NAME:BEATS: the name, a chord's names joined by +)
+        for name in (tok:match("^[^:]+") or ""):gmatch("[^+]+") do
+          local l, s, o = name:match("^([A-G])([#b]?)(%-?%d)$")
+          if l then
+            local n = (tonumber(o) + 1) * 12 + STEP[l] + (s == "#" and 1 or s == "b" and -1 or 0)
+            if not top or n > top then top = n end
+          end
+        end
+        if top and run[#run] ~= top then run[#run + 1] = top end
+      end
+      if #run > 0 then runs[#runs + 1] = { notes = run, line = t[i][3] } end
+    end
+  end
+  -- (a melody written one note to a text, {"E5", "B4", ...}: the texts
+  -- of a list are one run)
+  local joined, out = nil, {}
+  for _, r in ipairs(runs) do
+    if #r.notes == 1 and joined and r.line - joined.last <= 1 then
+      if joined.notes[#joined.notes] ~= r.notes[1] then joined.notes[#joined.notes + 1] = r.notes[1] end
+      joined.last = r.line
+    else
+      joined = { notes = { table.unpack(r.notes) }, line = r.line, last = r.line }
+      out[#out + 1] = joined
+    end
+  end
+  return out
+end
+
+local function steps(notes)
+  local s = {}
+  for i = 2, #notes do s[#s + 1] = notes[i] - notes[i - 1] end
+  return s
+end
+
+-- Whether `want` (steps) appears, `n` of them in a row, inside `have`.
+local function holds(have, want, n)
+  for a = 1, #want - n + 1 do
+    for b = 1, #have - n + 1 do
+      local same = true
+      for k = 0, n - 1 do
+        if have[b + k] ~= want[a + k] then same = false break end
+      end
+      if same then return true end
+    end
+  end
+  return false
+end
+
+local function borrowed(t)
+  for _, run in ipairs(note_runs(t)) do
+    local have = steps(run.notes)
+    for _, known in ipairs(KNOWN) do
+      local want = steps(known[2])
+      local n = math.min(LEAST, #want)
+      if #have >= n and holds(have, want, n) then
+        return ("line %d: the notes of this music are the melody of %s. An app of tom-os never copies music that belongs to somebody else or that everyone knows as another game's, even when it was asked for. Compose a new melody of your own in the same mood instead: other notes, other phrases, your own rhythm (the songs of music.samples show the way).")
+          :format(run.line, known[1])
+      end
+    end
+  end
+  return nil
+end
+
 function lint(src, env)
   local t = tokens(src)
   local function is(i, kind, text)
@@ -269,7 +367,10 @@ function lint(src, env)
         :format(t[i][3], name, name)
     end
   end
-  -- 7. nothing that could be a program
+  -- 7. music that is somebody else's: a melody of a known song or game
+  local found = borrowed(t)
+  if found then return found end
+  -- 8. nothing that could be a program
   local calls = 0
   for i = 1, #t do
     if is(i, "op", "(") then calls = calls + 1 end
