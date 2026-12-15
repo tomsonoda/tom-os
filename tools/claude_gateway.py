@@ -24,7 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import anthropic
 
 DEFAULT_MODEL = "claude-opus-5-5"
-MAX_TOKENS = 16000
+# (thinking counts too: a whole game after minutes of thinking needs room)
+MAX_TOKENS = 64000
 
 client = None
 args = None
@@ -116,9 +117,10 @@ def from_claude(response):
     message = {"role": "assistant", "content": text or None}
     if calls:
         message["tool_calls"] = calls
+    # ("length": tom-os then asks for the work in smaller parts)
+    finish = "length" if response.stop_reason == "max_tokens" else "tool_calls" if calls else "stop"
     return {"id": response.id, "object": "chat.completion", "model": response.model,
-            "choices": [{"index": 0, "message": message,
-                         "finish_reason": "tool_calls" if calls else "stop"}]}
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}]}
 
 
 def stalled(e):

@@ -197,6 +197,13 @@ def reply_for(req):
             len(raw), len(msgs), sum(m["role"] == "user" for m in msgs), whole, "an earlier version of this file" in raw,
             "the file as it was then" in raw, "(cut short)" in raw, "Earlier steps of this work were taken out" in raw)}, False
 
+    if user_text.startswith("(Your answer was cut off") and "smaller parts" in user_text:
+        return {"role": "assistant", "content": "in parts now"}, False
+    if user_text == "too long":
+        # tests/edit_test.py: an answer cut off before any call (a long
+        # think through the gateway) is asked for again, in parts
+        return {"role": "assistant", "content": "thinking about the whole game...", "_finish": "length"}, False
+
     if user_text.startswith("cut"):
         # tests/edit_test.py: an answer that is cut off in the middle of a file
         if user_text == "cut other":

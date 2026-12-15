@@ -81,6 +81,9 @@ def main():
             with vm.lock:
                 assert "not done" not in vm.raw.decode("utf-8", "replace").split("cut other")[-1]
         step("another call that was cut off does nothing", cut_other)
+        step("an answer cut off before it called anything is asked for again, in parts", lambda: (
+            vm.command("/clear", PROMPT),
+            vm.command("too long", "the answer was cut off", "in parts now", PROMPT, timeout=60)))
 
         def append():
             vm.command("edit apps/ed/none.lua|a|b", "no such file", PROMPT)

@@ -21,7 +21,7 @@ use crate::rt::lossy;
 
 pub const HOST: &str = "api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
-const MAX_TOKENS: u32 = 32000;
+const MAX_TOKENS: u32 = 64000;
 
 /// Appends `s` as a JSON string, made valid UTF-8 first (the API requires
 /// it; what an app printed may not be).

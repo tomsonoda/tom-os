@@ -554,9 +554,10 @@ fn llm_call(conv: &mut Vec<Message>) -> Result<bool, String> {
     if direct() {
         let body = claude::request(&model(), "medium", system_prompt().as_bytes(), conv, Some(TOOLS_JSON));
         let reply = claude::call(&api_key(), &body, 600_000)?;
-        conv.push(reply);
         // (a reply cut off at Claude's limit says so in its text, and calls nothing)
-        return Ok(false);
+        let cut = reply.content.as_deref().is_some_and(|c| c.ends_with(b"[The reply was cut off at the output limit.]"));
+        conv.push(reply);
+        return Ok(cut);
     }
     let (reply, cut) = ask(conv, true)?;
     conv.push(reply);
@@ -1612,6 +1613,13 @@ fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
                 console(b"\n");
                 console(ui::END.as_bytes());
             }
+            if cut && reply.calls.is_empty() {
+                // (nothing of it was done: asked again, in parts)
+                conv.push(Message { role: "user", content: Some(CUT_NOTHING.as_bytes().to_vec()), calls: Vec::new(), tool_call_id: None, raw: None });
+                p.step += 1;
+                keep_work(conv, &p);
+                continue;
+            }
             if !reply.calls.is_empty() {
                 let at = conv.len() - 1;
                 for k in 0..conv[at].calls.len() {
@@ -1805,6 +1813,10 @@ fn inspected(q: &Quality, path: &[u8]) -> Option<String> {
     }
     failed
 }
+
+const CUT_NOTHING: &str = "(Your answer was cut off: it was longer than one answer can be, and nothing of it was done. \
+    Go on with the work in smaller parts: write a long program with write_file holding its first part (some 250 lines), \
+    then append_file for each next part, and think less before each.)";
 
 const STEPS_LEFT: &str = "\n\n(Only 4 more steps are left for this request; after them the work stops, unfinished. \
     Spend them on what matters most: correct the mistake that was found with edit_file and call launch_app, \
