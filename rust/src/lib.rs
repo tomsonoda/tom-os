@@ -18,6 +18,7 @@ mod apps;
 mod console;
 mod dhcp;
 mod fs;
+mod games;
 mod gfx;
 mod home;
 mod http;

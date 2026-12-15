@@ -86,6 +86,13 @@ def main():
             vm.expect("[inspection] passed", 60),
             vm.expect(" sounds", 5),
             vm.expect(PROMPT, 60)))
+        step("a game the request names is told of by its kind (to make an original one of that kind)", lambda: (
+            vm.command("/clear", PROMPT),
+            vm.send("plan a game like クロノトリガー\n"),
+            vm.expect("[reference: the kind of game named]", 60),
+            vm.expect("RPG on a 2D map", 10),
+            vm.expect("told of the named game by its kind: True", 60),
+            vm.expect(PROMPT, 180)))
         def resumed():
             vm.command("/clear", PROMPT)
             vm.command("/work", "no work is kept", PROMPT)

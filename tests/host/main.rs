@@ -3,6 +3,8 @@
 //! it is built on: `make test-host`.
 #![allow(dead_code)]
 extern crate alloc;
+#[path = "../../rust/src/games.rs"]
+mod games;
 #[path = "../../rust/src/dhcp.rs"]
 mod dhcp;
 #[path = "../../rust/src/snapshot.rs"]

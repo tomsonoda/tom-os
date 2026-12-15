@@ -86,6 +86,11 @@ def reply_for(req):
     # program it wrote read once more: tests/planning_test.py)
     if "Do not write the program yet, and call no tool." in user_text:
         if user_text.startswith("plan ") and "as a game designer would" in user_text:
+            if "Games the request names" in user_text:
+                # tests/planning_test.py: a game the request names is told
+                # of by its kind, and as one not to copy
+                told = "「クロノ・トリガー」 (PlayStation): RPG on a 2D map" in user_text and "Make an original game of that kind" in user_text
+                return {"role": "assistant", "content": "Type: game\nKind: 2D, a map seen from above.\nIdea: told of the named game by its kind: %s." % told}, True
             if user_text.startswith("plan broken") or user_text.startswith("plan silent"):
                 return {"role": "assistant", "content": "Type: game\nKind: 2D, nothing needs depth.\nIdea: a ball to catch.\nMusic and sound: the title song."}, True
             if "flight" in user_text:

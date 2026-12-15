@@ -1028,17 +1028,24 @@ const RECIPES: [(&str, &str); 31] = [
 const RECIPE_INDEX: &str = include_str!("prompts/recipes/index.txt");
 const RECIPE_HEAD: &str = "\n\nAn app of this kind that works on this machine, to start from: keep what fits, and change and add what the request needs.\n```lua\n";
 
-/// The recipe for a request, if its words name a kind there is one for.
-fn recipe(request: &[u8]) -> Option<&'static str> {
+/// The name of the recipe for a request, if its words name a kind there
+/// is one for.
+fn recipe_name(request: &[u8]) -> Option<&'static str> {
     let request = String::from_utf8_lossy(request).to_lowercase();
     for line in RECIPE_INDEX.lines() {
         let Some((name, words)) = line.split_once(':') else { continue };
         // (in a phrase of several words, _ stands for the space)
         if words.split_whitespace().any(|w| request.contains(&w.replace('_', " "))) {
-            return RECIPES.iter().find(|r| r.0 == name).map(|r| r.1);
+            return RECIPES.iter().find(|r| r.0 == name).map(|r| r.0);
         }
     }
     None
+}
+
+/// The recipe for a request, if its words name a kind there is one for.
+fn recipe(request: &[u8]) -> Option<&'static str> {
+    let name = recipe_name(request)?;
+    RECIPES.iter().find(|r| r.0 == name).map(|r| r.1)
 }
 
 /// Runs a tool. `cut`: the answer was cut off in this call.
@@ -1470,7 +1477,19 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
     let first = conv.iter().all(|m| m.role != "user");
     if first {
         // (with the first request only: later ones change what is there)
-        if let Some(recipe) = recipe(user_text).filter(|_| wm::active()) {
+        // a game the request names: what kind it is, for the design; and
+        // the app to start from that its kind has
+        let named = crate::games::named(user_text, recipe_name(user_text));
+        let recipe = recipe(user_text).or_else(|| {
+            let name = named.as_ref().and_then(|n| n.1)?;
+            RECIPES.iter().find(|r| r.0 == name).map(|r| r.1)
+        });
+        if let Some((games, _)) = &named {
+            note(&format!("  [reference: the kind of game named]\n{games}"));
+            asked.extend_from_slice(crate::games::HEAD.as_bytes());
+            asked.extend_from_slice(games.as_bytes());
+        }
+        if let Some(recipe) = recipe.filter(|_| wm::active()) {
             recipe_given = true;
             asked.extend_from_slice(RECIPE_HEAD.as_bytes());
             asked.extend_from_slice(recipe.as_bytes());
