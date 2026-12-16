@@ -63,6 +63,13 @@ def main():
              lambda: tried("deadpad", "does not work yet", 'a finger held on each of the buttons ":left", ":right" and ":jump" (ui.held)',
                            "changed nothing", "None of its buttons answers"))
         step("the same game, whose player runs and jumps with the pad, passes", lambda: tried("livepad", FINE))
+        step("a level with a pipe higher than a jump is sent back",
+             lambda: tried("tallpipe", "does not work yet", "a wall the player cannot get over", "x=300", "stands 120 dots", "rises only about 76"))
+        step("one whose pipe a jump clears passes", lambda: tried("lowpipe", FINE))
+        step("a game written on the phone, whose characters float above the ground, is sent back",
+             lambda: tried("floating", "does not work yet", "the player's picture is 8 x 10 dots, but its box", "floats 14 dots above", "art.on("))
+        step("drawn on their boxes, its last pipe is still higher than a jump, and is sent back",
+             lambda: tried("lastpipe", "does not work yet", "a wall the player cannot get over", "x=1500", "stands 80 dots"))
         def recipes():
             # (the apps a model starts from are held to the same checks)
             here = os.path.join(ROOT, "rust", "src", "prompts", "recipes")

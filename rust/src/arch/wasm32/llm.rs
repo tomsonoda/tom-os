@@ -9,6 +9,11 @@ use alloc::vec::Vec;
 use super::js;
 use crate::{console, cpu, http, sched};
 
+/// Whether requests are answered by a model on this machine itself.
+pub fn here() -> bool {
+    false
+}
+
 /// True if `post` can be used even without a network card.
 pub fn available() -> bool {
     true

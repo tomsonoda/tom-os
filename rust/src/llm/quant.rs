@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 /// Adds `from` to `to` in 16 bits each (what is beyond their range becomes
 /// the largest they hold, not infinity).
-pub fn push_halves(to: &mut Vec<u16>, from: &[f32]) {
+pub fn push_halves(to: &mut impl Extend<u16>, from: &[f32]) {
     const MOST: f32 = 65504.0;
     to.extend(from.iter().map(|&f| f32_to_f16(f.clamp(-MOST, MOST))));
 }

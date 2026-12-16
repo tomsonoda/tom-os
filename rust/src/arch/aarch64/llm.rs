@@ -21,7 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{boot, smp, ufs};
-use crate::llm::qwen4::{Model, Pool, Saved};
+use crate::llm::qwen4::{Mark, Model, Pool, Saved};
 use crate::llm::draft::Writer;
 use crate::llm::experts::Cache;
 use crate::llm::sample::{Sampler, Sampling};
@@ -77,8 +77,17 @@ const HEAD: usize = 16 << 20;
 const IM_END: u32 = 248046;
 /// tokens fed at once while reading a prompt
 const CHUNK: usize = 256;
+/// The longest a part of the work may take (a piece of the prompt, a
+/// token or a few written) before the model is given up on: in the same
+/// machine it can be seen working, so an answer that goes on is not cut
+/// off however long it is (30 minutes in all cut off a long program).
+const QUIET_MS: u64 = 300_000;
 /// the longest answer
-const MOST_TOKENS: usize = 4096;
+const MOST_TOKENS: usize = 16384;
+/// the longest conversation, where the memory allows (about 840 MiB of
+/// it, outside the heap; 102400 tokens, 2.7 GB, left the experts five
+/// eighths of the heap and tom-os fell while an app was written)
+const CONTEXT: usize = 32_768;
 
 struct Cores;
 
@@ -106,6 +115,10 @@ struct Engine {
     key: u64,
     /// whether the kept state has been looked at since the start
     looked: bool,
+    /// the start of the last message of the last prompt, and the state
+    /// there: a prompt that goes on from there but not from all that was
+    /// seen after it is read from there, not from the system message
+    mark: Option<(Vec<u32>, Mark)>,
 }
 
 const KEPT: &[u8; 8] = kept::MAGIC;
@@ -270,11 +283,32 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
     let mut model = Model::with(&h, &place)?;
     // experts of which there is a finer copy (the kept state depends on them)
     let mut fine = 0u64;
+    // how long a conversation may be: as long as the memory of its text
+    // fits (in the heap where the whole model is in memory; otherwise in
+    // the spare memory, taken before the experts get the rest)
+    let mut limit = (boot::heap().1 / 16 * 5 / model.token_bytes().max(1)).min(CONTEXT) / 256 * 256;
+    let mut placed = false;
     if !whole {
         let mut memory: Vec<(usize, usize)> = free.iter().map(|f| (f.0, f.1 - f.0)).collect();
-        // and three eighths of the heap, which is far larger than the rest
-        // of the system needs (half was too much: a long conversation's
-        // memory of its text did not fit beside it)
+        // the memory of a conversation: CONTEXT tokens, but never more
+        // than half the spare memory left (the experts need the rest)
+        let left: usize = memory.iter().map(|m| m.1).sum();
+        let mut tokens = CONTEXT;
+        while tokens > 4096 && model.room_bytes(tokens) > left / 2 {
+            tokens -= 4096;
+        }
+        let need = model.room_bytes(tokens);
+        if let Some(m) = memory.iter_mut().filter(|m| m.1 >= need + 4096).min_by_key(|m| m.1) {
+            // SAFETY: spare memory that nothing else has been given, taken
+            // off the front of its piece
+            unsafe { model.room_in(tokens, m.0, need) };
+            let used = (need + 4096).next_multiple_of(4096);
+            *m = (m.0 + used, m.1 - used);
+            (limit, placed) = (tokens, true);
+        }
+        // and three eighths of the heap (five eighths were too much: the
+        // agent, the app being tried and the scratch of reading a long
+        // text did not fit beside them)
         let mut more: Vec<u8> = Vec::new();
         let half = boot::heap().1 / 8 * 3;
         if more.try_reserve_exact(half).is_ok() {
@@ -302,11 +336,11 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
         kprint!("\r\x1b[2Kexperts are read when needed; {} of {} fit in memory\n", cache.places(), model.cfg.n_layer * model.cfg.n_expert);
         model.experts = Some(alloc::boxed::Box::new(cache));
     }
-    // the memory of a conversation, taken now in one piece: five
-    // sixteenths of the heap (the experts above have three eighths)
-    let limit = boot::heap().1 / 16 * 5 / model.token_bytes().max(1) / 256 * 256;
-    model.room(limit);
-    kprint!("\r\x1b[2Ka conversation may be {limit} tokens long\n");
+    // (in the heap: taken now in one piece)
+    if !placed {
+        model.room(limit);
+    }
+    kprint!("\r\x1b[2Ka conversation may be {limit} tokens long ({} MiB)\n", model.room_bytes(limit) >> 20);
     let tok = Tokenizer::new(&h).map_err(String::from)?;
     let (table, row_bytes, _) = model.ple_table.ok_or("the model has no n-gram table")?;
     let cores = smp::start() + 1;
@@ -314,7 +348,7 @@ fn load(wait: &dyn Fn()) -> Result<Engine, String> {
     kprint!("\r\x1b[2Kthe model is ready ({cores} cores)\n");
     let kept_at = kept_at(&h);
     let key = kept::key(&h, model.cfg.n_expert, fine);
-    Ok(Engine { disk, model, tok, ple: (table, row_bytes), seen: Vec::new(), saved: None, kept_at, key, looked: false, limit })
+    Ok(Engine { disk, model, tok, ple: (table, row_bytes), seen: Vec::new(), saved: None, kept_at, key, looked: false, limit, mark: None })
 }
 
 /// Where the state after the system message is kept: behind the file
@@ -412,7 +446,7 @@ pub fn last() -> String {
 const DEFAULT: Sampling = Sampling::GREEDY;
 
 /// Should this request be answered here?
-fn here() -> bool {
+pub fn here() -> bool {
     // (with no network and nothing chosen, the model here is the one there is)
     agent::setting("llm") == b"phone" || (!net::up() && available() && crate::shell::llm_unchosen())
 }
@@ -573,6 +607,9 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
         return Err(format!("this conversation has become too long for the memory of this phone ({} tokens of {}): /clear starts a new one", ids.len(), e.limit));
     }
     let start = cpu::time_ms();
+    // (what the caller would wait for in all is how long it may wait for
+    // each part here)
+    let quiet = timeout_ms.min(QUIET_MS);
     let (disk, (table, row_bytes)) = (&e.disk, e.ple);
     let trouble = core::cell::RefCell::new(None);
     let mut row = |r: u64, out: &mut [u8]| {
@@ -589,6 +626,13 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
         if let Some((p, _)) = &e.saved {
             kprint!("\r\x1b[2K(the first {} tokens were read before: {} ms)\n", p.len(), cpu::time_ms() - t);
         }
+    }
+    let marked = |e: &Engine| e.mark.as_ref().is_some_and(|(p, _)| ids.starts_with(p) && e.seen.starts_with(p) && e.saved.as_ref().is_none_or(|s| p.len() > s.0.len()));
+    if !e.seen.is_empty() && !ids.starts_with(&e.seen) && marked(e) {
+        let (p, m) = e.mark.as_ref().unwrap();
+        e.model.back_to(m);
+        e.seen.truncate(p.len());
+        kprint!("\r\x1b[2K(went back to token {} of the conversation, not to its beginning)\n", p.len());
     }
     if e.seen.is_empty() || !ids.starts_with(&e.seen) {
         match &e.saved {
@@ -607,6 +651,8 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
     // (the first turn that is not a system message: the template puts the
     // tools in a system message of their own before the request's)
     let system_end = kept::system_end(&ids);
+    // (and the start of its last message, to come back to)
+    let mark_at = kept::last_message(&ids).filter(|&m| m > e.seen.len() && system_end.is_some_and(|s| m > s));
     let new = ids.len() - e.seen.len();
     if new > 64 {
         kprint!("\r\x1b[2Kreading {new} tokens ...\n");
@@ -617,11 +663,24 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
         if let Some(s) = system_end.filter(|&s| e.saved.is_none() && at < s && s < end) {
             end = s;
         }
+        if let Some(m) = mark_at.filter(|&m| at < m && m < end) {
+            end = m;
+        }
         let last = end == ids.len();
         READ.store(((at as u64) << 32) | ids.len() as u64, Ordering::Relaxed);
+        let began = cpu::time_ms();
         smp::on_fast_while(|| e.model.feed(&ids[at..end], &mut row, last, &pool), wait)?;
+        if cpu::time_ms() - began > quiet {
+            e.model.reset();
+            e.seen.clear();
+            return Err(format!("the model stopped making progress (nothing read for {} s)", quiet / 1000));
+        }
         e.seen.extend_from_slice(&ids[at..end]);
         at = end;
+        if Some(at) == mark_at {
+            let old = e.mark.take().map(|m| m.1);
+            e.mark = Some((e.seen.clone(), e.model.mark(old)));
+        }
         if e.saved.is_none() && Some(at) == system_end {
             e.saved = Some((e.seen.clone(), e.model.save()));
             if let Err(m) = keep(e) {
@@ -677,6 +736,7 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
         let room = most - out.len();
         let (model, seen) = (&mut e.model, &mut e.seen);
         WRITTEN.store(out.len() as u64 + 1, Ordering::Relaxed);
+        let began = cpu::time_ms();
         next = smp::on_fast_while(|| {
             if guessing {
                 writer.step(model, &mut sampler, seen, &mut out, next, room, &stop, &mut row, &pool)
@@ -696,8 +756,8 @@ fn answer(e: &mut Engine, request: &[u8], timeout_ms: u64, wait: &dyn Fn()) -> R
         if console::break_pending() {
             return Err(String::from("interrupted"));
         }
-        if cpu::time_ms() - start > timeout_ms {
-            return Err(String::from("the model did not finish in time"));
+        if cpu::time_ms() - began > quiet {
+            return Err(format!("the model stopped making progress (no token for {} s)", quiet / 1000));
         }
     }
     let gen_ms = (cpu::time_ms() - t0).max(1);

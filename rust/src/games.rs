@@ -21,14 +21,14 @@ const PATTERNS: [(&str, &str, &str); 32] = [
     ("A3", "brawler with depth (belt scroll)", "brawler"),
     ("A4", "top-down action", "topdown"),
     ("A5", "one-on-one fight", "fighter"),
-    ("A6", "3D action seen from behind", "world3d"),
+    ("A6", "3D action seen from behind", "action3d"),
     ("B1", "table game (board, cards, mahjong)", "board"),
     ("B2", "machine or quiz (slot, pachinko, quiz, mini puzzles)", "slot"),
     ("BK", "block breaker", "breakout"),
     ("D1", "racing or flying into the screen", "racing"),
     ("D2", "first-person dungeon", "dungeon"),
     ("F1", "first-person 3D action", "world3d"),
-    ("F2", "third-person shooter", "world3d"),
+    ("F2", "third-person shooter", "action3d"),
     ("G1", "strategy on a map", "tactics"),
     ("G2", "simulation by menus", "shop"),
     ("L1", "life and sandbox (live, build, farm, collect)", "topdown"),
@@ -388,7 +388,7 @@ mod tests {
     fn a_series_named() {
         let (said, recipe) = named_("ゼルダみたいなゲームがほしい").unwrap();
         assert!(said.lines().count() >= 2 && said.contains("ゼルダの伝説"), "{said}");
-        assert!(recipe == Some("topdown") || recipe == Some("world3d"), "{recipe:?}");
+        assert!(recipe == Some("topdown") || recipe == Some("action3d"), "{recipe:?}");
         let (said, _) = named_("ブレスオブザワイルドっぽいの").unwrap();
         assert!(said.contains("3D action seen from behind"), "{said}");
         // (the kind the words of the request ask for comes first)

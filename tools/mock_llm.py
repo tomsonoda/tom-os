@@ -103,7 +103,9 @@ def reply_for(req):
         return {"role": "assistant", "content": "NO"}, False
     if user_text.startswith("You are reviewing") or "You are reviewing a program another model wrote" in user_text:
         if "The user asked: plan " in user_text:
-            return {"role": "assistant", "content": "2: the ball is drawn at a fixed place; draw it at W / 2."}, False
+            # (asked at the end of the work, as a model on the phone is: how much of it came along)
+            within = " (asked after %d messages of the work)" % (len(msgs) - 1) if user_text.startswith("(A question in between") else ""
+            return {"role": "assistant", "content": "2: the ball is drawn at a fixed place; draw it at W / 2." + within}, False
         return {"role": "assistant", "content": "OK"}, False
     user_text, _, planned = user_text.partition("\n\nA plan for it, written first")
     if user_text.startswith("(The user asked: plan ") and "does not pass its inspection" in user_text:
@@ -123,7 +125,7 @@ def reply_for(req):
         if user_text.startswith("plan flaky"):
             flaky("writing")
         # (a design that says 3D brings the 3D app to start from)
-        return {"role": "assistant", "content": "planned: %s, 3d: %s" % ("one ball in the middle" in planned, 'gfx.mode("Coins 3D")' in msgs[last_user]["content"])}, False
+        return {"role": "assistant", "content": "planned: %s, 3d: %s" % ("one ball in the middle" in planned, any(t in msgs[last_user]["content"] for t in ('gfx.mode("Coins 3D")', 'gfx.mode("Gem Meadow")')))}, False
     user_text, _, recipe = user_text.partition("\n\nAn app of this kind that works on this machine")
     tool_results = [m for m in msgs[last_user + 1:] if m["role"] == "tool"]
 

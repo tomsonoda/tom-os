@@ -33,13 +33,27 @@ parameters and has not been run.
   prompt about 10 tokens per second. The agent's instructions (about 2700
   tokens) take 4 to 5 minutes to read, once: the state after them is kept
   on the partition and found again at the next start.
-- **Limits (set by memory, not by the model):** a conversation of 24832
-  tokens and answers of 4096 tokens. What attention remembers of each token
-  (keys and values) is kept in 16 bits, as llama.cpp does: in 32 bits the
-  limit was 14080 tokens.
+- **Limits (set by memory, not by the model):** a conversation of 32768
+  tokens and answers of 16384 tokens. What attention remembers of each
+  token (keys and values, in 16 bits, as llama.cpp does: 26,880 bytes a
+  token) is kept outside the 2 GiB heap, in memory the experts would
+  otherwise have (about 840 MiB). 102400 tokens were tried and tom-os fell
+  while an app was written: the experts had been given five eighths of the
+  heap to make up for it, and the rest of the system no longer fitted.
   The agent shortens a conversation that gets near the limit by itself, an
   answer that was cut off keeps the lines it wrote, and corrections are
   made with `edit_file` instead of writing a file again.
+- **Not reading a long conversation again:** the recurrent layers cannot
+  forget the last tokens, so a prompt that differs from what was read even
+  in one token used to be read again from the end of the system message
+  (20000 tokens are half an hour). The engine now keeps a mark at the start
+  of each prompt's last message (the recurrent layers' state, about 60 MiB;
+  attention is cut back to it) and goes back there instead. The review of a
+  new program is asked at the end of the conversation of the work, not in
+  one of its own, and the model then goes back to the mark.
+- **No time limit while it works:** an answer is given up on only when no
+  token (or piece of the prompt) has come for five minutes; a long program
+  takes more than an hour.
 - **Results are the same as on a computer:** `tests/host/llm_run.rs` runs
   the same engine on a Mac or PC and gives the phone's numbers bit for bit
   (with `--cfg host_libm`, and the same number of finer experts:

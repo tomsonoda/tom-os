@@ -46,6 +46,16 @@ pub fn system_end(ids: &[u32]) -> Option<usize> {
     (2..ids.len().saturating_sub(1)).find(|&i| ids[0] == IM_START && ids[i] == IM_START && ids[i + 1] != ids[1]).filter(|&i| i > 2)
 }
 
+/// Where the last message of a prompt begins (its last turn but the one
+/// the answer is written in): a point the next prompt is likely to go on
+/// from, though the rest may then be another (a review asked of the work
+/// so far and then taken out, an answer that comes back written otherwise).
+pub fn last_message(ids: &[u32]) -> Option<usize> {
+    let mut starts = ids.iter().enumerate().filter(|(_, t)| **t == IM_START).map(|(i, _)| i).rev();
+    let answer = starts.next()?;
+    starts.next().filter(|&m| m < answer)
+}
+
 /// The tokens to go by for a prompt that is `text` (`ids` as a whole),
 /// when the model has `seen` some already: `ids` themselves if they begin
 /// with what was seen. If they do not, but the text does begin with the

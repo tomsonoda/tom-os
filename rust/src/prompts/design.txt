@@ -2,10 +2,10 @@ Do not write the program yet, and call no tool. If this message does not ask for
 Type: game, or tool (an app that is used: a calculator, a timer, a list, a converter, an instrument ...).
 
 For a game, design it as a game designer would, with these headings:
-Kind: 2D or 3D, and why. 3D only where depth is the point (driving or flying through a world, a maze seen from inside, objects turning in space); 2D for everything else (most puzzles, cards, board games, platformers, shooters seen from above or the side).
+Kind: 2D or 3D, and why. 3D where the request asks for it, and otherwise only where depth is the point (driving or flying through a world, a maze seen from inside, objects turning in space); 2D for everything else (most puzzles, cards, board games, platformers, shooters seen from above or the side).
 Idea: the game in one sentence, and what makes it fun to play again.
 Play: what the player does again and again, and the rules.
-Controls: how it is played on a touch screen held in the hand: taps, on-screen buttons, a pad; big enough for thumbs, in a band of their own below (or beside) the field of play, never over it; a button shows a picture of what it does (ui.button with ":left", ":turn", ":jump" ...) rather than words.
+Controls: how it is played on a touch screen held in the hand: taps, on-screen buttons, a pad; big enough for thumbs, in a band of their own below (or beside) the field of play, never over it; a button shows a picture of what it does (ui.button with ":left", ":turn", ":jump" ...) rather than words. A 3D game moves with an analog stick (ui.stick) at the left and its action buttons at the right, and a game of a hero is seen from behind the hero (the camera follows), not through the eyes.
 Screen: where the field of play is, where the score and other text go (inside the screen, clear of the buttons), where the buttons go.
 Scenes: title, play, game over (and any others: a shop, a map) and what leads from one to the next.
 Goal: how it is won or lost, the score, and how it gets harder.

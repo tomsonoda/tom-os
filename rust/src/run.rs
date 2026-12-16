@@ -43,6 +43,8 @@ struct Run {
     /// gfx.tap: what this frame's first call found (every call of a
     /// frame gets the same answer)
     tap: Option<Option<(i32, i32)>>,
+    /// ms the app stood still in the background (its clock leaves them out)
+    paused: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +152,19 @@ pub fn rehearsal_cramped(text: &str, need: i32, w: i32, h: i32) {
             )
         });
     });
+}
+
+/// What makes the level of a game impossible (see kit.lua, game.move).
+static LEVEL: KCell<Option<String>> = KCell::new(None);
+
+/// The kit found that a level cannot be played through: a wall higher
+/// than a jump, and nothing to climb on before it.
+pub fn rehearsal_level(what: &str) {
+    if rehearsing() {
+        LEVEL.with(|l| {
+            l.get_or_insert_with(|| String::from(what));
+        });
+    }
 }
 
 /// The rehearsed program draws a world larger than the screen: it has
@@ -288,6 +303,7 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     UNDER.with(|u| u.clear());
     OVERLAP.with(|o| *o = None);
     CRAMPED.with(|c| *c = None);
+    LEVEL.with(|l| *l = None);
     STICKING.with(|s| s.clear());
     PRESSED.with(|p| *p = 0);
     BUTTONS.with(|b| *b = 0);
@@ -302,6 +318,7 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     let small = SMALL.with(|s| s.take());
     let overlap = OVERLAP.with(|o| o.take());
     let cramped = CRAMPED.with(|c| c.take());
+    let level = LEVEL.with(|l| l.take());
     // (a program that waits for something a rehearsal does not give, or one
     // whose frames are slow on a busy machine, is stopped by the time limit:
     // it did not end by itself)
@@ -325,6 +342,8 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
         Ok(()) if overlap.is_some() => Err(overlap.unwrap()),
         // a text that sticks out of its button or box
         Ok(()) if cramped.is_some() => Err(cramped.unwrap()),
+        // a wall nobody can jump over
+        Ok(()) if level.is_some() => Err(level.unwrap()),
         // a game played with keys on a machine that has none
         Ok(()) if ASKED_KEYS.with(|k| *k) && !ASKED_TOUCH.with(|t| *t) && crate::arch::llm::touch_only() => Err(String::from(
             "the program reads only keys (gfx.key), and this machine has no keyboard: nothing the user does reaches it. Control it with the finger: buttons on the screen (ui.pad() for a player that runs and jumps, ui.held for what is held, ui.button for what is pressed once) or gfx.mouse, read in every frame of the loop."
@@ -334,7 +353,9 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
             let sounded = SOUNDED.with(|s| *s);
             let dead = responds(name, code, &access, canvas);
             SOUNDED.with(|s| *s = sounded);
-            dead.map_or(Ok(()), Err)
+            // (a player jumps when a finger is held on its button)
+            let level = LEVEL.with(|l| l.take());
+            dead.or(level).map_or(Ok(()), Err)
         }
         r => r,
     }
@@ -760,8 +781,15 @@ pub fn rehearsal_sleep(ms: f64) {
 pub fn clock_ms() -> u64 {
     match with_run(|r| r.rehearsal).flatten() {
         Some(re) => 1_000_000 + re.frames as u64 * 1000 / 60 + re.slept,
-        None => cpu::time_ms(),
+        None => cpu::time_ms() - with_run(|r| r.paused).unwrap_or(0),
     }
+}
+
+/// The app stood still for `ms` while it was not in front (see
+/// wm::app_flip): its clock does not count them, so its game and its
+/// music go on from where they stopped.
+pub fn paused_for(ms: u64) {
+    with_run(|r| r.paused += ms);
 }
 
 static RUNS: KCell<Vec<Run>> = KCell::new(Vec::new());
@@ -978,7 +1006,7 @@ pub fn lua_run(name: &str, code: &[u8], access: Access, interactive: bool, timeo
     let deadline = if timeout_ms > 0 { now + timeout_ms } else { 0 };
     let key = NEXT_KEY.with(|k| core::mem::replace(k, *k + 1));
     let rehearsal = REHEARSE_NEXT.with(|r| r.take()).map(|size| Rehearsal { frames: 0, size, slept: 0, targets: [(0, 0); TARGETS], n_targets: 0, probe: PROBE_NEXT.with(|p| p.take()), held_from: None });
-    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access, rehearsal, was_down: false, tap: None }));
+    RUNS.with(|runs| runs.push(Run { key, stop: None, interactive, deadline, memory, open: 0, access, rehearsal, was_down: false, tap: None, paused: 0 }));
     sched::set_data(key);
     console::clear_break();
     if !interactive {

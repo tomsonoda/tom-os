@@ -1,8 +1,8 @@
 -- A side-scrolling platform game: a level much wider than the screen,
 -- seen from the side; the camera follows the player. The ground and the
 -- platforms are boxes, game.move stops the player at them, ui.pad is the
--- controls. Coins to collect, enemies to jump on, pits to fall into, a
--- flag at the end.
+-- controls, and art.on draws each character on its box. Coins to
+-- collect, enemies to jump on, pits to fall into, a flag at the end.
 local W, H = gfx.mode("Platformer")
 local VH = H - ui.pad_height       -- the game is drawn above the pad
 local GROUND = VH - 40
@@ -25,9 +25,10 @@ local function reset_level()
   end
   enemies = {}
   for _, x in ipairs({ 380, 800, 1300, 1900, 2100 }) do
-    enemies[#enemies + 1] = { x = x, y = GROUND - 20, w = 20, h = 20, vx = -1, from = x - 80, to = x + 80 }
+    enemies[#enemies + 1] = { x = x, y = GROUND - 18, w = 24, h = 18, vx = -1, from = x - 80, to = x + 80 }
   end
-  p = { x = 30, y = GROUND - 24, w = 16, h = 24, vx = 0, vy = 0 }
+  -- (each box as large as its picture: art.on draws it on the box)
+  p = { x = 30, y = GROUND - 20, w = 16, h = 20, vx = 0, vy = 0, left = false }
   cam = 0
 end
 
@@ -44,7 +45,7 @@ local function die()
     sound.melody("E4:150 C4:150 A3:300")
   else
     -- back to the start of the level (never to a place that may be a pit)
-    p.x, p.y, p.vx, p.vy = 30, GROUND - 24, 0, 0
+    p.x, p.y, p.vx, p.vy = 30, GROUND - 20, 0, 0
   end
 end
 
@@ -53,6 +54,7 @@ while true do
   local pad = ui.pad()
   if state == "play" then
     p.vx = (pad.right and 3 or 0) - (pad.left and 3 or 0)
+    if p.vx ~= 0 then p.left = p.vx < 0 end
     if pad.jumped and p.on_ground then
       p.vy = -9
       sound.tone(520, 40)
@@ -97,10 +99,11 @@ while true do
     gfx.rect(s.x - cam, s.y, s.w, s.h, s.h == 16 and 0xC07030 or 0x408040)
   end
   for _, c in ipairs(coins) do gfx.circle(c.x + 8 - cam, c.y + 8, 7, 0xFFD020, true) end
-  for _, e in ipairs(enemies) do gfx.rect(e.x - cam, e.y, e.w, e.h, 0x803020) end
+  -- characters drawn on their boxes, so they stand on what they stand on
+  for _, e in ipairs(enemies) do art.on(e, art.samples.slime, cam) end
   gfx.rect(LEVEL - 50 - cam, GROUND - 120, 4, 120, 0xFFFFFF) -- the flag
   gfx.rect(LEVEL - 46 - cam, GROUND - 120, 30, 20, 0xFF4040)
-  gfx.rect(p.x - cam, p.y, p.w, p.h, 0xE02020)
+  art.on(p, art.samples.hero, cam, 0, p.left)
   gfx.text(8, 8, "SCORE " .. score .. "  LIFE " .. lives, 0xFFFFFF)
   if state == "over" and ui.message("GAME OVER  " .. score, "PLAY AGAIN") then reset() end
   if state == "won" and ui.message("YOU WIN!  " .. score, "PLAY AGAIN") then reset() end

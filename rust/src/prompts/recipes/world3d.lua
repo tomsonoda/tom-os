@@ -1,9 +1,11 @@
 -- A 3D game: the player walks through a walled field seen through their
 -- own eyes and picks up the coins before the time runs out. The world is
 -- made of g3d boxes (walls, pillars), balls (coins) and a floor, drawn
--- each frame from the camera; turning and walking use held buttons along
--- the bottom. The same way makes a maze, a drive, a flight or a 3D
--- shooter: change what the world holds and how the camera moves.
+-- each frame from the camera; an analog stick below turns (left and
+-- right) and walks (forward and back), as far as it is pushed. Through
+-- the eyes is for a maze, a drive, a flight or a 3D shooter; a game of a
+-- hero who runs, jumps and fights is seen from behind instead (the 3D
+-- action app, g3d.follow).
 local W, H = gfx.mode("Coins 3D")
 local PAD = 150                       -- the buttons; the view is above them
 local SIZE = 24                       -- the field, from -SIZE to SIZE
@@ -42,21 +44,13 @@ end
 reset()
 while true do
   gfx.clear(0x000000)
-  -- the buttons (one finger each; several at once)
-  local bw = W // 4
-  local left = ui.held(0, H - PAD, bw, PAD, "<")
-  local back = ui.held(bw, H - PAD, bw, PAD, "v")
-  local fwd = ui.held(bw * 2, H - PAD, bw, PAD, "^")
-  local right = ui.held(bw * 3, H - PAD, W - bw * 3, PAD, ">")
+  -- the stick, in the middle of the band below the view
+  local sx, sy = ui.stick(W // 2, H - PAD // 2, 64)
 
   if state == "play" then
     music.loop(music.samples.field)       -- the scene's music (the same song goes on)
-    if left or gfx.key("left") then yaw = yaw - 0.04 end
-    if right or gfx.key("right") then yaw = yaw + 0.04 end
-    local step = 0
-    if fwd or gfx.key("up") then step = 0.12 end
-    if back or gfx.key("down") then step = -0.08 end
-    local dx, dz = g3d.forward(yaw, step)
+    yaw = yaw + sx * 0.05
+    local dx, dz = g3d.forward(yaw, sy * (sy > 0 and 0.12 or 0.08))
     -- each direction on its own: sliding along a wall
     if not blocked(px + dx, pz) then px = px + dx end
     if not blocked(px, pz + dz) then pz = pz + dz end

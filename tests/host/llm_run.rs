@@ -157,6 +157,7 @@ fn main() {
     eprintln!("read {} MiB in {:.1} s", trunk >> 20, t0.elapsed().as_secs_f32());
     let data: &'static [u8] = Box::leak(data.into_boxed_slice());
     let mut m = Model::new(&h, data).unwrap();
+    place_room(&mut m);
     fn show(name: &str, v: &[f32]) {
         let n = v.len();
         println!("{:<16} {:>10.4} {:>10.4} {:>10.4} ... {:>10.4} {:>10.4} {:>10.4}  sum = {:.6}", name, v[0], v[1], v[2], v[n - 3], v[n - 2], v[n - 1], v.iter().sum::<f32>());
@@ -175,6 +176,27 @@ fn main() {
         for (i, &t) in tokens.iter().enumerate() {
             m.step(t, &mut ple_row, i + 1 == tokens.len(), &pool).unwrap();
         }
+    } else if let Ok(back) = std::env::var("LLM_BACK") {
+        // LLM_BACK=k:ids: the first k tokens, a mark, a detour through
+        // other tokens (ids), back to the mark, and the rest; then a reset,
+        // the detour once more and the whole again from the beginning:
+        // the same as reading the tokens alone
+        let (k, other) = back.split_once(':').unwrap();
+        let k: usize = k.parse().unwrap();
+        let other: Vec<u32> = other.split(',').map(|t| t.trim().parse().unwrap()).collect();
+        m.feed(&tokens[..k], &mut ple_row, false, &pool).unwrap();
+        let mark = m.mark(None);
+        m.feed(&other, &mut ple_row, true, &pool).unwrap();
+        m.back_to(&mark);
+        m.feed(&tokens[k..], &mut ple_row, true, &pool).unwrap();
+        let once: Vec<f32> = m.logits.clone();
+        m.reset();
+        m.feed(&other, &mut ple_row, true, &pool).unwrap();
+        m.reset();
+        m.feed(&tokens[..k], &mut ple_row, false, &pool).unwrap();
+        m.feed(&tokens[k..], &mut ple_row, true, &pool).unwrap();
+        assert!(once == m.logits, "after going back the scores are not the same");
+        eprintln!("going back to a mark and a reset: the same scores");
     } else {
         m.feed(&tokens, &mut ple_row, true, &pool).unwrap();
     }
@@ -242,6 +264,7 @@ fn chat(path: &str, args: &[String]) {
         eprintln!("experts from the file; room for {} of {}", c.places(), m.cfg.n_layer * m.cfg.n_expert);
         m.experts = Some(Box::new(c));
     }
+    place_room(&mut m);
     // LLM_FINE: files (separated by ',') with a finer copy of the routed
     // experts; LLM_FINE_SET: which experts use it, "all" (default) or a
     // file of "layer expert" lines
@@ -456,5 +479,18 @@ fn chat(path: &str, args: &[String]) {
                 gone_on.map_or(ids2.len(), |g| g.len() - seen_all.len())
             );
         }
+    }
+}
+
+/// LLM_ROOM_IN: the memory of a conversation of this many tokens is
+/// placed by hand, outside the heap's lists, as on the phone.
+fn place_room(m: &mut Model) {
+    if let Ok(tokens) = std::env::var("LLM_ROOM_IN") {
+        let tokens: usize = tokens.parse().unwrap();
+        let need = m.room_bytes(tokens);
+        let mem: &'static mut [u8] = Box::leak(vec![0u8; need + 64].into_boxed_slice());
+        // SAFETY: memory of its own, kept for as long as the program runs
+        unsafe { m.room_in(tokens, mem.as_mut_ptr() as usize, mem.len()) };
+        eprintln!("the conversation's memory is placed: {tokens} tokens, {} MiB", need >> 20);
     }
 }

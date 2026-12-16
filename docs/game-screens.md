@@ -76,14 +76,14 @@ Every title has:
 
   | pattern | titles | for example | recipe |
   |---|---|---|---|
-  | A6 3D action seen from behind | 1,405 | バイオハザード、ゼルダの伝説 ブレス オブ ザ ワイルド、モンスターハンター | world3d |
+  | A6 3D action seen from behind | 1,405 | バイオハザード、ゼルダの伝説 ブレス オブ ザ ワイルド、モンスターハンター | action3d |
   | R4 visual novel (pictures, text, choices) | 1,390 | ときめきメモリアル、学校であった怖い話S | story |
   | R3 3D RPG | 573 | ファイナルファンタジーVII、ドラゴンクエストXI | rpg |
   | F1 first-person 3D | 326 | KING'S FIELD、ジャンピングフラッシュ! | world3d |
   | N1 not a game (tool, learning, fitness) | 306 | RPGツクール3、魚群探知機 ポケットソナー | none |
   | M1 rhythm and music | 275 | パラッパラッパー、ビートマニア、太鼓の達人 | rhythm |
   | M2 party and mini-game collection | 245 | Wii Sports、ゲームボーイギャラリー | none |
-  | F2 third-person shooter | 235 | アーマード・コア、スプラトゥーン2 | world3d |
+  | F2 third-person shooter | 235 | アーマード・コア、スプラトゥーン2 | action3d |
   | L1 life and sandbox | 229 | 牧場物語GB、あつまれ どうぶつの森、Minecraft | topdown |
 
 - **dim**: 2 (2D), 3 (a 3D world), 25 (3D pictures played on a flat plane or from a fixed camera);

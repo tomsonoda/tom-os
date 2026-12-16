@@ -123,6 +123,25 @@ def main():
             # (another request leaves work that stopped; /clear forgets it)
             vm.command("/clear", PROMPT)
         step("work that stops is kept, and \"continue\" goes on with it from where it stopped", resumed)
+    finally:
+        vm.proc.kill()
+    # a model on the machine itself (llm_slow stands in for it) is asked
+    # for the review at the end of the work: going back from there is
+    # quick, reading all of the work again would not be
+    vm = VM(port, gui=True, args="llm_slow=1")
+    try:
+        vm.expect("network up", 90)
+        vm.expect(PROMPT)
+
+        def within():
+            vm.send("plan a ball\n")
+            vm.expect("[review] found:", 240)
+            vm.expect("(asked after ", 30)
+            n = int(vm.out[vm.pos:vm.out.find(" ", vm.pos)])
+            assert n >= 4, n
+            vm.expect("reviewed: True", 60)
+            vm.expect(PROMPT, 120)
+        step("a model on the machine itself reviews at the end of the work, not in a conversation of its own", within)
         print("all %d steps passed" % steps)
     finally:
         vm.proc.kill()

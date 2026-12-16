@@ -30,8 +30,8 @@ local boxes, last_boxes = {}, {}
 -- (When a program is tried out of sight, the taps are told where the
 -- buttons are, so that each one is pressed, and when ui draws its own
 -- parts, which are not the app's.)
-local target, ui_drawing, cramped = gfx.__target, gfx.__ui, gfx.__cramped
-gfx.__target, gfx.__ui, gfx.__cramped = nil, nil, nil
+local target, ui_drawing, cramped, level = gfx.__target, gfx.__ui, gfx.__cramped, gfx.__level
+gfx.__target, gfx.__ui, gfx.__cramped, gfx.__level = nil, nil, nil, nil
 -- (the button of ui.message lies over the game on purpose)
 local modal = false
 local flip = gfx.flip
@@ -469,6 +469,61 @@ function ui.pad()
   return out
 end
 
+-- An analog stick: a round pad at cx, cy of radius r that a thumb pushes
+-- in any direction, as far as it likes. Returns x, y from -1 to 1 (x to
+-- the right, y up: forward), 0, 0 when it is let go; how far it is pushed
+-- is how fast to go. The thumb that took it keeps it while it slides off
+-- the pad, and another finger (on a button beside it) is not taken. The
+-- arrow keys do the same where there is a keyboard. For moving and
+-- turning in 3D, where four arrows give only four directions.
+--   local sx, sy = ui.stick(90, H - 90, 64)
+local sticks = {}
+function ui.stick(cx, cy, r)
+  r = r or 64
+  local key = cx .. "," .. cy
+  local st = sticks[key] or {}
+  sticks[key] = st
+  local fingers = gfx.touches()
+  local f
+  -- the finger it had (the nearest to where it was), or a new one on it
+  if st.x then
+    local best
+    for _, t in ipairs(fingers) do
+      local d = (t.x - st.x) ^ 2 + (t.y - st.y) ^ 2
+      if not best or d < best then best, f = d, t end
+    end
+  end
+  if not f then
+    for _, t in ipairs(fingers) do
+      if (t.x - cx) ^ 2 + (t.y - cy) ^ 2 <= (r * 1.2) ^ 2 then f = t break end
+    end
+  end
+  local x, y = 0, 0
+  if f then
+    st.x, st.y = f.x, f.y
+    x, y = (f.x - cx) / r, (cy - f.y) / r
+    local m = math.sqrt(x * x + y * y)
+    if m > 1 then x, y = x / m, y / m end
+    -- (a thumb resting in the middle does not move anything)
+    if m < 0.15 then x, y = 0, 0 end
+  else
+    st.x = nil
+    if gfx.key("left") then x = -1 elseif gfx.key("right") then x = 1 end
+    if gfx.key("up") then y = 1 elseif gfx.key("down") then y = -1 end
+  end
+  box(cx - r, cy - r, 2 * r, 2 * r)
+  -- (tried out of sight: a finger held on it pushes it forward)
+  if target then target(cx, cy - (r * 7) // 10, 2 * r, 2 * r, ":stick", "held") end
+  later[#later + 1] = function()
+    gfx.circle(cx, cy, r, 0x2A3550, true)
+    gfx.circle(cx, cy, r, 0x8090B0)
+    gfx.circle(cx, cy, r // 2, 0x4A5878)
+    local kr = math.max(10, r * 4 // 10)
+    gfx.circle(math.floor(cx + x * (r - kr)), math.floor(cy - y * (r - kr)), kr, f and 0xFFFFFF or 0xC8D0E0, true)
+  end
+  return x, y
+end
+
 -- Whether two boxes (tables with x, y, w, h) overlap.
 function game.hit(a, b)
   return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
@@ -494,6 +549,84 @@ local function blocked(o, x, y, solid)
     end
   end
   return false
+end
+
+-- (In a rehearsal: how high the box o can jump, from how fast it takes
+-- off and how it falls, and whether a wall of the level stands higher
+-- than that above the ground before it, with nothing to climb on: the
+-- rest of the level could then never be reached.)
+local leaps = setmetatable({}, { __mode = "k" })
+local looked = setmetatable({}, { __mode = "k" })
+local function walls(o, solid, rise, reach)
+  for _, s in ipairs(solid) do
+    -- the ground just before it, on the left: the highest top below its top
+    local fx, floor = s.x - 1, nil
+    for _, b in ipairs(solid) do
+      if b ~= s and b.x <= fx and fx < b.x + b.w and b.y > s.y and (not floor or b.y < floor.y) then floor = b end
+    end
+    -- (higher than a jump, and not one to walk under)
+    if floor and floor.y - s.y > rise + 1 and s.y + s.h > floor.y - o.h then
+      local beyond, step = false, false
+      for _, b in ipairs(solid) do
+        if b.x >= s.x + s.w then beyond = true end
+        -- something to climb on first, near it
+        if b ~= s and b ~= floor and b.y < floor.y and b.y - s.y <= rise + 1
+          and b.x < s.x + s.w and b.x + b.w >= s.x - reach then
+          step = true
+        end
+      end
+      if beyond and not step then
+        return string.format(
+          "the level has a wall the player cannot get over: the box at x=%d, y=%d (%d x %d) stands %d dots above the ground before it, but a jump of the player rises only about %d dots, and nothing lower stands before it to climb on, so the rest of the level can never be reached. Every pipe, step or wall the player must pass must be at most %d dots higher than the ground it is jumped from (or have a step before it): work its height out from the jump (a jump that takes off at v dots a frame, with g more each frame, rises about v*v/(2*g) + v/2 dots).",
+          math.floor(s.x), math.floor(s.y), math.floor(s.w), math.floor(s.h), math.floor(floor.y - s.y), math.floor(rise), math.floor(rise * 0.8))
+      end
+    end
+  end
+end
+-- (and whether the player's picture is as tall as its box: drawn smaller
+-- at the top of the box, it floats above the ground the box stands on)
+local player, unlike = nil, 0
+if level then
+  game.__drawn = function(y, w, h)
+    if player and math.floor(y) == math.floor(player.y) and math.abs(h - player.h) > 2 then
+      unlike = unlike + 1
+      if unlike == 30 then
+        level(string.format(
+          "the player's picture is %d x %d dots, but its box (what game.move moves and stands on the ground) is %d x %d, and the picture is drawn at the top of the box: so the player floats %d dots %s the ground and the pipes it stands on. Draw characters with art.on(o, rows, cam) (as wide as the box, the feet on the box's bottom), and make each box as large as its picture (art.size(rows, scale)); enemies the same.",
+          math.floor(w), math.floor(h), math.floor(player.w), math.floor(player.h), math.abs(math.floor(player.h - h)), h < player.h and "above" or "into"))
+      end
+    end
+  end
+end
+local function leap(o, dx, dy, solid)
+  local j = leaps[o]
+  if not j then
+    j = { ground = false, v0 = 0, g = nil, last = nil, vx = 0 }
+    leaps[o] = j
+  end
+  if j.ground and not o.on_ground and dy < 0 then
+    j.v0 = math.max(j.v0, -dy)
+    player = o
+  end
+  -- (gravity from two frames of falling, where nothing cuts a jump short)
+  if not o.on_ground and j.last and j.last > 0 and dy > j.last then
+    j.g = math.min(j.g or math.huge, dy - j.last)
+  end
+  j.last = (not o.on_ground) and dy or nil
+  -- (how fast it runs)
+  if o.on_ground then j.vx = math.max(j.vx, math.abs(dx)) end
+  j.ground = o.on_ground
+  if j.v0 > 0 and j.g and type(solid) == "table" then
+    local rise = j.v0 * j.v0 / (2 * j.g) + j.v0 / 2
+    -- (how far a jump goes on while it rises: a step nearer than that to
+    -- a wall helps over it; one that is not known: ten times its width)
+    local reach = j.vx > 0 and j.vx * (j.v0 / j.g + 1) or 10 * o.w
+    if looked[solid] ~= rise + reach then
+      looked[solid] = rise + reach
+      local found = walls(o, solid, rise, reach)
+      if found then level(found) end
+    end
+  end
 end
 
 -- Moves the box o (x, y, w, h) by dx, dy and stops it at what is solid:
@@ -541,6 +674,7 @@ function game.move(o, dx, dy, solid)
   if not o.on_ground and dy >= 0 and blocked(o, math.floor(o.x), math.floor(o.y) + 1, solid) then
     o.on_ground = true
   end
+  if level then leap(o, dx, dy, solid) end
   return o.on_ground
 end
 
@@ -555,6 +689,9 @@ end
 g3d = {}
 local sin, cos, sqrt, tan = math.sin, math.cos, math.sqrt, math.tan
 local NEAR = 0.05
+-- (things nearer than this are not drawn: NEAR, or, behind a character,
+-- what stands between the camera and the character)
+local near = NEAR
 local cam = { x = 0, y = 1.6, z = 0, yaw = 0, pitch = 0, fov = 70 }
 local cy, sy, cp, sp, focal = 1, 0, 1, 0, 1
 local shown = {}
@@ -577,8 +714,24 @@ function g3d.camera(x, y, z, yaw, pitch, fov)
   cam.x, cam.y, cam.z = x or 0, y or 0, z or 0
   cam.yaw, cam.pitch, cam.fov = yaw or 0, pitch or 0, fov or 70
   cy, sy, cp, sp = cos(cam.yaw), sin(cam.yaw), cos(cam.pitch), sin(cam.pitch)
+  near = NEAR
   local _, _, w = area()
   focal = (w / 2) / tan(math.rad(cam.fov) / 2)
+end
+
+-- The camera behind a character (seen from its back, as in most 3D
+-- action games): the character stands at x, y, z (its feet) and faces
+-- `yaw`; the camera is `dist` behind it and `height` above its feet,
+-- looking along `yaw` and a little down, at the character. Give it the
+-- camera's own yaw, which follows the character's slowly (see the 3D
+-- action app), not the character's, so the view does not jerk.
+function g3d.follow(x, y, z, yaw, dist, height, fov)
+  dist, height = dist or 6, height or 3
+  local dx, dz = g3d.forward(yaw, dist)
+  g3d.camera(x - dx, y + height, z - dz, yaw, -math.atan(height - 1, dist), fov)
+  -- what stands between the camera and the character (a tree, a wall)
+  -- is cut away, so that the character is always seen
+  near = math.sqrt(dist * dist + height * height) * 0.7
 end
 
 -- A distance to fade into `color` by (things at `far` are all that color).
@@ -598,7 +751,7 @@ end
 -- unit there looks, in pixels; nil when it is behind the camera.
 function g3d.project(x, y, z)
   local vx, vy, vz = view(x, y, z)
-  if vz < NEAR then return nil end
+  if vz < near then return nil end
   local ax, ay, w, h = area()
   return ax + w / 2 + vx / vz * focal, ay + h / 2 - vy / vz * focal, focal / vz
 end
@@ -678,11 +831,11 @@ local function polygon(pts, color, solid)
   local cut = {}
   for i = 1, #v do
     local p, q = v[i], v[i % #v + 1]
-    local pin, qin = p[3] >= NEAR, q[3] >= NEAR
+    local pin, qin = p[3] >= near, q[3] >= near
     if pin then cut[#cut + 1] = p end
     if pin ~= qin then
-      local t = (NEAR - p[3]) / (q[3] - p[3])
-      cut[#cut + 1] = { p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t, NEAR }
+      local t = (near - p[3]) / (q[3] - p[3])
+      cut[#cut + 1] = { p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t, near }
     end
   end
   if #cut < 3 then return end

@@ -30,12 +30,14 @@ const CONVERT_PROMPT: &str = include_str!("prompts/convert.txt");
 
 // ----------------------------------------------------------- conversation
 
+#[derive(Clone)]
 pub(crate) struct ToolCall {
     pub id: Vec<u8>,
     pub name: Vec<u8>,
     pub args: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Message {
     pub role: &'static str,
     /// `None` for assistant messages that only call tools.
@@ -1091,8 +1093,9 @@ pub fn traced() -> String {
 /// changes a program that works far better than it writes one from a
 /// description. `prompts/recipes/index.txt` says which words in a request
 /// choose which (tools/llm_eval.py reads the same files).
-const RECIPES: [(&str, &str); 31] = [
+const RECIPES: [(&str, &str); 32] = [
     ("world3d", include_str!("prompts/recipes/world3d.lua")),
+    ("action3d", include_str!("prompts/recipes/action3d.lua")),
     ("keys", include_str!("prompts/recipes/keys.lua")),
     ("breakout", include_str!("prompts/recipes/breakout.lua")),
     ("pinball", include_str!("prompts/recipes/pinball.lua")),
@@ -1530,7 +1533,14 @@ fn written_app(work: &[Message]) -> Option<Vec<u8>> {
 
 /// The program at `path` read by the model as if another had written it, in
 /// a conversation of its own: the mistakes it finds, or None.
-fn review(request: &[u8], path: &[u8], design: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+///
+/// With a model on this machine itself (slow to read a long text) it is
+/// asked at the end of the conversation of the work instead, and the
+/// question is not kept: the model goes back to where it was before it
+/// (see arch llm, `mark`), while a conversation of its own would make it
+/// read all of the work again after it (half an hour on a phone).
+/// (`llm_slow` stands in for such a model in tests.)
+fn review(conv: &[Message], request: &[u8], path: &[u8], design: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
     let Some(program) = vault::for_llm(path).and_then(|p| fs::read(&p)) else { return Ok(None) };
     let mut text = format!("The user asked: {}\n\n", lossy(request)).into_bytes();
     if let Some(design) = design {
@@ -1546,7 +1556,14 @@ fn review(request: &[u8], path: &[u8], design: Option<&[u8]>) -> Result<Option<V
     }
     text.extend_from_slice(b"```\n\n");
     text.extend_from_slice(REVIEW_ASK.as_bytes());
-    let reply = ask_alone(text, "reviewing,")?;
+    let reply = if llm::here() || mem::arg("llm_slow").is_some() {
+        text.splice(0..0, b"(A question in between, about the work above: answer it in words, without calling a tool. Read the program below as if somebody else had written it.)\n\n".iter().copied());
+        let mut asked = conv.to_vec();
+        asked.push(Message { role: "user", content: Some(text), calls: Vec::new(), tool_call_id: None, raw: None });
+        waiting("reviewing,", || ask(&asked, true)).map(|(reply, _)| reply)?
+    } else {
+        ask_alone(text, "reviewing,")?
+    };
     let found = without_thoughts(reply.content.unwrap_or_default());
     let found = found.trim_ascii();
     if found.is_empty() || found.starts_with(b"OK") || !reply.calls.is_empty() {
@@ -1666,9 +1683,12 @@ fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
             Ok(Some(design)) => {
                 step_note(1);
                 shown(&design);
-                // a 3D game with no app to start from gets the 3D one
+                // a 3D game with no app to start from gets a 3D one: seen
+                // through the eyes where the design says so, otherwise
+                // from behind its hero
                 if !p.recipe_given && wm::active() && is_3d(&design) {
-                    if let Some(world) = RECIPES.iter().find(|r| r.0 == "world3d") {
+                    let eyes = ["first-person", "first person", "cockpit", "through the eyes"].iter().any(|w| String::from_utf8_lossy(&design).to_lowercase().contains(w));
+                    if let Some(world) = RECIPES.iter().find(|r| r.0 == if eyes { "world3d" } else { "action3d" }) {
                         p.asked.extend_from_slice(RECIPE_HEAD.as_bytes());
                         p.asked.extend_from_slice(world.1.as_bytes());
                         p.asked.extend_from_slice(b"```");
@@ -1854,7 +1874,7 @@ fn after_work(q: &mut Quality, conv: &[Message], mark: usize, user_text: &[u8]) 
                 if q.new_app {
                     step_note(4);
                 }
-                if let Some(found) = review(user_text, &path, q.design.as_deref())? {
+                if let Some(found) = review(conv, user_text, &path, q.design.as_deref())? {
                     q.corrected += 1;
                     return Ok(Some(corrections(user_text, &path, &found)));
                 }
@@ -1874,7 +1894,7 @@ fn after_work(q: &mut Quality, conv: &[Message], mark: usize, user_text: &[u8]) 
                 // (what the finish changed is read once more)
                 let Some(path) = written_app(&conv[q.finish_at.min(conv.len())..]) else { continue };
                 note("  [check after the finish]");
-                if let Some(found) = review(user_text, &path, q.design.as_deref())? {
+                if let Some(found) = review(conv, user_text, &path, q.design.as_deref())? {
                     q.corrected += 1;
                     return Ok(Some(corrections(user_text, &path, &found)));
                 }

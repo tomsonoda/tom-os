@@ -202,6 +202,8 @@ music.samples = {
 -- drawn as one rectangle. art.sprite(x, y, rows [, scale, palette, flip])
 -- (scale: dots per letter, 4 unless told; flip: mirrored left to right).
 art = {}
+local drawn = game.__drawn -- (a rehearsal looks at the pictures drawn)
+game.__drawn = nil
 art.palette = {
   k = 0x101010, w = 0xF4F4F4, r = 0xD83A3A, g = 0x3CB44A, b = 0x3A6AD8, y = 0xF4D03A,
   o = 0xF08A24, p = 0xF4A0C0, n = 0x8A5A2E, s = 0xF2C8A0, d = 0x505060, l = 0xB0B4BC,
@@ -210,6 +212,7 @@ art.palette = {
 
 function art.sprite(x, y, rows, scale, palette, flip)
   scale, palette = scale or 4, palette or art.palette
+  if drawn then drawn(y, #(rows[1] or "") * scale, #rows * scale) end
   for j = 1, #rows do
     local row = rows[j]
     if flip then row = row:reverse() end
@@ -225,6 +228,18 @@ function art.sprite(x, y, rows, scale, palette, flip)
       i = k + 1
     end
   end
+end
+
+-- A picture drawn where the box o (x, y, w, h: what game.move moves) is:
+-- as wide as the box (the largest whole scale that fits), its feet on the
+-- box's bottom, in the middle; cam_x, cam_y: the camera (0 unless told).
+-- So a character stands on the ground it stands on, not above or in it.
+function art.on(o, rows, cam_x, cam_y, flip, palette)
+  local cols = #(rows[1] or "")
+  if cols == 0 then return end
+  local scale = math.max(1, math.floor(o.w / cols))
+  local pw, ph = cols * scale, #rows * scale
+  art.sprite(math.floor(o.x - (cam_x or 0) + (o.w - pw) / 2), math.floor(o.y - (cam_y or 0) + o.h - ph), rows, scale, palette, flip)
 end
 
 -- The width and the height of a picture drawn at `scale`.

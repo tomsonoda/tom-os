@@ -1,4 +1,5 @@
-world3d: 3d ３ｄ 三次元 立体 first-person_3d
+world3d: first-person_3d 一人称3d fps flight_sim フライト 3d_maze_walk
+action3d: 3d ３ｄ 三次元 立体 3d_action 3dアクション third-person 三人称 open_world オープンワールド
 keys: calculator 電卓 計算機
 breakout: breakout ブロック崩し ブロックくずし arkanoid アルカノイド brick
 pinball: pinball ピンボール billiard ビリヤード pool_table

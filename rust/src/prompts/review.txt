@@ -3,6 +3,8 @@ You are reviewing a program another model wrote for the user. Call no tool. Read
 - a variable that is used before it is given a value, or is never changed where it must be; a condition that is never true; a state that is never reached or never left;
 - a press that must count once (placing, ticking, turning over, starting again) read from gfx.mouse instead of gfx.tap or ui.button; a press read twice;
 - positions and sizes not from W and H, or things that end up off the screen;
+- a thing drawn elsewhere than its box: a picture taller or shorter than the box game.move moves, or drawn at another y, or ground and pipes drawn above or below the boxes they collide with, so that a character floats above what it stands on or sinks into it;
+- in a game with jumps, a pipe, step or wall the player must pass that is higher than a jump rises (a jump that takes off at v with gravity g rises about v*v/(2*g) + v/2), with nothing to climb on before it;
 - a game that cannot be won or lost, or cannot start again (ui.message);
 - a function of the machine used in a way its description above does not allow, or one that does not exist;
 - words on a button, or in a box of the app's own, wider than it (8 dots a letter, 16 a kana or kanji, times the scale): they stick out or are cut;

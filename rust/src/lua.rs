@@ -837,6 +837,11 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
             run::rehearsal_cramped(&text, int(lua, a, 1)?, int(lua, a, 2)?, int(lua, a, 3)?);
             Ok(vec![])
         })?;
+        // (a level that cannot be played through)
+        lua.register("gfx.__level", |lua, a| {
+            run::rehearsal_level(&String::from_utf8_lossy(&display(lua, a.first())));
+            Ok(vec![])
+        })?;
         // (and when it draws its own parts, which are not the app's)
         lua.register("gfx.__ui", |_, a| {
             run::rehearsal_ui(a.first().is_some_and(|v| v.truthy()));

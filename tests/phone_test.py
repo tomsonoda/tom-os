@@ -33,6 +33,11 @@ CLICK_APP = ('local w, h = gfx.mode("clicker") local was = false '
              'while not gfx.key("escape") do local x, y, l = gfx.mouse() '
              'if l and not was then tomos.write_file("click", x .. "," .. y) end was = l '
              'gfx.clear(0x205020) gfx.rect(0, 0, 40, 40, l and 0xFF0000 or 0xFFFFFF) gfx.flip() end')
+# Counts its frames, and writes the count and its clock every 10 frames.
+PAUSE_APP = ('gfx.mode("pauser") local n = 0 '
+             'while true do n = n + 1 '
+             'if n % 10 == 0 then tomos.write_file("n", n .. "," .. tomos.time_ms()) end '
+             'gfx.clear(0x302060) gfx.flip() end')
 # A small canvas, shown enlarged.
 SMALL_APP = ('gfx.mode(320, 200, "small") while true do local x, y, l = gfx.mouse() '
              'if l then tomos.write_file("small", x .. "," .. y) end '
@@ -230,6 +235,46 @@ def main():
             mon.keys("alt-h")
             scr.wait_pixel(5, 400, HOME, "home after Alt+H")
         step("the home bar goes home; apps keep running and can be reopened", home_and_back)
+
+        def paused():
+            # an app that is not in front stands still: its frames stop, and
+            # its clock leaves out the time it was away
+            vm.command('/lua tomos.write_file("apps/pauser/main.lua", [[%s]])' % PAUSE_APP, PROMPT)
+            vm.command("/run pauser", "running", PROMPT)
+            scr.wait_pixel(600, 400, 0x302060, "the pausing app")
+            time.sleep(1)
+            ptr.click(500, H - 12)               # home
+            scr.wait_pixel(5, 400, HOME, "home screen")
+            time.sleep(0.5)
+            n1, t1 = map(int, cat("data/pauser/n").split(","))
+            time.sleep(2)
+            n2, t2 = map(int, cat("data/pauser/n").split(","))
+            assert n1 == n2, "the app went on in the background: frame %d, then %d" % (n1, n2)
+            ptr.click(500, H - 12)               # at home: the running apps
+            scr.wait_pixel(100, 150, OVERVIEW, "running apps")
+            time.sleep(0.5)
+            assert int(cat("data/pauser/n").split(",")[0]) == n1, "the app went on among the cards"
+            ptr.click(500, 400)                  # its card, in the middle: back to it
+            scr.wait_pixel(600, 400, 0x302060, "the pausing app again")
+            deadline = time.time() + 5
+            while True:
+                n3, t3 = map(int, cat("data/pauser/n").split(","))
+                if n3 > n1 or time.time() > deadline:
+                    break
+                time.sleep(0.3)
+            assert n1 < n3 < n1 + 400, "the app did not go on from where it was: frame %d, then %d" % (n1, n3)
+            # (some 3 s away; its clock moved by about the frames it showed)
+            assert t3 - t1 < 1500, "the app's clock counted the time away: %d ms" % (t3 - t1)
+            # (closed again: the steps after it count on the apps before it)
+            mon.keys("alt-h")
+            scr.wait_pixel(5, 400, HOME, "home to close it")
+            vm.command("/ps", "pauser", PROMPT)
+            line = [l for l in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", vm.out.rsplit("/ps", 1)[1]).splitlines() if "pauser" in l][0]
+            vm.command("/kill %s" % re.search(r"\d+", line).group(0), PROMPT)
+            time.sleep(0.5)
+            vm.command("/ps", PROMPT)
+            assert "pauser" not in vm.out.rsplit("/ps", 1)[1], "the pausing app was not closed"
+        step("an app that is not in front stands still, and goes on where it was", paused)
 
         def small():
             vm.command('/lua tomos.write_file("apps/small/main.lua", [[%s]])' % SMALL_APP, PROMPT)

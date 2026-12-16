@@ -18,13 +18,16 @@
 
 use super::gguf::{Header, Kind};
 use super::math::*;
+use super::list::List;
 use super::quant::{dot_f32, Act, Mat};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-pub const MAX_CONTEXT: usize = 32768;
+/// The longest conversation the engine takes (the model was made for a
+/// million tokens; how long one may be on a machine is its memory's say).
+pub const MAX_CONTEXT: usize = 131072;
 
 /// Time spent, by part, in nanoseconds.
 pub static PROF: [core::sync::atomic::AtomicU64; 30] = [const { core::sync::atomic::AtomicU64::new(0) }; 30];
@@ -206,18 +209,34 @@ struct State {
     /// per attention layer: keys and values, [pos][kv head][dim], in 16
     /// bits each (they are most of what a conversation takes in memory,
     /// and half as much lets it be twice as long)
-    k: Vec<Vec<u16>>,
-    v: Vec<Vec<u16>>,
+    k: Vec<List<u16>>,
+    v: Vec<List<u16>>,
     /// per attention layer: the indexer's raw key of each token, and the
     /// pooled key of each complete block
-    idx_raw: Vec<Vec<f32>>,
-    idx_pool: Vec<Vec<f32>>,
+    idx_raw: Vec<List<f32>>,
+    idx_pool: Vec<List<f32>>,
     /// per DeltaNet layer: [head][128 x 128] (transposed: row j is column j)
-    s: Vec<Vec<f32>>,
+    s: Vec<List<f32>>,
     /// per DeltaNet layer: the last (conv - 1) inputs of the convolution, oldest first
-    conv: Vec<Vec<f32>>,
+    conv: Vec<List<f32>>,
     /// the PLE convolution's history: (conv - 1) * ngram inputs, oldest first
     ple_hist: Vec<f32>,
+}
+
+/// See `Model::mark`.
+pub struct Mark {
+    pos: usize,
+    prev: [Option<u32>; 2],
+    s: Vec<Vec<f32>>,
+    conv: Vec<Vec<f32>>,
+    ple_hist: Vec<f32>,
+}
+
+impl Mark {
+    /// How many tokens of the text it is after.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
 }
 
 /// See `Model::save`.
@@ -298,7 +317,7 @@ impl Saved {
             *at += n * 4;
             Some(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
         };
-        let mut halves: Vec<Vec<Vec<u16>>> = Vec::new();
+        let mut halves: Vec<Vec<List<u16>>> = Vec::new();
         for _ in 0..2 {
             let n = num(&mut at)? as usize;
             let mut list = Vec::new();
@@ -310,12 +329,12 @@ impl Saved {
             }
             halves.push(list);
         }
-        let mut lists: Vec<Vec<Vec<f32>>> = Vec::new();
+        let mut lists: Vec<Vec<List<f32>>> = Vec::new();
         for _ in 0..4 {
             let n = num(&mut at)? as usize;
             let mut list = Vec::new();
             for _ in 0..n {
-                list.push(floats(&mut at)?);
+                list.push(List::from(floats(&mut at)?));
             }
             lists.push(list);
         }
@@ -554,8 +573,64 @@ impl<'a> Model<'a> {
 
     /// Forgets the conversation.
     pub fn reset(&mut self) {
-        self.st = State::new(&self.cfg);
+        // (the attention layers' lists keep their memory: it may have been
+        // given by hand, outside the heap, and as much again would not
+        // fit in the heap)
+        let fresh = State::new(&self.cfg);
+        let st = &mut self.st;
+        for l in st.k.iter_mut().chain(st.v.iter_mut()) {
+            l.clear();
+        }
+        for l in st.idx_raw.iter_mut().chain(st.idx_pool.iter_mut()) {
+            l.clear();
+        }
+        (st.pos, st.prev, st.s, st.conv, st.ple_hist) = (fresh.pos, fresh.prev, fresh.s, fresh.conv, fresh.ple_hist);
+        self.spec = None;
         self.make_room();
+    }
+
+    /// A point of the text to come back to with `back_to`: what the
+    /// recurrent layers have made of the text so far (about 60 MiB), and
+    /// how far it is. Attention remembers each token apart, so nothing of
+    /// it need be kept. `old`: an earlier mark, whose memory is used again.
+    pub fn mark(&self, old: Option<Mark>) -> Mark {
+        let mut m = old.unwrap_or(Mark { pos: 0, prev: [None; 2], s: Vec::new(), conv: Vec::new(), ple_hist: Vec::new() });
+        let st = &self.st;
+        (m.pos, m.prev) = (st.pos, st.prev);
+        for (to, from) in [(&mut m.s, &st.s), (&mut m.conv, &st.conv)] {
+            to.resize_with(from.len(), Vec::new);
+            for (t, f) in to.iter_mut().zip(from.iter()) {
+                t.clear();
+                t.extend_from_slice(f);
+            }
+        }
+        m.ple_hist.clear();
+        m.ple_hist.extend_from_slice(&st.ple_hist);
+        m
+    }
+
+    /// Goes back to `m`: as if the text after it had not been read. Only
+    /// where what has been read since is the text `m` was made in, and
+    /// goes on from it (the caller knows the tokens).
+    pub fn back_to(&mut self, m: &Mark) {
+        let st = &mut self.st;
+        assert!(m.pos <= st.pos);
+        (st.pos, st.prev) = (m.pos, m.prev);
+        for (ai, a) in self.layers.iter().filter_map(|l| l.attn.as_ref()).enumerate() {
+            st.k[ai].truncate(st.pos * a.k.rows);
+            st.v[ai].truncate(st.pos * a.v.rows);
+            st.idx_raw[ai].truncate(st.pos * a.idx_k.rows);
+            st.idx_pool[ai].truncate(st.pos / KPOOL * a.idx_k.rows);
+        }
+        for (to, from) in [(&mut st.s, &m.s), (&mut st.conv, &m.conv)] {
+            for (t, f) in to.iter_mut().zip(from.iter()) {
+                t.clear();
+                t.extend_from_slice(f);
+            }
+        }
+        st.ple_hist.clear();
+        st.ple_hist.extend_from_slice(&m.ple_hist);
+        self.spec = None;
     }
 
     /// How many floats each attention layer remembers of one token (keys,
@@ -577,6 +652,40 @@ impl<'a> Model<'a> {
     pub fn room(&mut self, tokens: usize) {
         self.room = tokens;
         self.make_room();
+    }
+
+    /// The bytes `room_in` takes for a conversation of up to `tokens`.
+    pub fn room_bytes(&self, tokens: usize) -> usize {
+        self.remembered().iter().map(|r| [r[0] * tokens * 2, r[1] * tokens * 2, r[2] * tokens * 4, r[3] * (tokens / KPOOL + 1) * 4].iter().map(|b| b + 64).sum::<usize>()).sum()
+    }
+
+    /// Like `room`, in memory given by hand (`len` bytes at `at`, as
+    /// `room_bytes` says), not in the heap: a phone's heap is smaller
+    /// than the memory of a long conversation.
+    ///
+    /// # Safety
+    /// The memory is ordinary memory that nothing else uses while the
+    /// model lives, and `len` is at least `room_bytes(tokens)`.
+    pub unsafe fn room_in(&mut self, tokens: usize, at: usize, len: usize) {
+        assert!(len >= self.room_bytes(tokens));
+        let mut next = at;
+        let mut take = |bytes: usize| {
+            let here = next.next_multiple_of(64);
+            next = here + bytes;
+            here
+        };
+        for (ai, r) in self.remembered().into_iter().enumerate() {
+            let st = &mut self.st;
+            // SAFETY: pieces of the memory given, one after the other, apart
+            unsafe {
+                st.k[ai].place(take(r[0] * tokens * 2) as *mut u16, r[0] * tokens);
+                st.v[ai].place(take(r[1] * tokens * 2) as *mut u16, r[1] * tokens);
+                st.idx_raw[ai].place(take(r[2] * tokens * 4) as *mut f32, r[2] * tokens);
+                st.idx_pool[ai].place(take(r[3] * (tokens / KPOOL + 1) * 4) as *mut f32, r[3] * (tokens / KPOOL + 1));
+            }
+        }
+        debug_assert!(next <= at + len);
+        self.room = tokens;
     }
 
     fn make_room(&mut self) {
@@ -869,12 +978,12 @@ impl State {
         State {
             pos: 0,
             prev: [None, None],
-            k: (0..n_attn).map(|_| Vec::new()).collect(),
-            v: (0..n_attn).map(|_| Vec::new()).collect(),
-            idx_raw: (0..n_attn).map(|_| Vec::new()).collect(),
-            idx_pool: (0..n_attn).map(|_| Vec::new()).collect(),
-            s: (0..n_delta).map(|_| vec![0.0; c.ssm_heads * c.ssm_state * c.ssm_state]).collect(),
-            conv: (0..n_delta).map(|_| vec![0.0; (c.ssm_conv - 1) * conv_ch]).collect(),
+            k: (0..n_attn).map(|_| List::new()).collect(),
+            v: (0..n_attn).map(|_| List::new()).collect(),
+            idx_raw: (0..n_attn).map(|_| List::new()).collect(),
+            idx_pool: (0..n_attn).map(|_| List::new()).collect(),
+            s: (0..n_delta).map(|_| List::from(vec![0.0; c.ssm_heads * c.ssm_state * c.ssm_state])).collect(),
+            conv: (0..n_delta).map(|_| List::from(vec![0.0; (c.ssm_conv - 1) * conv_ch])).collect(),
             ple_hist: vec![0.0; c.ple_conv.saturating_sub(1) * c.ple_ngram * c.n_embd * c.hc],
         }
     }
@@ -1363,7 +1472,7 @@ struct Spec {
     ple_hist: Vec<f32>,
     /// each token's input to the PLE convolution's history
     ple_in: Vec<f32>,
-    conv: Vec<Vec<f32>>,
+    conv: Vec<List<f32>>,
     dn: Vec<DnRec>,
 }
 

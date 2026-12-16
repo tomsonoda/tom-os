@@ -956,6 +956,12 @@ impl Wm {
             && self.win(id).is_some_and(|w| has_view(w.tty))
     }
 
+    /// Whether the user sees the window: on a phone, the app shown, not
+    /// one behind it or among the cards (windows side by side are all seen).
+    fn in_front(&self, id: Id) -> bool {
+        self.layout != LAYOUT_FULL || (!self.overview && self.focused() == Some(id))
+    }
+
     fn sliding(&self) -> bool {
         self.gesture || self.anim || self.slide_off != 0 || self.vanim
     }
@@ -2327,6 +2333,24 @@ pub fn app_flip(fps: f64) -> Result<bool, GfxError> {
         if now() - last_flip() >= frame {
             break;
         }
+    }
+    // An app that is not in front (the user went home, or to the cards)
+    // stands still here: its game waits, its sounds stop, and its clock
+    // leaves the time out, so that it goes on where it was when it comes
+    // back. Every app is paused so, whether it has a pause of its own.
+    if !WM.with(|wm| wm.in_front(id)) {
+        crate::sound::stop(crate::run::owner());
+        let from = now();
+        loop {
+            if crate::run::stopped().is_some() {
+                return Ok(true);
+            }
+            sched::idle();
+            if WM.with(|wm| wm.in_front(id) || wm.win(id).is_none()) {
+                break;
+            }
+        }
+        crate::run::paused_for(now() - from);
     }
     WM.with(|wm| {
         if let Some(w) = wm.win_mut(id) {
