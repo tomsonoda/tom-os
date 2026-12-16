@@ -18,7 +18,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use super::mmio::Registers;
 use super::qcom;
@@ -191,6 +191,7 @@ impl Speakers {
 
     fn poll(&mut self, mix: &mut dyn FnMut(&mut [i16])) {
         self.ahead = self.ahead.saturating_sub(self.graph.played());
+        battery_poll(&mut self.graph.adsp);
         if let Some(step) = self.keys.pressed() {
             self.level = self.level.saturating_add_signed(step).min(LEVELS);
             LEVEL.store(self.level as u8, Ordering::Relaxed);
@@ -239,6 +240,64 @@ pub fn poll(mix: &mut dyn FnMut(&mut [i16])) {
                 *c += 480;
             }
         });
+    }
+}
+
+// ------------------------------------------------------------ the battery
+
+/// What the battery's manager said last: how full the battery is (in
+/// hundredths of a percent), and whether it is charging; u32::MAX: not
+/// known (yet).
+static CHARGE: AtomicU32 = AtomicU32::new(u32::MAX);
+static CHARGING: AtomicU8 = AtomicU8::new(0);
+/// when it was asked last
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// the battery's manager's messages: from whom, a request (and its
+/// answer), "get a property of the battery", and the properties
+const BATTMGR: u32 = 32778;
+const REQUEST: u32 = 1;
+const PROPERTY_GET: u32 = 0x30;
+const STATUS: u32 = 0;
+const CAPACITY: u32 = 4;
+/// what STATUS says while it charges, and when it is full (as Linux's
+/// POWER_SUPPLY_STATUS_*)
+const STATUS_CHARGING: u32 = 1;
+const STATUS_FULL: u32 = 4;
+
+/// How full the battery is (percent), and whether it is charging; None
+/// until the battery's manager has said.
+pub fn battery() -> Option<(u8, bool)> {
+    let charge = CHARGE.load(Ordering::Relaxed);
+    (charge != u32::MAX).then(|| (((charge + 50) / 100).min(100) as u8, CHARGING.load(Ordering::Relaxed) != 0))
+}
+
+/// Asks the battery's manager now and then (every 30 seconds; every 2
+/// until it has answered), and takes its answers.
+fn battery_poll(adsp: &mut adsp::Adsp) {
+    if !adsp.open_channel(adsp::BATTERY) {
+        return;
+    }
+    let now = cpu::time_ms();
+    let every = if CHARGE.load(Ordering::Relaxed) == u32::MAX { 2000 } else { 30_000 };
+    if now >= ASKED.load(Ordering::Relaxed) + every {
+        // (one property at a time: the next is asked at the next poll)
+        let asked = [CAPACITY, STATUS].iter().all(|&property| adsp.offer(adsp::BATTERY, &words(&[BATTMGR, REQUEST, PROPERTY_GET, 0, property, 0])));
+        if asked {
+            ASKED.store(now, Ordering::Relaxed);
+        }
+    }
+    while let Some(m) = adsp.inbox(adsp::BATTERY).pop_front() {
+        let word = |at: usize| m.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        // the header (from whom, of which kind, what), the property, its value, and an error
+        if word(0) != Some(BATTMGR) || word(8) != Some(PROPERTY_GET) || word(20) != Some(0) {
+            continue;
+        }
+        match (word(12), word(16)) {
+            (Some(CAPACITY), Some(v)) if v <= 10_000 => CHARGE.store(v, Ordering::Relaxed),
+            (Some(STATUS), Some(v)) => CHARGING.store((v == STATUS_CHARGING || v == STATUS_FULL) as u8, Ordering::Relaxed),
+            _ => {}
+        }
     }
 }
 

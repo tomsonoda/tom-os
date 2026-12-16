@@ -482,6 +482,7 @@ struct Wm {
     osk: bool,
     osk_was: bool,
     volume_was: Option<(usize, usize)>,
+    battery_was: Option<(u8, bool)>,
     /// an answer was being written when the screen was last looked at
     writing_was: bool,
     osk_layer: i32,
@@ -571,6 +572,7 @@ static WM: KCell<Wm> = KCell::new(Wm {
     osk: false,
     osk_was: false,
     volume_was: None,
+    battery_was: None,
     writing_was: false,
     osk_layer: 0,
     osk_out: Vec::new(),
@@ -649,6 +651,21 @@ fn alloc_pixels(w: i32, h: i32) -> Option<Vec<u32>> {
 /// Large screens get everything drawn twice as big, so text stays readable.
 pub fn default_scale(w: i32, h: i32) -> i32 {
     if w >= 2048 && h >= 1200 { 2 } else { 1 }
+}
+
+/// How full the battery is, in the status bar at `x`: a battery filled as
+/// far as it is (green while it charges, red when little is left), and
+/// the percent; 41 dots wide.
+fn draw_battery(s: &mut Surface, x: i32, percent: u8, charging: bool) {
+    let low = percent <= 15 && !charging;
+    let color = if low { 0xD83A3A } else { COL_BAR_DIM };
+    // the outline, its tip, and what is in it
+    s.fill(x, 7, 12, 10, color);
+    s.fill(x + 1, 8, 10, 8, COL_BAR);
+    s.fill(x + 12, 10, 2, 4, color);
+    let full = (percent as i32 * 8 + 50) / 100;
+    s.fill(x + 2, 9, full.max(1), 6, if charging { 0x3CB44A } else { color });
+    text_at(s, x + 17, 4, &format!("{percent}%"), color);
 }
 
 fn text_at(s: &mut Surface, x: i32, y: i32, text: &str, color: u32) {
@@ -1415,6 +1432,9 @@ impl Wm {
         let t = cpu::unix_time();
         text_at(s, self.sw - ARROW_W - 48, 4, &format!("{:02}:{:02}", t / 3600 % 24, t / 60 % 60), COL_BAR_DIM);
         self.draw_ime(s, self.sw - ARROW_W - 84, 3);
+        if let Some((percent, charging)) = crate::arch::sound::battery() {
+            draw_battery(s, self.sw - ARROW_W - 84 - 45, percent, charging);
+        }
     }
 
     /// The input method indicator: あ when typing becomes kana, A otherwise.
@@ -1645,8 +1665,9 @@ impl Wm {
                 self.damage(0, self.area_y(), self.sw, self.area_h());
             }
         }
-        if volume != self.volume_was {
-            self.volume_was = volume;
+        let battery = crate::arch::sound::battery();
+        if volume != self.volume_was || battery != self.battery_was {
+            (self.volume_was, self.battery_was) = (volume, battery);
             let sw = self.sw;
             self.damage(0, 0, sw, STATUS_H);
         }

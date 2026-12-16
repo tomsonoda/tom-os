@@ -106,6 +106,9 @@ fn cmd_info() {
         _ => String::from("no sound driver for this machine yet; /mirror plays it on the computer"),
     };
     kprint!("sound  : {sound}{}\n", if sound::card().is_some() && sound::available() && crate::mirror::on() { ", and where the screen is mirrored" } else { "" });
+    if let Some((percent, charging)) = crate::arch::sound::battery() {
+        kprint!("battery: {percent}%{}\n", if charging { ", charging" } else { "" });
+    }
     let get = |key| lossy(&agent::setting(key));
     if agent::direct() {
         kprint!(

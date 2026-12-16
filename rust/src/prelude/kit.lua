@@ -469,6 +469,98 @@ function ui.pad()
   return out
 end
 
+-- A game controller along the bottom of the screen, laid out as on a
+-- game console: a cross of four arrows on the left (the directions) and
+-- round buttons A and B on the right (the actions). Call it once a frame.
+-- `kinds` says what is there and what each shows: a picture (":turn",
+-- ":drop", ":fire", ":jump" ...) or false where nothing is; by default the
+-- four arrows and A. Returns a table: left, right, up, down, a, b (true
+-- while held), and in .pressed (the frame each is pressed) and .again
+-- (pressed, then again and again while it is held: moving a piece or a
+-- cursor one step at a time). Arrow keys, Z or space (A) and X (B) do the
+-- same where there is a keyboard. kinds.hint: the names of buttons that
+-- glow, so that the player tries them (those not pressed yet).
+-- ui.gamepad_height is how much of the bottom it takes.
+--   local c = ui.gamepad({ up = ":turn", a = ":drop" })   -- falling blocks
+--   if c.again.left then move(-1) end  if c.pressed.up then turn() end
+ui.gamepad_height = 190
+local held_for = {}
+function ui.gamepad(kinds)
+  kinds = kinds or {}
+  local W, H = gfx.size()
+  local h = ui.gamepad_height
+  local y0 = H - h
+  later[#later + 1] = function() gfx.rect(0, y0, W, h, 0x202020) end
+  local s = math.min((h - 16) // 3, W // 7)
+  local cx, cy = 12 + s + s // 2, y0 + h // 2
+  local out, pressed, again = {}, {}, {}
+  local function each(name, on)
+    local n = on and (held_for[name] or 0) + 1 or 0
+    held_for[name] = n
+    out[name], pressed[name] = on, n == 1
+    -- (again after a third of a second, then every fourth frame)
+    again[name] = n == 1 or (n >= 20 and (n - 20) % 4 == 0)
+  end
+  local function glow(name, draw)
+    if kinds.hint and kinds.hint[name] and frame % 40 < 20 then later[#later + 1] = draw end
+  end
+  local function kind(name, default)
+    local k = kinds[name]
+    if k == false then return nil end
+    return k or default
+  end
+  -- the cross
+  local arms = {
+    { "up", ":up", cx - s // 2, cy - s // 2 - s, "up" },
+    { "down", ":down", cx - s // 2, cy + s // 2, "down" },
+    { "left", ":left", cx - s // 2 - s, cy - s // 2, "left" },
+    { "right", ":right", cx + s // 2, cy - s // 2, "right" },
+  }
+  later[#later + 1] = function() gfx.rect(cx - s // 2, cy - s // 2, s, s, 0x3A4A6A) end
+  for _, a in ipairs(arms) do
+    local k = kind(a[1], a[2])
+    local on = false
+    if k then
+      on = ui.held(a[3], a[4], s, s, k)
+      local x, y = a[3], a[4]
+      glow(a[1], function()
+        gfx.box(x + 1, y + 1, s - 2, s - 2, 0xFFD040)
+        gfx.box(x + 2, y + 2, s - 4, s - 4, 0xFFD040)
+      end)
+    end
+    each(a[1], on or (k ~= nil and gfx.key(a[5])) or false)
+  end
+  -- the round buttons: A on the right, B below and left of it
+  local r = math.min(s * 3 // 4 + 6, (W // 2 - 24) // 4)
+  local buttons = {
+    { "a", ":ok", W - 16 - r, cy - r // 2, 0x8A3A3A, { "z", "space" } },
+    { "b", nil, W - 28 - 3 * r, cy + r // 2, 0x3A6A8A, { "x" } },
+  }
+  for _, b in ipairs(buttons) do
+    local k = kind(b[1], b[2])
+    local on = false
+    if k then
+      local x, y, d = b[3] - r, b[4] - r, 2 * r
+      on = finger_on(box(x, y, d, d), x, y, d, d)
+      if target then target(b[3], b[4], d, d, k, "held") end
+      local bx, by, color = b[3], b[4], b[5]
+      later[#later + 1] = function()
+        gfx.circle(bx, by, r, on and 0xFFFFFF or color, true)
+        gfx.circle(bx, by, r, 0x000000)
+        label(bx - r, by - r, d, d, k, on and 0x000000 or 0xFFFFFF, 2)
+      end
+      glow(b[1], function()
+        gfx.circle(bx, by, r - 2, 0xFFD040)
+        gfx.circle(bx, by, r - 3, 0xFFD040)
+      end)
+      for _, key in ipairs(b[6]) do on = on or gfx.key(key) end
+    end
+    each(b[1], on)
+  end
+  out.pressed, out.again = pressed, again
+  return out
+end
+
 -- An analog stick: a round pad at cx, cy of radius r that a thumb pushes
 -- in any direction, as far as it likes. Returns x, y from -1 to 1 (x to
 -- the right, y up: forward), 0, 0 when it is let go; how far it is pushed

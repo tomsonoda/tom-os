@@ -10,6 +10,12 @@ pub fn init() -> bool {
 pub fn start() {}
 
 /// (No volume buttons here.)
+/// How full the battery is (percent), and whether it is charging: not
+/// known here.
+pub fn battery() -> Option<(u8, bool)> {
+    None
+}
+
 pub fn volume_shown() -> Option<(usize, usize)> {
     None
 }

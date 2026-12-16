@@ -179,6 +179,9 @@ pub struct Adsp {
 pub const AUDIO: usize = 0;
 const START: usize = 1;
 const PACKETS: usize = 2;
+/// and the battery's manager (its "pmic_glink": Linux's pmic_glink.c and
+/// qcom_battmgr.c), which is in the processor too
+pub const BATTERY: usize = 3;
 
 impl Adsp {
     /// Starts the processor and its audio part. `scratch`: 0x6000 bytes.
@@ -232,6 +235,10 @@ impl Adsp {
         a.start_audio_part(scratch + 0x5000)?;
         note("audio part started");
         a.wait(3000, |_| false);
+        // (without it there is still sound)
+        if let Err(why) = a.open("PMIC_RTR_ADSP_APPS", &[(0x400, 4)]) {
+            note(&why);
+        }
         Ok(a)
     }
 
@@ -460,6 +467,25 @@ impl Adsp {
         m.extend_from_slice(data);
         self.command(9, ours, buffer.1, &m);
         true
+    }
+
+    /// Sends `data` on a channel if it is open and the processor has room
+    /// for it now; otherwise asks for room (for a later try) and gives
+    /// false. Never waits.
+    pub fn offer(&mut self, channel: usize, data: &[u8]) -> bool {
+        let Some(c) = self.channels.get(channel).filter(|c| c.confirmed && c.theirs.is_some()) else { return false };
+        let len = data.len() as u32;
+        if !c.buffers.iter().any(|b| b.0 >= len) {
+            let ours = c.ours as u16;
+            self.command(7, ours, len, &[]);
+            return false;
+        }
+        self.send(channel, data, false)
+    }
+
+    /// Whether a channel is open.
+    pub fn open_channel(&self, channel: usize) -> bool {
+        self.channels.get(channel).is_some_and(|c| c.confirmed && c.theirs.is_some())
     }
 
     /// From now on nothing waits.

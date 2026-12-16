@@ -22,6 +22,12 @@ pub fn volume_shown() -> Option<(usize, usize)> {
     (changed != 0 && crate::cpu::time_ms() < changed + 1500).then_some((level, most))
 }
 
+/// How full the battery is (percent), and whether it is charging, once
+/// the battery's manager (in the audio processor) has said.
+pub fn battery() -> Option<(u8, bool)> {
+    audio::battery()
+}
+
 pub fn name() -> &'static str {
     match audio::state() {
         2 => "the phone's speakers",

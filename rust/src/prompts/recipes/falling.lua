@@ -1,13 +1,15 @@
 -- A falling-block puzzle: pieces of four squares fall into a well; a
--- full row is cleared. Buttons move, turn and drop. The well is a table
--- of rows, each a table of colours (0: empty).
+-- full row is cleared. A game controller (ui.gamepad) as on a console:
+-- the cross on the left moves the piece (up, with the turning picture,
+-- turns it; down brings it down faster), A on the right drops it. The
+-- well is a table of rows, each a table of colours (0: empty).
 -- It teaches itself while it is played: the buttons show pictures of
 -- what they do, a button not yet tried glows until it is pressed once,
 -- a shadow shows where the piece will land, and the first pieces fall
 -- slowly. The music is its own (never another game's).
 local W, H = gfx.mode("Blocks")
 local COLS, ROWS = 10, 20
-local PAD = 110
+local PAD = ui.gamepad_height
 local S = math.min((W - 20) // COLS, (H - PAD - 40) // ROWS) -- a square
 local OX, OY = (W - COLS * S) // 2, 32
 local SHAPES = {
@@ -123,28 +125,30 @@ reset()
 while true do
   frame = frame + 1
   music.loop(THEME)
-  local y, bw = H - PAD + 10, W // 4
-  -- (pictures, not words: they say what each does, in any language)
-  local names = { "left", "turn", "drop", "right" }
-  local left = ui.button(4, y, bw - 8, PAD - 20, ":left")
-  local turn = ui.button(bw + 4, y, bw - 8, PAD - 20, ":turn")
-  local drop = ui.button(2 * bw + 4, y, bw - 8, PAD - 20, ":drop", 0x8A3A3A)
-  local right = ui.button(3 * bw + 4, y, bw - 8, PAD - 20, ":right")
-  for i, pressed in ipairs({ left, turn, drop, right }) do
-    if pressed then tried[names[i]] = true end
+  -- (pictures, not words: they say what each does, in any language;
+  -- those not tried yet glow, while the game goes on)
+  local hint = {}
+  for _, name in ipairs({ "left", "right", "up", "down", "a" }) do
+    if not tried[name] and not over then hint[name] = true end
+  end
+  local c = ui.gamepad({ up = ":turn", down = ":down", a = ":drop", hint = hint })
+  for name, pressed in pairs(c.pressed) do
+    if pressed then tried[name] = true end
   end
   if not over then
-    if left then try(-1, 0) end
-    if right then try(1, 0) end
-    if turn then try(0, 0, true) end
-    if drop then
+    -- (held, a piece goes on moving: c.again)
+    if c.again.left then try(-1, 0) end
+    if c.again.right then try(1, 0) end
+    if c.pressed.up then try(0, 0, true) end
+    if c.again.down and not try(0, 1) then land() end
+    if c.pressed.a then
       while try(0, 1) do end
       land()
     else
       timer = timer + 1
       -- (slow at first, while the buttons are learnt; faster with every
       -- row cleared)
-      if timer >= math.max(8, (tried.drop and 40 or 60) - lines * 2) then
+      if timer >= math.max(8, (tried.a and 40 or 60) - lines * 2) then
         timer = 0
         if not try(0, 1) then land() end
       end
@@ -164,15 +168,6 @@ while true do
     end
     for _, c in ipairs(cells(piece)) do
       if c[2] >= 0 then gfx.rect(OX + c[1] * S, OY + c[2] * S, S - 1, S - 1, piece.color) end
-    end
-    -- a button not tried yet glows, so that the player tries it
-    if frame % 40 < 20 then
-      for i, name in ipairs(names) do
-        if not tried[name] then
-          gfx.box((i - 1) * bw + 1, y - 3, bw - 2, PAD - 14, 0xFFD040)
-          gfx.box((i - 1) * bw + 2, y - 2, bw - 4, PAD - 16, 0xFFD040)
-        end
-      end
     end
   end
   gfx.text(8, 8, "SCORE " .. score .. "   LINES " .. lines, 0xFFFFFF)
