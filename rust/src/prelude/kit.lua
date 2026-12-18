@@ -170,6 +170,12 @@ function icons.fire(cx, cy, r, t, c)
     thick(cx + math.cos(a) * r * 0.5, cy + math.sin(a) * r * 0.5, cx + math.cos(a) * r * 0.85, cy + math.sin(a) * r * 0.85, math.max(2, t // 2), c)
   end
 end
+function icons.sword(cx, cy, r, t, c)
+  -- a blade from the lower left up to the right, its guard and its grip
+  thick(cx - r * 0.35, cy + r * 0.35, cx + r * 0.75, cy - r * 0.75, math.max(3, t), c)
+  thick(cx - r * 0.65, cy + r * 0.05, cx - r * 0.05, cy + r * 0.65, math.max(3, t), c)
+  thick(cx - r * 0.4, cy + r * 0.4, cx - r * 0.8, cy + r * 0.8, math.max(4, t + 1), c)
+end
 function icons.play(cx, cy, r, t, c) tri(c, cx + r * 0.8, cy, cx - r * 0.55, cy - r * 0.8, cx - r * 0.55, cy + r * 0.8) end
 function icons.pause(cx, cy, r, t, c)
   fill(cx - r * 0.6, cy - r * 0.75, r * 0.4, r * 1.5, c)
@@ -237,6 +243,7 @@ end
 icons.restart, icons.retry, icons.rotate, icons.reset = icons.again, icons.again, icons.turn, icons.again
 icons.check, icons.yes, icons.no, icons.cancel, icons.cross = icons.ok, icons.ok, icons.close, icons.close, icons.close
 icons.start, icons.shoot, icons.add, icons.remove, icons.hint = icons.play, icons.fire, icons.plus, icons.minus, icons.help
+icons.attack, icons.strike = icons.sword, icons.sword
 
 -- The names of the pictures, for the program and for whoever writes one.
 ui.icons = {}
@@ -469,6 +476,19 @@ function ui.pad()
   return out
 end
 
+-- A blinking glow round a part of the screen (x, y, w, h): round the
+-- button to press now, or one not tried yet, so that the eye goes there
+-- and the player tries it. Call it in the frames it should glow.
+function ui.glow(x, y, w, h, color)
+  if frame % 40 >= 22 then return end
+  color = color or 0xFFD040
+  later[#later + 1] = function()
+    gfx.box(x - 4, y - 4, w + 8, h + 8, color)
+    gfx.box(x - 3, y - 3, w + 6, h + 6, color)
+    gfx.box(x - 2, y - 2, w + 4, h + 4, color)
+  end
+end
+
 -- A game controller along the bottom of the screen, laid out as on a
 -- game console: a cross of four arrows on the left (the directions) and
 -- round buttons A and B on the right (the actions). Call it once a frame.
@@ -604,6 +624,15 @@ function ui.stick(cx, cy, r)
     if gfx.key("up") then y = 1 elseif gfx.key("down") then y = -1 end
   end
   box(cx - r, cy - r, 2 * r, 2 * r)
+  -- (it glows until it is first pushed: that is the first thing to try)
+  if x ~= 0 or y ~= 0 then st.tried = true end
+  if not st.tried and frame % 40 < 22 then
+    later[#later + 1] = function()
+      gfx.circle(cx, cy, r + 3, 0xFFD040)
+      gfx.circle(cx, cy, r + 4, 0xFFD040)
+      gfx.circle(cx, cy, r + 5, 0xFFD040)
+    end
+  end
   -- (tried out of sight: a finger held on it pushes it forward)
   if target then target(cx, cy, 2 * r, 2 * r, ":stick", "stick") end
   later[#later + 1] = function()
@@ -989,6 +1018,48 @@ function g3d.ball(x, y, z, r, color)
   xs, ys = inside_area(xs, ys)
   if not xs then return end
   shown[#shown + 1] = { depth = depth, x = xs, y = ys, color = shade(color or 0xFFFFFF, 1, depth) }
+end
+
+-- A column of light standing on x, y, z, `high` tall (8): a goal seen
+-- from afar, over the trees, so that the player knows where to go.
+function g3d.beacon(x, y, z, color, high)
+  high = high or 8
+  local pulse = 0.08 + 0.03 * sin(frame / 6)
+  g3d.box(x, y, z, pulse, high, pulse, color or 0xFFF0A0)
+end
+
+-- An arrow that leads to x, y, z: bouncing over it while it is in view,
+-- and at the edge of the view, pointing the way, while it is not (beside
+-- or behind the camera). Drawn on top of the world. True when in view.
+function g3d.guide(x, y, z, color)
+  color = color or 0xFFE040
+  local ax, ay, w, h = area()
+  local px, py = g3d.project(x, y, z)
+  if px and px >= ax + 24 and px <= ax + w - 24 and py >= ay + 48 and py <= ay + h - 16 then
+    local top = floor(py - 52 - math.abs(frame % 30 - 15))
+    later[#later + 1] = function()
+      tri(0x000000, px, top + 36, px - 21, top - 3, px + 21, top - 3)
+      tri(color, px, top + 31, px - 17, top, px + 17, top)
+    end
+    return true
+  end
+  -- the way to it as seen on the screen: right is right, ahead is up
+  local vx, _, vz = view(x, y, z)
+  local dx, dy = vx, -vz
+  if px and vz > 0 then dx, dy = px - (ax + w / 2), py - (ay + h / 2) end
+  local len = sqrt(dx * dx + dy * dy)
+  if len < 0.001 then return false end
+  dx, dy = dx / len, dy / len
+  local k = math.min((w / 2 - 40) / math.max(math.abs(dx), 0.001), (h / 2 - 40) / math.max(math.abs(dy), 0.001))
+  -- (it moves a little towards the way it points, again and again)
+  k = k - math.abs(frame % 30 - 15) / 2
+  local ex, ey = ax + w / 2 + dx * k, ay + h / 2 + dy * k
+  local nx, ny = -dy, dx
+  later[#later + 1] = function()
+    tri(0x000000, ex + dx * 31, ey + dy * 31, ex - dx * 18 + nx * 24, ey - dy * 18 + ny * 24, ex - dx * 18 - nx * 24, ey - dy * 18 - ny * 24)
+    tri(color, ex + dx * 26, ey + dy * 26, ex - dx * 14 + nx * 20, ey - dy * 14 + ny * 20, ex - dx * 14 - nx * 20, ey - dy * 14 - ny * 20)
+  end
+  return false
 end
 
 -- The sky above the horizon and the ground below it, over the whole

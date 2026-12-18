@@ -144,7 +144,7 @@ pub fn rehearsal_cramped(text: &str, need: i32, w: i32, h: i32) {
     CRAMPED.with(|c| {
         c.get_or_insert_with(|| if need < 0 {
             alloc::format!(
-                "the button \"{text}\" asks for a picture that does not exist, so its words are shown instead. The pictures are :left, :right, :up, :down, :turn, :again, :drop, :jump, :fire, :play, :pause, :stop, :ok, :close, :plus, :minus, :sound, :mute, :home, :menu, :back, :next, :star, :heart, :music and :help (a word may follow, \":play Start\")."
+                "the button \"{text}\" asks for a picture that does not exist, so its words are shown instead. The pictures are :left, :right, :up, :down, :turn, :again, :drop, :jump, :fire, :play, :pause, :stop, :ok, :close, :plus, :minus, :sound, :mute, :home, :menu, :back, :next, :star, :heart, :music, :sword and :help (a word may follow, \":play Start\")."
             )
         } else {
             alloc::format!(
