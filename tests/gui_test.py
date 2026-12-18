@@ -246,9 +246,11 @@ def main():
 
         def agent_launch():
             vm.command("make me a greeter app", "Done. Run it with /run greet", PROMPT)
+            # (started when the work is done: an app started while the
+            # model goes on stands still)
             vm.command("launch", "[launch_app] apps/greet/main.lua",
-                       "launch result: the app started without errors and is running in its own window",
-                       PROMPT)
+                       "launch result: the app passed a test run", "It is started for the user when the work",
+                       "[launch_app] apps/greet/main.lua", PROMPT)
             vm.command("/kill 99", "usage: /kill", PROMPT)
             vm.command("/ps", "greet", PROMPT)
             mon.keys("q", "ret")       # the greeter quits on "q"

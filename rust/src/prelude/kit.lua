@@ -30,8 +30,8 @@ local boxes, last_boxes = {}, {}
 -- (When a program is tried out of sight, the taps are told where the
 -- buttons are, so that each one is pressed, and when ui draws its own
 -- parts, which are not the app's.)
-local target, ui_drawing, cramped, level = gfx.__target, gfx.__ui, gfx.__cramped, gfx.__level
-gfx.__target, gfx.__ui, gfx.__cramped, gfx.__level = nil, nil, nil, nil
+local target, ui_drawing, cramped, level, view3d = gfx.__target, gfx.__ui, gfx.__cramped, gfx.__level, gfx.__view3d
+gfx.__target, gfx.__ui, gfx.__cramped, gfx.__level, gfx.__view3d = nil, nil, nil, nil, nil
 -- (the button of ui.message lies over the game on purpose)
 local modal = false
 local flip = gfx.flip
@@ -605,7 +605,7 @@ function ui.stick(cx, cy, r)
   end
   box(cx - r, cy - r, 2 * r, 2 * r)
   -- (tried out of sight: a finger held on it pushes it forward)
-  if target then target(cx, cy - (r * 7) // 10, 2 * r, 2 * r, ":stick", "held") end
+  if target then target(cx, cy, 2 * r, 2 * r, ":stick", "stick") end
   later[#later + 1] = function()
     gfx.circle(cx, cy, r, 0x2A3550, true)
     gfx.circle(cx, cy, r, 0x8090B0)
@@ -802,7 +802,12 @@ local fog_color, fog_far
 -- the light: from above, a little from the front left
 local LX, LY, LZ = -0.36, 0.86, -0.36
 
+-- (tried out of sight: where the camera of this frame is, the eyes or
+-- behind a character, which must then be drawn there)
+local eyes, hero = false, nil
+
 function g3d.camera(x, y, z, yaw, pitch, fov)
+  eyes, hero = true, nil
   cam.x, cam.y, cam.z = x or 0, y or 0, z or 0
   cam.yaw, cam.pitch, cam.fov = yaw or 0, pitch or 0, fov or 70
   cy, sy, cp, sp = cos(cam.yaw), sin(cam.yaw), cos(cam.pitch), sin(cam.pitch)
@@ -824,6 +829,7 @@ function g3d.follow(x, y, z, yaw, dist, height, fov)
   -- what stands between the camera and the character (a tree, a wall)
   -- is cut away, so that the character is always seen
   near = math.sqrt(dist * dist + height * height) * 0.7
+  eyes, hero = false, { x, y, z }
 end
 
 -- A distance to fade into `color` by (things at `far` are all that color).
@@ -996,6 +1002,29 @@ end
 
 -- Draws what was given since the last g3d.draw, the far things first.
 function g3d.draw()
+  -- (tried out of sight: is anything drawn where the camera behind a
+  -- character looks, as far away as the character is?)
+  if view3d and #shown > 0 and (eyes or hero) then
+    if hero then
+      local hx, hy = g3d.project(hero[1], hero[2] + 0.8, hero[3])
+      local _, _, d = view(hero[1], hero[2] + 0.8, hero[3])
+      local seen = false
+      for _, s in ipairs(shown) do
+        if hx and math.abs(s.depth - d) < 2 then
+          local x0, x1, y0, y1 = math.huge, -math.huge, math.huge, -math.huge
+          for i = 1, #s.x do
+            x0, x1 = math.min(x0, s.x[i]), math.max(x1, s.x[i])
+            y0, y1 = math.min(y0, s.y[i]), math.max(y1, s.y[i])
+          end
+          if hx >= x0 and hx <= x1 and hy >= y0 and hy <= y1 then seen = true break end
+        end
+      end
+      view3d(seen and "seen" or "unseen")
+    else
+      view3d("eyes")
+    end
+    eyes, hero = false, nil
+  end
   table.sort(shown, function(a, b) return a.depth > b.depth end)
   for _, s in ipairs(shown) do
     local x, y = s.x, s.y

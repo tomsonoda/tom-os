@@ -837,6 +837,11 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
             run::rehearsal_cramped(&text, int(lua, a, 1)?, int(lua, a, 2)?, int(lua, a, 3)?);
             Ok(vec![])
         })?;
+        // (a frame of a 3D world, and whether its hero was seen)
+        lua.register("gfx.__view3d", |lua, a| {
+            run::rehearsal_view3d(&String::from_utf8_lossy(&display(lua, a.first())));
+            Ok(vec![])
+        })?;
         // (a level that cannot be played through)
         lua.register("gfx.__level", |lua, a| {
             run::rehearsal_level(&String::from_utf8_lossy(&display(lua, a.first())));

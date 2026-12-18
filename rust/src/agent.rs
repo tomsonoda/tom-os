@@ -837,6 +837,10 @@ fn given(path: &[u8], error: &str) -> String {
     if !shown.is_empty() {
         return shown;
     }
+    let shown = drawn_by(path, error);
+    if !shown.is_empty() {
+        return shown;
+    }
     let Some(name) = ["(local '", "(global '", "(upvalue '", "(field '"]
         .iter()
         .find_map(|k| error.split_once(k).and_then(|(_, rest)| rest.split_once('\'')).map(|(n, _)| n))
@@ -877,6 +881,35 @@ fn given(path: &[u8], error: &str) -> String {
          In `a, b, c = x, y, z` the values go to the names in order: count them.",
         lines.join("\n")
     )
+}
+
+/// For a mistake about a text on the screen ("the text \"Collect rupees,
+/// open the\" at x = 10 ..."): the lines of the program that write it. A
+/// text is told as it is shown, which a small model does not find in its
+/// program, so it moves some other text, or none.
+fn drawn_by(path: &[u8], error: &str) -> String {
+    let Some(shown) = error.strip_prefix("the text \"").and_then(|r| r.split_once('"')).map(|(t, _)| t) else {
+        return String::new();
+    };
+    // (the start of it: what comes later may be a number or a word the
+    // program puts in, or the text may go on in the next line)
+    let start: String = shown.chars().take_while(|c| !c.is_ascii_digit()).take(14).collect();
+    let start = start.trim();
+    if start.chars().count() < 3 {
+        return String::new();
+    }
+    let Some(text) = fs::read(path) else { return String::new() };
+    let lines: Vec<String> = String::from_utf8_lossy(&text)
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains(start))
+        .take(4)
+        .map(|(i, l)| format!("line {}: {}", i + 1, l.trim()))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("\nThe text is written by:\n{}", lines.join("\n"))
 }
 
 /// For a mistake in how the program is written ("main.lua:51: 'end'
@@ -1303,6 +1336,13 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
                     let text = format!("the app was not started: in a test run (out of sight, with taps at many places) it stopped with an error: {e}\nCorrect the place that is wrong with edit_file (or write the whole file again with write_file), then call launch_app again.").into_bytes();
                     return if others { from_others(text) } else { text };
                 }
+                // (on the screen: started when the work is done, not now:
+                // an app started while the model goes on stands still)
+                if wm::active() {
+                    LAUNCH.with(|l| *l = Some(p.to_vec()));
+                    let text = b"the app passed a test run (out of sight, with taps at many places): no error. It is started for the user when the work on this request is done. Go on with what is left to do; when all is done, tell the user in a sentence or two what the app is and how to use it.".to_vec();
+                    return if others { from_others(text) } else { text };
+                }
                 match apps::launch(p) {
                     Ok(Started::Finished) => b"the app ran and exited normally".to_vec(),
                     Ok(Started::Running) => b"the app started without errors and is running in its own window".to_vec(),
@@ -1511,6 +1551,17 @@ fn heading_says(design: &[u8], heading: &str, value: &str) -> bool {
 fn is_3d(design: &[u8]) -> bool {
     heading_says(design, "kind", "3d")
 }
+/// A 3D design seen through the eyes (a maze, a drive, a flight, aiming).
+fn through_eyes(design: &[u8]) -> bool {
+    let design = String::from_utf8_lossy(design).to_lowercase();
+    ["first-person", "first person", "cockpit", "through the eyes"].iter().any(|w| design.contains(w))
+}
+/// Whether the work was given the app of a hero seen from behind (the 3D
+/// action app) to start from.
+fn hero_behind(work: &[Message]) -> bool {
+    let first = RECIPES.iter().find(|r| r.0 == "action3d").and_then(|r| r.1.lines().next()).unwrap_or("-");
+    work.first().and_then(|m| m.content.as_deref()).is_some_and(|c| find(c, first.as_bytes()).is_some())
+}
 
 /// An answer without the thoughts some models write into it all the same
 /// (up to "</think>").
@@ -1586,6 +1637,7 @@ fn run_turn(conv: &mut Vec<Message>, user_text: &[u8]) {
         }
         // (something else asked: the work that stopped is left as it is)
         forget_work();
+        LAUNCH.with(|l| *l = None);
     }
     let mark = conv.len();
     let mut asked = user_text.to_vec();
@@ -1662,6 +1714,19 @@ enum Phase {
     Work,
 }
 
+/// The app the model asked to start while it worked (launch_app on the
+/// screen): started when the work is done.
+static LAUNCH: KCell<Option<Vec<u8>>> = KCell::new(None);
+
+/// Starts the app the model asked for, now that the work is done.
+fn launch_asked() {
+    let Some(path) = LAUNCH.with(Option::take) else { return };
+    note(&format!("  [launch_app] {}", plain_line(&path)));
+    if let Err(e) = apps::launch(&path) {
+        kprint!("{}  [app error] {e}\n{}", ui::ERROR, ui::END);
+    }
+}
+
 /// Work that stopped, kept until "continue" (only the shell's thread).
 static PENDING: KCell<Option<Pending>> = KCell::new(None);
 
@@ -1687,7 +1752,7 @@ fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
                 // through the eyes where the design says so, otherwise
                 // from behind its hero
                 if !p.recipe_given && wm::active() && is_3d(&design) {
-                    let eyes = ["first-person", "first person", "cockpit", "through the eyes"].iter().any(|w| String::from_utf8_lossy(&design).to_lowercase().contains(w));
+                    let eyes = through_eyes(&design);
                     if let Some(world) = RECIPES.iter().find(|r| r.0 == if eyes { "world3d" } else { "action3d" }) {
                         p.asked.extend_from_slice(RECIPE_HEAD.as_bytes());
                         p.asked.extend_from_slice(world.1.as_bytes());
@@ -1772,6 +1837,7 @@ fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
                     conv.push(Message { role: "tool", content: Some(result), calls: Vec::new(), tool_call_id: Some(id), raw: None });
                 }
                 p.step += 1;
+                unstick(conv);
                 if most - p.step == LAST_STEPS {
                     if let Some(last) = conv.last_mut().and_then(|m| m.content.as_mut()) {
                         last.extend_from_slice(STEPS_LEFT.as_bytes());
@@ -1791,7 +1857,10 @@ fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
                 p.step += 1;
                 keep_work(conv, &p);
             }
-            Ok(None) => return forget_work(),
+            Ok(None) => {
+                forget_work();
+                return launch_asked();
+            }
             // (the check that failed is made again on "continue")
             Err(e) => {
                 p.q.stage = stage;
@@ -1800,12 +1869,131 @@ fn work_on(conv: &mut Vec<Message>, mut p: Pending) {
         }
     }
     // (what was made is inspected all the same, and the user told)
-    if let Some(path) = written_app(work(conv, p.mark, user_text)) {
-        inspected(&p.q, &path);
-    }
+    let passed = written_app(work(conv, p.mark, user_text)).is_none_or(|path| inspected(&p.q, &path, hero_behind(work(conv, p.mark, user_text))).is_none());
     // ("continue" gives it as many steps again)
     p.step = 0;
     stopped(conv, p, &format!("stopped after {most} steps"));
+    // (what works is there to be used meanwhile)
+    if passed {
+        launch_asked();
+    }
+}
+
+/// What a test run found, as a tool answered after a change: the error,
+/// with its numbers left out (a line or a place moves with each change,
+/// the mistake stays the same).
+fn test_error(result: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(result);
+    let (_, e) = text.split_once("it stopped with an error: ")?;
+    let e = e.split('\n').next().unwrap_or("");
+    Some(e.chars().filter(|c| !c.is_ascii_digit()).collect())
+}
+
+/// A call that changes a file.
+fn changes(c: &ToolCall) -> bool {
+    [&b"write_file"[..], b"edit_file", b"append_file"].contains(&c.name.as_slice())
+}
+
+/// The steps since the last message to the model: the place of each
+/// answer of the model, up to the next one.
+fn steps_since(conv: &[Message]) -> Vec<(usize, usize)> {
+    let since = conv.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    let starts: Vec<usize> = (since + 1..conv.len()).filter(|&i| conv[i].role == "assistant").collect();
+    starts.iter().enumerate().map(|(k, &a)| (a, starts.get(k + 1).copied().unwrap_or(conv.len()))).collect()
+}
+
+/// Changes in a row that left the same error, and after how many the work
+/// is begun afresh.
+const SAME_TOLD: usize = 2;
+const SAME_AFRESH: usize = 3;
+
+const SAME_AGAIN: &str = "\n(This is the same mistake the test run found before your last change: that change did not remove its cause. \
+    Do not make the same kind of change again. Read the numbers in the error (where the thing is, and what it lies under or goes past) \
+    and work out from them where it must go, or look for the cause in another place of the program.)";
+
+/// A small model that does not see why its change did not help changes
+/// the same place again and again, in a conversation that holds every
+/// attempt (and copies it the more, the more there are). After a step
+/// whose test run found again what it found after the changes before it,
+/// or that made a change made before, letter for letter: told once; then
+/// the earlier attempts are taken out of the conversation (the last one
+/// stays), and the model is told what did not help and where to look,
+/// so that it looks at the program afresh.
+fn unstick(conv: &mut Vec<Message>) {
+    let steps = steps_since(conv);
+    let Some(&(last, end)) = steps.last() else { return };
+    if !conv[last].calls.iter().any(changes) {
+        return;
+    }
+    // the same calls as a step before (a change made again)
+    let same_calls = |a: usize, b: usize| {
+        conv[a].calls.len() == conv[b].calls.len() && conv[a].calls.iter().zip(&conv[b].calls).all(|(x, y)| x.name == y.name && x.args == y.args)
+    };
+    let repeated = steps[..steps.len() - 1].iter().any(|&(a, _)| same_calls(a, last));
+    // the same error after the changes in a row before it (steps that only
+    // read come in between)
+    let error_of = |(a, e): (usize, usize)| conv[a + 1..e].iter().filter(|m| m.role == "tool").find_map(|m| m.content.as_deref().and_then(test_error));
+    let Some(error) = error_of((last, end)) else {
+        if repeated {
+            afresh(conv, &steps, None);
+        }
+        return;
+    };
+    let mut same = 0;
+    for &step in steps.iter().rev().filter(|&&(a, _)| conv[a].calls.iter().any(changes)) {
+        if error_of(step).as_ref() != Some(&error) {
+            break;
+        }
+        same += 1;
+    }
+    if repeated || same >= SAME_AFRESH {
+        afresh(conv, &steps, Some(&error));
+    } else if same >= SAME_TOLD {
+        if let Some(text) = conv[last + 1..end].iter_mut().rev().filter(|m| m.role == "tool").find_map(|m| m.content.as_mut()) {
+            text.extend_from_slice(SAME_AGAIN.as_bytes());
+        }
+    }
+}
+
+/// Takes out the steps since the last message to the model but the last
+/// one, and tells the model, at the end of that step, what was tried.
+fn afresh(conv: &mut Vec<Message>, steps: &[(usize, usize)], error: Option<&str>) {
+    let Some(&(last, _)) = steps.last() else { return };
+    let first = steps[0].0;
+    // what the changes taken out did, in a line each
+    let mut tried = Vec::new();
+    for m in &conv[first..last] {
+        for c in m.calls.iter().filter(|c| changes(c)) {
+            let args = json::parse(&c.args);
+            let get = |k: &str| args.as_ref().and_then(|a| a.get(k)).and_then(Json::as_str).map(|v| {
+                let line = v.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).find(|l| !l.is_empty()).unwrap_or(b"");
+                clip(line, 80)
+            });
+            let line = match (c.name.as_slice(), get("old"), get("new")) {
+                (b"edit_file", Some(old), Some(new)) => format!("- changed `{old}` to `{new}`"),
+                _ => format!("- {} {}", lossy(&c.name), get("path").unwrap_or_default()),
+            };
+            if !tried.contains(&line) && tried.len() < 8 {
+                tried.push(line);
+            }
+        }
+    }
+    let n = steps.len() - 1;
+    conv.drain(first..last);
+    let why = match error {
+        Some(e) => format!("the test run found the same mistake after each change ({})", e.trim()),
+        None => String::from("the same change was made again"),
+    };
+    note(&format!("  [going round in circles: {why}; the last {n} steps were taken out, to look at it afresh]"));
+    let text = format!(
+        "\n\n(You have been going round in circles: {why}. Your earlier attempts were taken out of the conversation; the file is as your last change left it. \
+         These did not help:\n{}\nDo not try them again. Read the lines of the program that the mistake is about (read_file with \"from\" and \"to\"), \
+         think about what really causes it, and change that: something other than before.)",
+        if tried.is_empty() { String::from("- (the same call, made again)") } else { tried.join("\n") }
+    );
+    if let Some(t) = conv.last_mut().filter(|m| m.role == "tool").and_then(|m| m.content.as_mut()) {
+        t.extend_from_slice(text.as_bytes());
+    }
 }
 
 /// The work on a request: the conversation from the request on. (A long
@@ -1901,7 +2089,7 @@ fn after_work(q: &mut Quality, conv: &[Message], mark: usize, user_text: &[u8]) 
             }
             Stage::Gate => {
                 let Some(path) = written_app(work(conv, mark, user_text)) else { return Ok(None) };
-                match inspected(q, &path) {
+                match inspected(q, &path, hero_behind(work(conv, mark, user_text))) {
                     // (sent back: at most twice, then the user is told)
                     Some(e) if q.gate_tries < 2 => {
                         q.gate_tries += 1;
@@ -1922,9 +2110,14 @@ fn after_work(q: &mut Quality, conv: &[Message], mark: usize, user_text: &[u8]) 
 /// The inspection of an app before it is handed over: tom-os tries it
 /// itself (out of sight, tapping its buttons and elsewhere) and tells the
 /// user what was checked and whether it passed. The error, if it did not.
-fn inspected(q: &Quality, path: &[u8]) -> Option<String> {
+fn inspected(q: &Quality, path: &[u8], behind: bool) -> Option<String> {
     run::forget_rehearsal();
     let failed = apps::rehearse(path);
+    // (a game given the app of a hero seen from behind, and not designed
+    // to be seen through the eyes, that shows the world only through them)
+    let (eyes, seen, unseen) = run::rehearsal_view3d_report();
+    let first_person = q.design.as_deref().is_some_and(through_eyes);
+    let failed = failed.or_else(|| (behind && !first_person && eyes > 0 && seen + unseen == 0).then(|| String::from(run::HERO_EYES)));
     // (something drawn over an edge was told to the model while it wrote,
     // which may keep it on purpose: a world that scrolls. Not a failure.)
     let edge = failed.as_ref().is_some_and(|e| e.contains("cannot be seen") && !e.starts_with("the text"));

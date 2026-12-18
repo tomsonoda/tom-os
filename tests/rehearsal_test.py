@@ -55,6 +55,13 @@ def main():
              lambda: tried("tiny", "does not work yet", 'the button "x" is 20 x 20 pixels', "too small"))
         step("a game drawn partly under a button is sent back",
              lambda: tried("under", "does not work yet", 'a rectangle at x = ', 'lies partly under the button "FIRE"'))
+        step("text just above the stick's band passes (the stick covers only where it is drawn)",
+             lambda: tried("stickhint", FINE))
+        step("text over the stick is sent back, with where the stick is and the line that writes it",
+             lambda: tried("onstick", "does not work yet", 'lies partly under the button ":stick", which covers x = 20 to 148',
+                           "The text is written by:", 'line 12: gfx.text(10, SY - 8, "Collect rupees"'))
+        step("a 3D game whose camera follows a hero that is not drawn is sent back",
+             lambda: tried("herohidden", "does not work yet", "the camera follows the hero (g3d.follow), but"))
         step("text cut off at the left edge is sent back",
              lambda: tried("cutleft", "does not work yet", 'the text "SCORE 120"'))
         step("Japanese text is measured as it is drawn (16 dots a letter): one that fits passes",
@@ -123,6 +130,11 @@ def main():
             tried("loud", FINE)
             vm.command("/lua print(sound.playing())", "false", PROMPT)
         step("sounds of a program that is tried are not played", silent)
+        def stuck():
+            vm.command("/clear", PROMPT)
+            vm.command("stuck", "going round in circles", "UNSTUCK: 1 steps left, told before True, tried listed True", PROMPT, timeout=120)
+        step("changes that leave the same mistake again and again are taken out, and the model told what did not help", stuck)
+
         print("all %d steps passed" % steps)
     finally:
         vm.proc.kill()

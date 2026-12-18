@@ -77,6 +77,13 @@ def main():
             vm.expect("fixed after the inspection", 60),
             vm.expect("[inspection] passed", 60),
             vm.expect(PROMPT, 60)))
+        step("a 3D game of a hero seen only through the eyes is sent back, to be seen from behind", lambda: (
+            vm.command("/clear", PROMPT),
+            vm.send("plan eyes 3d\n"),
+            vm.expect("[inspection] NOT passed: the world is seen only through the eyes", 240),
+            vm.expect("fixed after the inspection", 60),
+            vm.expect("[inspection] passed", 60),
+            vm.expect(PROMPT, 60)))
         step("a game that makes no sound is sent back, and passes with music", lambda: (
             vm.command("/clear", PROMPT),
             vm.send("plan silent\n"),

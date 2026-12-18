@@ -167,6 +167,30 @@ pub fn rehearsal_level(what: &str) {
     }
 }
 
+/// The frames of a 3D world in a rehearsal: seen through the eyes
+/// (g3d.camera), and from behind a character (g3d.follow) with the
+/// character drawn where the camera looks, or not.
+static VIEW3D: KCell<(u32, u32, u32)> = KCell::new((0, 0, 0));
+/// The same, of the last rehearsal, for the inspection.
+static VIEW3D_REPORT: KCell<(u32, u32, u32)> = KCell::new((0, 0, 0));
+
+/// The kit drew a frame of a 3D world: "eyes", "seen" or "unseen".
+pub fn rehearsal_view3d(kind: &str) {
+    if rehearsing() {
+        VIEW3D.with(|v| match kind {
+            "eyes" => v.0 += 1,
+            "seen" => v.1 += 1,
+            _ => v.2 += 1,
+        });
+    }
+}
+
+/// Frames of the last rehearsal seen through the eyes, from behind a
+/// character that was drawn, and from behind one that was not.
+pub fn rehearsal_view3d_report() -> (u32, u32, u32) {
+    VIEW3D_REPORT.with(|v| *v)
+}
+
 /// The rehearsed program draws a world larger than the screen: it has
 /// drawn a shape a whole screen or more beyond an edge (a map, a level, a
 /// road at x - camera). Its shapes over the edges are then taken as meant.
@@ -304,6 +328,7 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     OVERLAP.with(|o| *o = None);
     CRAMPED.with(|c| *c = None);
     LEVEL.with(|l| *l = None);
+    VIEW3D.with(|v| *v = (0, 0, 0));
     STICKING.with(|s| s.clear());
     PRESSED.with(|p| *p = 0);
     BUTTONS.with(|b| *b = 0);
@@ -319,6 +344,8 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     let overlap = OVERLAP.with(|o| o.take());
     let cramped = CRAMPED.with(|c| c.take());
     let level = LEVEL.with(|l| l.take());
+    let view3d = VIEW3D.with(|v| *v);
+    VIEW3D_REPORT.with(|v| *v = view3d);
     // (a program that waits for something a rehearsal does not give, or one
     // whose frames are slow on a busy machine, is stopped by the time limit:
     // it did not end by itself)
@@ -344,6 +371,8 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
         Ok(()) if cramped.is_some() => Err(cramped.unwrap()),
         // a wall nobody can jump over
         Ok(()) if level.is_some() => Err(level.unwrap()),
+        // a camera behind a character that is not there
+        Ok(()) if view3d.1 + view3d.2 >= 30 && view3d.1 * 2 < view3d.1 + view3d.2 => Err(String::from(HERO_UNSEEN)),
         // a game played with keys on a machine that has none
         Ok(()) if ASKED_KEYS.with(|k| *k) && !ASKED_TOUCH.with(|t| *t) && crate::arch::llm::touch_only() => Err(String::from(
             "the program reads only keys (gfx.key), and this machine has no keyboard: nothing the user does reaches it. Control it with the finger: buttons on the screen (ui.pad() for a player that runs and jumps, ui.held for what is held, ui.button for what is pressed once) or gfx.mouse, read in every frame of the loop."
@@ -360,6 +389,11 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
         r => r,
     }
 }
+
+const HERO_UNSEEN: &str = "the camera follows the hero (g3d.follow), but at the place it is given nothing is drawn in most frames, so the player sees no hero and cannot tell what they move. Draw the hero every frame at exactly the x, y, z given to g3d.follow (y is its feet), before g3d.draw, about 1.8 high: legs, body and head, for example `g3d.box(p.x, p.y, p.z, 0.5, 0.6, 0.4, 0x3A4A8A)`, `g3d.box(p.x, p.y + 0.6, p.z, 0.6, 0.7, 0.45, 0x2E8A3A)`, `g3d.ball(p.x, p.y + 1.55, p.z, 0.3, 0xF2C8A0)`, as the 3D action app does.";
+
+/// What the inspection says of a 3D game of a hero seen through the eyes.
+pub const HERO_EYES: &str = "the world is seen only through the eyes (g3d.camera), so the player never sees the hero they move: a game of a hero who walks, runs, jumps or fights is seen from behind the hero's back. Keep the hero's place (p.x, p.y, p.z, its feet) and its facing, and each frame call `g3d.follow(p.x, p.y, p.z, cam, 6, 3)` instead of g3d.camera (cam: a camera yaw of its own that turns slowly after the hero's), then draw the hero there: legs, body and head (g3d.box, g3d.box, g3d.ball), about 1.8 high. Move the hero where the stick points as seen from the camera (`local dir = cam + math.atan(sx, sy)`), as the 3D action app does.";
 
 /// Runs the program once more, as a probe that holds `hold` (or nothing)
 /// after the ui.held buttons have been up for `settle` frames: the number
@@ -520,7 +554,12 @@ fn overlaps_of_frame(size: (i32, i32)) {
             if (s.2 as i64) * (s.3 as i64) >= big || !crosses((s.0, s.1, s.2, s.3), rb) {
                 continue;
             }
-            let key = alloc::format!("{} at x = {}, y = {} ({} x {}) lies partly under the button \"{}\"", s.4, s.0, s.1, s.2, s.3, b.4);
+            // (where the button is, too: told only where the text is, a model
+            // moves it a little, and again, and still under the button)
+            let key = alloc::format!(
+                "{} at x = {}, y = {} ({} x {}) lies partly under the button \"{}\", which covers x = {} to {}, y = {} to {}",
+                s.4, s.0, s.1, s.2, s.3, b.4, b.0, b.0 + b.2, b.1, b.1 + b.3
+            );
             let short = alloc::format!("{}|{}", s.4, b.4);
             if !seen.contains(&short) {
                 seen.push(short);
@@ -729,8 +768,12 @@ pub fn rehearsal_mouse() -> (i32, i32, bool) {
 }
 
 /// A button the rehearsed program shows, with its middle at (x, y), `w`
-/// by `h` (0: not known), and its text.
+/// by `h` (0: not known), and its text. A stick (kind "stick", held) is
+/// pressed above its middle, so that it is pushed forward; what it covers
+/// on the screen is where it is drawn all the same.
 pub fn rehearsal_target(x: i32, y: i32, w: i32, h: i32, text: &str, kind: &str) {
+    let (mid, stick) = (y, kind == "stick");
+    let (y, kind) = if stick { (y - h * 7 / 20, "held") } else { (y, kind) };
     with_run(|r| {
         let Some(re) = r.rehearsal.as_mut() else { return };
         if kind == "held" {
@@ -746,7 +789,7 @@ pub fn rehearsal_target(x: i32, y: i32, w: i32, h: i32, text: &str, kind: &str) 
         if w > 0 && h > 0 {
             SHOWN_BUTTONS.with(|b| {
                 if b.len() < 256 {
-                    b.push((x - w / 2, y - h / 2, w, h, String::from(text), String::from(kind)));
+                    b.push((x - w / 2, mid - h / 2, w, h, String::from(text), String::from(kind)));
                 }
             });
         }

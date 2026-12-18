@@ -53,8 +53,14 @@ LONG = 0
 
 # A small game that works and is heard (tests/planning_test.py).
 PLAN_GAME_APP = "local W, H = gfx.mode()\nwhile true do\n  music.loop(music.samples.title)\n  gfx.clear(0)\n  gfx.circle(W // 2, H // 2, 8, 0xFFFFFF, true)\n  gfx.flip()\nend\n"
+# A 3D game of a hero seen only through the hero's eyes (tests/planning_test.py).
+EYES_APP = "local W, H = gfx.mode()\nlocal t = 0\nwhile true do\n  music.loop(music.samples.field)\n  t = t + 0.02\n  g3d.camera(0, 1.6, -5, t)\n  g3d.sky(0xA8D8F0, 0x5A9A48)\n  g3d.ball(0, 1, 0, 1, 0xFF0000)\n  g3d.draw()\n  gfx.flip()\nend\n"
 # A small app that works (tests/planning_test.py).
 PLAN_APP = "local W, H = gfx.mode()\nwhile true do\n  gfx.clear(0)\n  gfx.circle(W // 2, H // 2, 8, 0xFFFFFF, true)\n  gfx.flip()\nend\n"
+
+
+# ("stuck": whether the model was told that a change left the same mistake)
+STUCK_TOLD = set()
 
 
 # ("plan flaky": the plan, and the answer after the program is written,
@@ -93,7 +99,9 @@ def reply_for(req):
                 return {"role": "assistant", "content": "Type: game\nKind: 2D, a map seen from above.\nIdea: told of the named game by its kind: %s." % told}, True
             if user_text.startswith("plan broken") or user_text.startswith("plan silent"):
                 return {"role": "assistant", "content": "Type: game\nKind: 2D, nothing needs depth.\nIdea: a ball to catch.\nMusic and sound: the title song."}, True
-            if "flight" in user_text:
+            if user_text.startswith("plan eyes"):
+                return {"role": "assistant", "content": "Type: game\nKind: 3D, a hero who walks a meadow.\nIdea: gather gems.\nControls: a stick.\nScenes: one."}, True
+            if "flight" in user_text.split("\n")[0]:
                 return {"role": "assistant", "content": "Kind: 3D, flying through a world.\nIdea: fly between towers.\nControls: held buttons.\nScenes: one."}, True
             return {"role": "assistant", "content": "Kind: 2D, nothing needs depth.\nIdea: a ball to look at.\nControls: none.\nScenes: one."}, True
         if user_text.startswith("plan "):
@@ -121,6 +129,9 @@ def reply_for(req):
         if not tool_results:
             # ("plan broken": one that ends by itself, which the inspection sends back)
             code = "local W, H = gfx.mode()\ngfx.circle(100, 100, 8, 0xFFFFFF)\ngfx.flip()\n" if user_text.startswith("plan broken") else PLAN_APP
+            if user_text.startswith("plan eyes"):
+                # (a game of a hero seen only through its eyes)
+                code = EYES_APP
             return tool_call("call_plan", "write_file", {"path": "apps/plan/main.lua", "content": code}), True
         if user_text.startswith("plan flaky"):
             flaky("writing")
@@ -203,6 +214,27 @@ def reply_for(req):
         return {"role": "assistant", "content": "long: %d bytes, %d messages, %d requests, %d whole versions, replaced %s, seen then %s, cut %s, removed %s" % (
             len(raw), len(msgs), sum(m["role"] == "user" for m in msgs), whole, "an earlier version of this file" in raw,
             "the file as it was then" in raw, "(cut short)" in raw, "Earlier steps of this work were taken out" in raw)}, False
+
+    if user_text == "stuck" or user_text.startswith("(The user asked: stuck)"):
+        # tests/edit_test.py: a model that changes the wrong place again and
+        # again, the test run finding the same mistake each time
+        if user_text != "stuck":
+            return {"role": "assistant", "content": "giving up"}, False
+        last = tool_results[-1]["content"] if tool_results else ""
+        # (the note on the same mistake is in a step that is taken out later)
+        if any("the same mistake the test run found before" in r["content"] for r in tool_results):
+            STUCK_TOLD.add(True)
+        if "going round in circles" in last:
+            calls = [m for m in msgs[last_user + 1:] if m["role"] == "assistant"]
+            return {"role": "assistant", "content": "UNSTUCK: %d steps left, told before %s, tried listed %s" % (
+                len(calls), bool(STUCK_TOLD),
+                "changed `local n = 1` to `local n = 2`" in last)}, False
+        if not tool_results:
+            return tool_call("call_s0", "write_file", {"path": "apps/stuck/main.lua",
+                                                       "content": "local n = 1\ngfx.mode()\nwhile true do\n  nothing_here(n)\n  gfx.flip()\nend\n"}), False
+        k = len(tool_results)
+        return tool_call("call_s%d" % k, "edit_file", {"path": "apps/stuck/main.lua",
+                                                       "old": "local n = %d" % k, "new": "local n = %d" % (k + 1)}), False
 
     if user_text.startswith("(Your answer was cut off") and "smaller parts" in user_text:
         return {"role": "assistant", "content": "in parts now"}, False
