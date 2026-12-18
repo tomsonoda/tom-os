@@ -14,7 +14,11 @@
 --  * each new thing is met alone, where it is needed: a gem up on a rock
 --    (the jump button glows before it), then a sleeping slime by a gem
 --    (the sword button glows when it is near);
---  * every action is answered at once: a sound, a burst, a "+1".
+--  * every action is answered at once: a sound, a burst, a "+1";
+--  * each thing is known at a glance by its look, made with the ready
+--    models: the gems float, turn and twinkle (things to take), the
+--    slimes have eyes and teeth and turn to the hero (enemies; asleep,
+--    their eyes are shut), the trees, rocks and the old wall stand still.
 local W, H = gfx.mode("Gem Meadow")
 local PAD = 170                       -- the controls; the view is above them
 local SR = 64                         -- the stick's radius
@@ -24,7 +28,7 @@ local BX = W - 20 - 2 * BW            -- the sword button; jump right of it
 local SIZE = 28                       -- the meadow, from -SIZE to SIZE
 local SPEED, GRAVITY, JUMP = 0.16, 0.02, 0.32
 local GOAL = "Gather the 8 gems!"
-local p, cam, trees, rocks, gems, slimes, bursts
+local p, cam, trees, rocks, walls, gems, slimes, bursts
 local hearts, got, hurt, swing, state, t, jumped
 
 -- the shortest turn from angle a to angle b, a part `k` of it
@@ -34,7 +38,7 @@ local function turn(a, b, k)
 end
 
 local function reset()
-  p = { x = 0, y = 0, z = 0, vy = 0, yaw = 0 }
+  p = { x = 0, y = 0, z = 0, vy = 0, yaw = 0, step = 0 }
   cam = 0                             -- the camera's yaw: behind the hero
   -- the first gems straight ahead, then a trail bending to the right:
   -- one up on a rock (a jump), one by a sleeping slime (the sword), and
@@ -50,11 +54,13 @@ local function reset()
   trees = {}
   for i = 1, 24 do
     local a = i * math.pi / 12
-    trees[#trees + 1] = { x = math.sin(a) * 24, z = math.cos(a) * 24 }
+    trees[#trees + 1] = { x = math.sin(a) * 24, z = math.cos(a) * 24, kind = i % 3 == 0 and "round" or "pine" }
   end
   for _, c in ipairs({ { -6, 8 }, { -5, 14 }, { 6, 3 }, { 18, 14 }, { 4, -12 }, { -14, 6 } }) do
-    trees[#trees + 1] = { x = c[1], z = c[2] }
+    trees[#trees + 1] = { x = c[1], z = c[2], kind = "round" }
   end
+  -- an old wall beside the trail: a landmark
+  walls = { { x = -3.5, z = 11, w = 3, h = 1.6, d = 0.6 } }
   -- slimes sleep until the hero comes near; then they hop after them
   slimes = {
     { x = 11, z = 14, alive = true, hop = 0, awake = false },
@@ -79,6 +85,9 @@ local function blocked(x, z, y)
   if math.abs(x) > SIZE - 1 or math.abs(z) > SIZE - 1 then return true end
   for _, tr in ipairs(trees) do
     if (x - tr.x) ^ 2 + (z - tr.z) ^ 2 < 1.0 then return true end
+  end
+  for _, w in ipairs(walls) do
+    if math.abs(x - w.x) < w.w / 2 + 0.3 and math.abs(z - w.z) < w.d / 2 + 0.3 then return true end
   end
   return ground(x, z) > y + 0.05
 end
@@ -113,6 +122,7 @@ while true do
       local dx, dz = g3d.forward(dir, SPEED * m)
       if not blocked(p.x + dx, p.z, p.y) then p.x = p.x + dx end
       if not blocked(p.x, p.z + dz, p.y) then p.z = p.z + dz end
+      p.step = p.step + m * 0.5          -- (the legs swing as the hero walks)
       -- the camera comes round behind the hero, slowly; not while the
       -- hero walks towards it (it would spin)
       if sy > -0.3 then cam = turn(cam, p.yaw, 0.05 * m) end
@@ -182,35 +192,27 @@ while true do
   g3d.follow(p.x, p.y, p.z, cam, 6, 3)
   g3d.fog(0xA8D8F0, 50)
   g3d.sky(0xA8D8F0, 0x5A9A48)
-  for _, tr in ipairs(trees) do
-    g3d.box(tr.x, 0, tr.z, 0.5, 1.6, 0.5, 0x7A5030)
-    g3d.ball(tr.x, 2.3, tr.z, 1.2, 0x2E7A34)
-  end
-  for _, r in ipairs(rocks) do
-    g3d.box(r.x, 0, r.z, r.w, r.h, r.w, 0x8A8478)
-  end
-  -- the gems, each with its beacon, seen from anywhere in the meadow
-  local spin = math.sin(t / 12) * 0.2
+  -- the scenery stands still
+  for _, tr in ipairs(trees) do g3d.tree(tr.x, tr.z, 1, tr.kind) end
+  for _, r in ipairs(rocks) do g3d.rock(r.x, 0, r.z, r.w, r.h) end
+  for _, w in ipairs(walls) do g3d.bricks(w.x, 0, w.z, w.w, w.h, w.d, 0x9A948A) end
+  -- the gems float and twinkle, each with its beacon seen from afar
   for _, g in ipairs(gems) do
     if not g.taken then
-      g3d.ball(g.x, g.y + 0.8 + spin, g.z, 0.35, 0x40E0F0)
-      g3d.beacon(g.x, g.y + 1.2, g.z, 0xC8F8FF)
+      g3d.gem(g.x, g.y, g.z, 0x30D0F0)
+      g3d.beacon(g.x, g.y + 1.8, g.z, 0xC8F8FF)
     end
   end
+  -- the slimes face the hero; asleep, their eyes are shut
   for _, s in ipairs(slimes) do
     if s.alive then
-      -- (asleep: flat and still; awake: round, hopping)
       local up = (s.awake and s.hop % 40 < 20) and 0.25 or 0
-      g3d.ball(s.x, (s.awake and 0.45 or 0.3) + up, s.z, s.awake and 0.45 or 0.35, s.awake and 0x48C048 or 0x3A8A3A)
+      g3d.slime(s.x, up, s.z, math.atan(p.x - s.x, p.z - s.z), 0x48C048, 1, s.awake)
     end
   end
-  -- the hero (blinking while hurt): legs, body, head, and the sword in front
+  -- the hero (blinking while hurt), the sword swept in a stroke
   if hurt % 10 < 6 then
-    g3d.box(p.x, p.y, p.z, 0.5, 0.6, 0.4, 0x3A4A8A)
-    g3d.box(p.x, p.y + 0.6, p.z, 0.6, 0.7, 0.45, 0x2E8A3A)
-    g3d.ball(p.x, p.y + 1.55, p.z, 0.3, 0xF2C8A0)
-    local fx, fz = g3d.forward(p.yaw, swing > 0 and 0.9 or 0.45)
-    g3d.ball(p.x + fx, p.y + (swing > 0 and 1.0 or 1.55), p.z + fz, swing > 0 and 0.2 or 0.08, swing > 0 and 0xE8E8F0 or 0x101010)
+    g3d.person(p.x, p.y, p.z, p.yaw, { sword = true }, p.step, swing / 12)
   end
   g3d.draw()
 

@@ -390,10 +390,10 @@ pub fn rehearse(name: &str, code: &[u8], access: Access, canvas: (i32, i32)) -> 
     }
 }
 
-const HERO_UNSEEN: &str = "the camera follows the hero (g3d.follow), but at the place it is given nothing is drawn in most frames, so the player sees no hero and cannot tell what they move. Draw the hero every frame at exactly the x, y, z given to g3d.follow (y is its feet), before g3d.draw, about 1.8 high: legs, body and head, for example `g3d.box(p.x, p.y, p.z, 0.5, 0.6, 0.4, 0x3A4A8A)`, `g3d.box(p.x, p.y + 0.6, p.z, 0.6, 0.7, 0.45, 0x2E8A3A)`, `g3d.ball(p.x, p.y + 1.55, p.z, 0.3, 0xF2C8A0)`, as the 3D action app does.";
+const HERO_UNSEEN: &str = "the camera follows the hero (g3d.follow), but at the place it is given nothing is drawn in most frames, so the player sees no hero and cannot tell what they move. Draw the hero every frame at exactly the x, y, z given to g3d.follow (y is its feet), before g3d.draw, for example `g3d.person(p.x, p.y, p.z, p.yaw, { sword = true }, p.step, swing / 12)`, as the 3D action app does.";
 
 /// What the inspection says of a 3D game of a hero seen through the eyes.
-pub const HERO_EYES: &str = "the world is seen only through the eyes (g3d.camera), so the player never sees the hero they move: a game of a hero who walks, runs, jumps or fights is seen from behind the hero's back. Keep the hero's place (p.x, p.y, p.z, its feet) and its facing, and each frame call `g3d.follow(p.x, p.y, p.z, cam, 6, 3)` instead of g3d.camera (cam: a camera yaw of its own that turns slowly after the hero's), then draw the hero there: legs, body and head (g3d.box, g3d.box, g3d.ball), about 1.8 high. Move the hero where the stick points as seen from the camera (`local dir = cam + math.atan(sx, sy)`), as the 3D action app does.";
+pub const HERO_EYES: &str = "the world is seen only through the eyes (g3d.camera), so the player never sees the hero they move: a game of a hero who walks, runs, jumps or fights is seen from behind the hero's back. Keep the hero's place (p.x, p.y, p.z, its feet) and its facing, and each frame call `g3d.follow(p.x, p.y, p.z, cam, 6, 3)` instead of g3d.camera (cam: a camera yaw of its own that turns slowly after the hero's), then draw the hero there: `g3d.person(p.x, p.y, p.z, p.yaw, { sword = true }, p.step)`. Move the hero where the stick points as seen from the camera (`local dir = cam + math.atan(sx, sy)`), as the 3D action app does.";
 
 /// Runs the program once more, as a probe that holds `hold` (or nothing)
 /// after the ui.held buttons have been up for `settle` frames: the number
