@@ -276,6 +276,33 @@ def main():
             assert "pauser" not in vm.out.rsplit("/ps", 1)[1], "the pausing app was not closed"
         step("an app that is not in front stands still, and goes on where it was", paused)
 
+        def asleep():
+            # while the screen sleeps (the power button; /screen here) the
+            # app in front stands still too, and goes on when it wakes
+            vm.command("/run pauser", "running", PROMPT)
+            scr.wait_pixel(600, 400, 0x302060, "the pausing app")
+            time.sleep(1)
+            vm.command("/screen", PROMPT)
+            scr.wait_pixel(600, 400, BLACK, "the screen asleep")
+            time.sleep(0.5)
+            n1 = int(cat("data/pauser/n").split(",")[0])
+            time.sleep(2)
+            n2 = int(cat("data/pauser/n").split(",")[0])
+            assert n1 == n2, "the app went on while the screen slept: frame %d, then %d" % (n1, n2)
+            vm.command("/screen", PROMPT)
+            scr.wait_pixel(600, 400, 0x302060, "the app again, the screen awake")
+            deadline = time.time() + 5
+            while int(cat("data/pauser/n").split(",")[0]) <= n1 and time.time() < deadline:
+                time.sleep(0.3)
+            assert int(cat("data/pauser/n").split(",")[0]) > n1, "the app did not go on when the screen woke"
+            mon.keys("alt-h")
+            scr.wait_pixel(5, 400, HOME, "home to close it")
+            vm.command("/ps", "pauser", PROMPT)
+            line = [l for l in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", vm.out.rsplit("/ps", 1)[1]).splitlines() if "pauser" in l][0]
+            vm.command("/kill %s" % re.search(r"\d+", line).group(0), PROMPT)
+            time.sleep(0.5)
+        step("while the screen sleeps the app in front stands still, and goes on when it wakes", asleep)
+
         def small():
             vm.command('/lua tomos.write_file("apps/small/main.lua", [[%s]])' % SMALL_APP, PROMPT)
             vm.command("/run small", "running", PROMPT)

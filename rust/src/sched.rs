@@ -104,6 +104,10 @@ pub fn kill(id: ThreadId) {
     })
 }
 
+/// How long the CPU sleeps at most, when nothing runs and the screen
+/// sleeps (the power button is looked at every 30 ms in any case).
+const SLEEPING_WAIT_MS: u64 = 20;
+
 static LAST_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
 static IN_TICK: AtomicBool = AtomicBool::new(false);
 
@@ -142,7 +146,14 @@ fn switch_next(idle: bool) {
         s.threads.iter().all(|t| t.state != State::Running || t.idle)
     });
     if idle && all_idle {
-        cpu::halt();
+        // (while the screen sleeps nobody touches it: the devices are
+        // looked at every 20 ms instead of every one, and the CPU sleeps
+        // in between)
+        if crate::gfx::asleep() {
+            cpu::halt_for(SLEEPING_WAIT_MS);
+        } else {
+            cpu::halt();
+        }
     }
 
     let switch = SCHED.with(|s| {

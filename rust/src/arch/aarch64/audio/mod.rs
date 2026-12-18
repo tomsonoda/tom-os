@@ -260,10 +260,28 @@ const REQUEST: u32 = 1;
 const PROPERTY_GET: u32 = 0x30;
 const STATUS: u32 = 0;
 const CAPACITY: u32 = 4;
+/// the voltage (microvolts) and the current (microamperes, signed) now,
+/// as Linux's qcom_battmgr numbers them
+const VOLTAGE_NOW: u32 = 7;
+const CURRENT_NOW: u32 = 9;
 /// what STATUS says while it charges, and when it is full (as Linux's
 /// POWER_SUPPLY_STATUS_*)
 const STATUS_CHARGING: u32 = 1;
 const STATUS_FULL: u32 = 4;
+
+/// The battery's voltage (microvolts) as last said.
+static VOLTAGE: AtomicU32 = AtomicU32::new(0);
+/// What was drawn from the battery, in milliwatt-samples and samples:
+/// while the screen was on, and while it slept.
+static DRAWN: KCell<[(u64, u64); 2]> = KCell::new([(0, 0); 2]);
+
+/// The power drawn from the battery on average while the screen was on,
+/// and while it slept (milliwatts), and the number of measures of each;
+/// None before the battery's manager has said.
+pub fn battery_drawn() -> Option<[(u32, u64); 2]> {
+    let d = DRAWN.try_with(|d| *d)?;
+    (d[0].1 + d[1].1 > 0).then(|| d.map(|(sum, n)| ((sum / n.max(1)) as u32, n)))
+}
 
 /// How full the battery is (percent), and whether it is charging; None
 /// until the battery's manager has said.
@@ -279,10 +297,11 @@ fn battery_poll(adsp: &mut adsp::Adsp) {
         return;
     }
     let now = cpu::time_ms();
-    let every = if CHARGE.load(Ordering::Relaxed) == u32::MAX { 2000 } else { 30_000 };
+    // (the current every 10 seconds: what the phone draws, with the
+    // screen on and asleep, is measured so)
+    let every = if CHARGE.load(Ordering::Relaxed) == u32::MAX { 2000 } else { 10_000 };
     if now >= ASKED.load(Ordering::Relaxed) + every {
-        // (one property at a time: the next is asked at the next poll)
-        let asked = [CAPACITY, STATUS].iter().all(|&property| adsp.offer(adsp::BATTERY, &words(&[BATTMGR, REQUEST, PROPERTY_GET, 0, property, 0])));
+        let asked = [CAPACITY, STATUS, VOLTAGE_NOW, CURRENT_NOW].iter().all(|&property| adsp.offer(adsp::BATTERY, &words(&[BATTMGR, REQUEST, PROPERTY_GET, 0, property, 0])));
         if asked {
             ASKED.store(now, Ordering::Relaxed);
         }
@@ -296,6 +315,19 @@ fn battery_poll(adsp: &mut adsp::Adsp) {
         match (word(12), word(16)) {
             (Some(CAPACITY), Some(v)) if v <= 10_000 => CHARGE.store(v, Ordering::Relaxed),
             (Some(STATUS), Some(v)) => CHARGING.store((v == STATUS_CHARGING || v == STATUS_FULL) as u8, Ordering::Relaxed),
+            (Some(VOLTAGE_NOW), Some(v)) => VOLTAGE.store(v, Ordering::Relaxed),
+            // (drawn from the battery: not while it is charged)
+            (Some(CURRENT_NOW), Some(v)) if CHARGING.load(Ordering::Relaxed) == 0 => {
+                let (micro_a, micro_v) = ((v as i32).unsigned_abs() as u64, VOLTAGE.load(Ordering::Relaxed) as u64);
+                let milliwatts = micro_a * micro_v / 1_000_000_000;
+                if micro_v > 0 && milliwatts < 20_000 {
+                    let asleep = crate::gfx::asleep() as usize;
+                    DRAWN.with(|d| {
+                        d[asleep].0 += milliwatts;
+                        d[asleep].1 += 1;
+                    });
+                }
+            }
             _ => {}
         }
     }

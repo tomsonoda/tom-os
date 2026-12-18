@@ -51,6 +51,26 @@ pub fn time_us() -> u64 {
     (ticks as u128 * 1_000_000 / TICKS_PER_SECOND.load(Ordering::Relaxed) as u128) as u64
 }
 
+/// Sleeps until something happens, `ms` milliseconds at the latest.
+pub fn halt_for(ms: u64) {
+    if !TIMER_WAKES.load(Ordering::Relaxed) {
+        return halt();
+    }
+    let ticks = TICKS_PER_SECOND.load(Ordering::Relaxed) / 1000 * ms.max(1);
+    // SAFETY: the timer is only used here and in `halt`
+    unsafe {
+        asm!(
+            "msr cntv_tval_el0, {ticks}",
+            "msr cntv_ctl_el0, {on}",
+            "wfi",
+            "msr cntv_ctl_el0, xzr",
+            ticks = in(reg) ticks.max(1),
+            on = in(reg) 1u64,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
 /// Sleeps until something happens, 1 ms at the latest.
 ///
 /// Interrupts stay masked: a pending one wakes the CPU from WFI without

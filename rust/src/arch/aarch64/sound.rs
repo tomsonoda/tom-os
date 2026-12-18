@@ -28,6 +28,12 @@ pub fn battery() -> Option<(u8, bool)> {
     audio::battery()
 }
 
+/// The power drawn from the battery on average with the screen on, and
+/// asleep (milliwatts, and how many measures).
+pub fn battery_drawn() -> Option<[(u32, u64); 2]> {
+    audio::battery_drawn()
+}
+
 pub fn name() -> &'static str {
     match audio::state() {
         2 => "the phone's speakers",

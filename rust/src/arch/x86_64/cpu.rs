@@ -87,6 +87,11 @@ pub fn time_ms() -> u64 {
     tsc().wrapping_sub(TSC_AT_BOOT.load(Ordering::Relaxed)) / TSC_PER_MS.load(Ordering::Relaxed)
 }
 
+/// The same as `halt`: the timer wakes the CPU every millisecond here.
+pub fn halt_for(_ms: u64) {
+    halt();
+}
+
 /// Sleeps until the next interrupt (the 1 ms timer at the latest).
 pub fn halt() {
     // SAFETY: interrupts only wake the CPU; their handlers touch nothing

@@ -34,6 +34,11 @@ fn wait(ms: u32) {
     LAST_RETURN.store(time_ms(), Ordering::Relaxed);
 }
 
+/// The same as `halt` (the page decides how long it waits).
+pub fn halt_for(_ms: u64) {
+    halt();
+}
+
 /// Nothing to do: back to the page until something happens, 1 ms at the
 /// latest (browsers may make that longer).
 pub fn halt() {

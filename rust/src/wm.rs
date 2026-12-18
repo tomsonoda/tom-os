@@ -1677,6 +1677,11 @@ impl Wm {
             let (sw, sh) = (self.sw, self.sh);
             self.damage(0, 0, sw, sh);
         }
+        // (a screen that sleeps is not drawn: what changed meanwhile is
+        // drawn when it wakes, all of it)
+        if crate::gfx::asleep() {
+            return;
+        }
         for id in self.zorder.clone() {
             if self.win(id).is_none_or(|w| w.canvas) {
                 continue;
@@ -2355,11 +2360,14 @@ pub fn app_flip(fps: f64) -> Result<bool, GfxError> {
             break;
         }
     }
-    // An app that is not in front (the user went home, or to the cards)
-    // stands still here: its game waits, its sounds stop, and its clock
-    // leaves the time out, so that it goes on where it was when it comes
-    // back. Every app is paused so, whether it has a pause of its own.
-    if !WM.with(|wm| wm.in_front(id)) {
+    // An app that is not in front (the user went home, or to the cards),
+    // or any app while the screen sleeps (the power button), stands still
+    // here: its game waits, its sounds stop, and its clock leaves the time
+    // out, so that it goes on where it was when it comes back. Every app
+    // is paused so, whether it has a pause of its own; and the CPU, with
+    // nothing to do, sleeps.
+    let away = || !WM.with(|wm| wm.in_front(id)) || crate::gfx::asleep();
+    if away() {
         crate::sound::stop(crate::run::owner());
         let from = now();
         loop {
@@ -2367,7 +2375,7 @@ pub fn app_flip(fps: f64) -> Result<bool, GfxError> {
                 return Ok(true);
             }
             sched::idle();
-            if WM.with(|wm| wm.in_front(id) || wm.win(id).is_none()) {
+            if !away() || WM.with(|wm| wm.win(id).is_none()) {
                 break;
             }
         }

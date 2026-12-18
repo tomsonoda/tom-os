@@ -108,6 +108,11 @@ fn cmd_info() {
     kprint!("sound  : {sound}{}\n", if sound::card().is_some() && sound::available() && crate::mirror::on() { ", and where the screen is mirrored" } else { "" });
     if let Some((percent, charging)) = crate::arch::sound::battery() {
         kprint!("battery: {percent}%{}\n", if charging { ", charging" } else { "" });
+        // (measured every 10 seconds while not charging)
+        if let Some([on, off]) = crate::arch::sound::battery_drawn() {
+            let shown = |(mw, n): (u32, u64)| if n == 0 { String::from("not measured yet") } else { format!("{mw} mW (over {} s)", n * 10) };
+            kprint!("power drawn: screen on {}, screen off {}\n", shown(on), shown(off));
+        }
     }
     let get = |key| lossy(&agent::setting(key));
     if agent::direct() {

@@ -16,6 +16,11 @@ pub fn battery() -> Option<(u8, bool)> {
     None
 }
 
+/// The power drawn from the battery: not known here.
+pub fn battery_drawn() -> Option<[(u32, u64); 2]> {
+    None
+}
+
 pub fn volume_shown() -> Option<(usize, usize)> {
     None
 }
