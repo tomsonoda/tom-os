@@ -248,7 +248,11 @@ def main():
             vm.command("make me a greeter app", "Done. Run it with /run greet", PROMPT)
             # (started when the work is done: an app started while the
             # model goes on stands still)
-            vm.command("launch", "[launch_app] apps/greet/main.lua",
+            # (the app's folder means the app; one that is not there is an
+            # error, not a test run passed)
+            vm.command("launch nothing", "launch result: error: no such app: apps/nothing", PROMPT)
+            vm.command("/ps", "(no apps are running)", PROMPT)
+            vm.command("launch folder", "[launch_app] apps/greet",
                        "launch result: the app passed a test run", "It is started for the user when the work",
                        "[launch_app] apps/greet/main.lua", PROMPT)
             vm.command("/kill 99", "usage: /kill", PROMPT)

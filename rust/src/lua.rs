@@ -865,11 +865,34 @@ fn setup(lua: &mut Lua) -> Result<(), Error> {
 
 fn describe(e: &Error) -> String {
     match e {
-        Error::Runtime { message, traceback } if !traceback.is_empty() => format!("{message}\n{traceback}"),
+        Error::Runtime { message, traceback } if !traceback.is_empty() => {
+            kit_call(message, traceback).unwrap_or_else(|| format!("{message}\n{traceback}"))
+        }
         Error::Limit(LimitKind::Memory) => String::from("out of memory (the app used more than its share)"),
         Error::Limit(LimitKind::Interrupted | LimitKind::Time) => String::from("interrupted"),
         other => format!("{other}"),
     }
+}
+
+/// An error inside the kit (g3d, ui, game ...) told where the app called
+/// it, with the way the function is called: "kit:1274: ... (local 'y')"
+/// says nothing to the writer of the app, who cannot see the kit, and
+/// they look for the mistake in the wrong place.
+fn kit_call(message: &str, traceback: &str) -> Option<String> {
+    let rest = message.strip_prefix("kit:")?;
+    let what = rest.split_once(": ").map_or(rest, |(_, m)| m);
+    // the last frame in the kit before the first one of the app: the
+    // kit's function the app called, "kit:1274: in function <kit:1272>"
+    let frames: Vec<&str> = traceback.lines().map(str::trim).collect();
+    let app = frames.iter().position(|f| !f.starts_with("kit:") && !f.starts_with("[") && f.contains(".lua:"))?;
+    let called = frames[..app].iter().rev().find(|f| f.starts_with("kit:"))?;
+    let place = frames[app].split(": in ").next()?;
+    let def: usize = called.rsplit_once("<kit:")?.1.trim_end_matches('>').parse().ok()?;
+    let line = KIT.lines().nth(def.checked_sub(1)?)?.trim();
+    let sign = line.strip_prefix("function ")?;
+    Some(format!(
+        "{place}: the call of {sign} on this line failed inside it: {what}. Look at the values this line gives it: each one in its place and of its kind (a number where a number goes; not nil)."
+    ))
 }
 
 /// Runs a program in a fresh Lua state that may use up to `mem_limit`

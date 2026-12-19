@@ -55,9 +55,21 @@ pub enum Started {
     Running,
 }
 
-/// The app that "name", "apps/name/main.lua" or "apps/name.lua" means, and
-/// its program.
+/// An app's folder ("apps/name", "apps/name/", "./apps/name") as the app's
+/// name; anything else as it is. The LLM often gives the folder.
+fn folder_name(app: &[u8]) -> &[u8] {
+    let path = app.strip_prefix(b"./").or_else(|| app.strip_prefix(b"/")).unwrap_or(app);
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    match path.strip_prefix(b"apps/") {
+        Some(name) if vault::valid_name(name) => name,
+        _ => app,
+    }
+}
+
+/// The app that "name", "apps/name", "apps/name/main.lua" or
+/// "apps/name.lua" means, and its program.
 fn resolve(app: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let app = folder_name(app);
     let name = match vault::whole(app) {
         Some(path) if vault::split(&path).is_some() => {
             vault::split(&path).filter(|s| s.0 == b"apps" && s.2 == b"main.lua")?.1.to_vec()

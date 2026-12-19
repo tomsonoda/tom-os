@@ -1328,8 +1328,15 @@ fn exec_tool(call: &ToolCall, cut: bool) -> Vec<u8> {
             None => b"error: 'path' is required".to_vec(),
             Some(_) if !may("start", &shown) => denied(),
             Some(p) => {
-                let others = apps::named(p).is_some_and(|name| fs::received(&name));
                 note(&format!("  [launch_app] {shown}"));
+                // (told at once: it must not count as a test run passed)
+                let Some(name) = apps::named(p) else {
+                    return format!("error: no such app: {shown}. Give the path of its program, apps/<name>/main.lua (list_files shows what there is).").into_bytes();
+                };
+                let others = fs::received(&name);
+                // (however it was named, the same app is meant from here on)
+                let program = vault::main_of(&name);
+                let p = &program[..];
                 // out of sight first: what fails there need not be shown
                 if let Some(e) = rehearsed(p) {
                     kprint!("{}  [test run] {e}\n{}", ui::ERROR, ui::END);

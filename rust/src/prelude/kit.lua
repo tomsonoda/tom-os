@@ -1447,8 +1447,10 @@ end
 
 -- Scenery. A tree ("round", "pine"), its trunk at x, z on the ground y;
 -- a hero should not walk through it (its trunk is 0.3 * size wide).
-function g3d.tree(x, z, size, kind, y)
-  size, y = size or 1, y or 0
+function g3d.tree(x, y, z, size, kind)
+  -- (also as it was first given: g3d.tree(x, z [, size, kind]))
+  if z == nil or type(size) == "string" then x, y, z, size, kind = x, 0, y, z, size end
+  size = size or 1
   if away(x, y + 1.6 * size, z, 1.8 * size) then return end
   local F = place(x, y, z, seed(x, z), size)
   if kind == "pine" then
@@ -1527,10 +1529,10 @@ end
 
 -- A house, w wide and d deep, its door on the side it faces (yaw), with
 -- windows, a wall color and a roof color.
-function g3d.house(x, z, w, d, yaw, wall, roof, y)
+function g3d.house(x, y, z, w, d, yaw, wall, roof)
   w, d, wall, roof = w or 4, d or 4, wall or 0xE8DCC0, roof or 0xB04030
-  if away(x, (y or 0) + 1.7, z, (w + d) / 2 + 2) then return end
-  local F = place(x, y or 0, z, yaw)
+  if away(x, y + 1.7, z, (w + d) / 2 + 2) then return end
+  local F = place(x, y, z, yaw)
   local x0, x1, z0, z1, H = -w / 2, w / 2, -d / 2, d / 2, 2.2
   local c = at(F, 0, H / 2, 0)
   local front = side({ at(F, x0, 0, z1), at(F, x1, 0, z1), at(F, x1, H, z1), at(F, x0, H, z1) }, wall, c)

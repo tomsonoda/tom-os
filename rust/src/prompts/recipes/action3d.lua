@@ -28,7 +28,7 @@ local BX = W - 20 - 2 * BW            -- the sword button; jump right of it
 local SIZE = 28                       -- the meadow, from -SIZE to SIZE
 local SPEED, GRAVITY, JUMP = 0.16, 0.02, 0.32
 local GOAL = "Gather the 8 gems!"
-local p, cam, trees, rocks, walls, gems, slimes, bursts
+local p, cam, trees, rocks, walls, gems, slimes, drops, bursts
 local hearts, got, hurt, swing, state, t, jumped
 
 -- the shortest turn from angle a to angle b, a part `k` of it
@@ -67,6 +67,7 @@ local function reset()
     { x = 16, z = 7, alive = true, hop = 10, awake = false },
     { x = -10, z = -7, alive = true, hop = 20, awake = false },
   }
+  drops = {}                         -- hearts left by beaten slimes
   bursts = {}
   hearts, got, hurt, swing, state, t, jumped = 3, 0, 0, 0, "play", 0, false
 end
@@ -144,6 +145,8 @@ while true do
       for _, s in ipairs(slimes) do
         if s.alive and (s.x - p.x - fx) ^ 2 + (s.z - p.z - fz) ^ 2 < 2.2 then
           s.alive = false
+          -- a beaten slime leaves a heart, when one is missing
+          if hearts < 3 then drops[#drops + 1] = { x = s.x, z = s.z } end
           music.sfx.hit()
           burst(s.x, 0.6, s.z, 0x80FF80, "POW")
         end
@@ -156,6 +159,15 @@ while true do
         g.taken, got = true, got + 1
         music.sfx.coin()
         burst(g.x, g.y + 0.8, g.z, 0x40E0F0, "+1")
+      end
+    end
+    for i = #drops, 1, -1 do
+      local d = drops[i]
+      if (d.x - p.x) ^ 2 + (d.z - p.z) ^ 2 < 1.2 then
+        table.remove(drops, i)
+        hearts = math.min(3, hearts + 1)
+        music.sfx.power()
+        burst(d.x, 1.2, d.z, 0xF03050, "+1")
       end
     end
     -- slimes wake when the hero is near, and hop towards them
@@ -193,7 +205,7 @@ while true do
   g3d.fog(0xA8D8F0, 50)
   g3d.sky(0xA8D8F0, 0x5A9A48)
   -- the scenery stands still
-  for _, tr in ipairs(trees) do g3d.tree(tr.x, tr.z, 1, tr.kind) end
+  for _, tr in ipairs(trees) do g3d.tree(tr.x, 0, tr.z, 1, tr.kind) end
   for _, r in ipairs(rocks) do g3d.rock(r.x, 0, r.z, r.w, r.h) end
   for _, w in ipairs(walls) do g3d.bricks(w.x, 0, w.z, w.w, w.h, w.d, 0x9A948A) end
   -- the gems float and twinkle, each with its beacon seen from afar
@@ -203,6 +215,7 @@ while true do
       g3d.beacon(g.x, g.y + 1.8, g.z, 0xC8F8FF)
     end
   end
+  for _, d in ipairs(drops) do g3d.heart(d.x, 0, d.z) end
   -- the slimes face the hero; asleep, their eyes are shut
   for _, s in ipairs(slimes) do
     if s.alive then

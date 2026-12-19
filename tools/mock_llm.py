@@ -303,9 +303,11 @@ def reply_for(req):
     if user_text == "big":
         return {"role": "assistant", "content": BIG_TEXT}, False
 
-    if user_text == "launch":
+    if user_text in ("launch", "launch folder", "launch nothing"):
+        # (a model often gives the app's folder instead of its program)
+        path = {"launch": "apps/greet/main.lua", "launch folder": "apps/greet", "launch nothing": "apps/nothing"}[user_text]
         if not tool_results:
-            return tool_call("call_l1", "launch_app", {"path": "apps/greet/main.lua"}), False
+            return tool_call("call_l1", "launch_app", {"path": path}), False
         return {"role": "assistant", "content": "launch result: " + tool_results[-1]["content"]}, True
 
     if "app" in user_text:

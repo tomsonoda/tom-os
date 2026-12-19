@@ -62,6 +62,9 @@ def main():
                            "The text is written by:", 'line 12: gfx.text(10, SY - 8, "Collect rupees"'))
         step("a 3D game whose camera follows a hero that is not drawn is sent back",
              lambda: tried("herohidden", "does not work yet", "the camera follows the hero (g3d.follow), but"))
+        step("an error inside the kit is told at the app's line that called it, with the call's form",
+             lambda: tried("keycall", "does not work yet", "main.lua:13: the call of g3d.key(x, y, z, color, size) on this line failed inside it",
+                           "a nil value", "not nil"))
         step("text cut off at the left edge is sent back",
              lambda: tried("cutleft", "does not work yet", 'the text "SCORE 120"'))
         step("Japanese text is measured as it is drawn (16 dots a letter): one that fits passes",
