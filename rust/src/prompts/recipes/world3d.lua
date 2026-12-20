@@ -1,6 +1,6 @@
 -- A 3D game: the player walks through a walled field seen through their
 -- own eyes and picks up the coins before the time runs out. The world is
--- made of g3d boxes (walls, pillars), balls (coins) and a floor, drawn
+-- made of ready models (g3d.bricks, g3d.coin) with a map of it, drawn
 -- each frame from the camera; an analog stick below turns (left and
 -- right) and walks (forward and back), as far as it is pushed. Through
 -- the eyes is for a maze, a drive, a flight or a 3D shooter; a game of a
@@ -70,12 +70,12 @@ while true do
   g3d.camera(px, 1.6, pz, yaw, -0.05)
   g3d.fog(0x9CC8E8, 45)
   g3d.sky(0x9CC8E8, 0x4E7A3C)
-  for _, w in ipairs(walls) do g3d.box(w.x, 0, w.z, w.w, 3, w.d, 0xB0705A) end
-  local spin = math.sin(time / 10) * 0.15
+  for _, w in ipairs(walls) do g3d.bricks(w.x, 0, w.z, w.w, 3, w.d, 0xB0705A) end
   for _, c in ipairs(coins) do
-    if not c.taken then g3d.ball(c.x, 1 + spin, c.z, 0.4, 0xFFD030) end
+    if not c.taken then g3d.coin(c.x, 0, c.z, 1.2) end
   end
   g3d.draw()
+  g3d.map(W - 130, 44, 120)             -- the walls, the coins and the player from above
 
   -- on top, in 2D: what the player must know
   if flash > 0 then gfx.box(0, 0, W, H - PAD, 0xFFF0A0) gfx.box(1, 1, W - 2, H - PAD - 2, 0xFFF0A0) flash = flash - 3 end

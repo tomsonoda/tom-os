@@ -45,6 +45,7 @@ function gfx.flip(...)
   later = {}
   last_boxes, boxes = boxes, {}
   frame = frame + 1
+  if g3d.frame_over then g3d.frame_over() end
   return flip(...)
 end
 
@@ -800,7 +801,7 @@ function game.move(o, dx, dy, solid)
 end
 
 -- 3D: a world of boxes, triangles and balls seen through a camera, drawn
--- as filled triangles, the far ones first, lit from above. y is up; the
+-- as filled sides, the nearer thing seen at every point, lit from above. y is up; the
 -- camera looks along +z when its yaw is 0; a larger yaw turns it to the
 -- right (towards +x), a larger pitch up. Angles are in radians, as for
 -- math.sin. Each frame: g3d.camera, then what is to be seen, then
@@ -809,10 +810,11 @@ end
 -- part above the buttons); all of it unless told.
 g3d = {}
 local sin, cos, sqrt, tan = math.sin, math.cos, math.sqrt, math.tan
-local NEAR = 0.05
--- (things nearer than this are not drawn: NEAR, or, behind a character,
--- what stands between the camera and the character)
-local near = NEAR
+-- (things nearer than this are not drawn)
+local near = 0.05
+-- (the drawing itself, done by the machine: see World in gfx.rs)
+local world_begin, world_side, world_ball = gfx.__world, gfx.__side, gfx.__sphere
+gfx.__world, gfx.__side, gfx.__sphere = nil, nil, nil
 local cam = { x = 0, y = 1.6, z = 0, yaw = 0, pitch = 0, fov = 70 }
 local cy, sy, cp, sp, focal = 1, 0, 1, 0, 1
 local shown = {}
@@ -834,15 +836,28 @@ local LX, LY, LZ = -0.36, 0.86, -0.36
 -- (tried out of sight: where the camera of this frame is, the eyes or
 -- behind a character, which must then be drawn there)
 local eyes, hero = false, nil
+-- What g3d.map shows: what was drawn this frame and the one before (an
+-- app may ask for the map before it draws the world), where the player
+-- is, and the last blows taken (g3d.hit).
+local marks, last_marks, me, blows = {}, {}, { x = 0, z = 0, yaw = 0 }, {}
+local function mark(kind, x, z, a, b, c)
+  if #marks < 600 then marks[#marks + 1] = { kind = kind, x = x, z = z, a = a, b = b, c = c } end
+end
+-- (a character: the player's own, where the camera's hero stands, or an
+-- enemy; `awake` false: one that sleeps)
+local function creature(x, z, yaw, awake)
+  if hero and (x - hero[1]) ^ 2 + (z - hero[3]) ^ 2 < 0.5 then me.yaw = yaw or me.yaw
+  else mark("enemy", x, z, awake ~= false) end
+end
 
 function g3d.camera(x, y, z, yaw, pitch, fov)
   eyes, hero = true, nil
   cam.x, cam.y, cam.z = x or 0, y or 0, z or 0
   cam.yaw, cam.pitch, cam.fov = yaw or 0, pitch or 0, fov or 70
   cy, sy, cp, sp = cos(cam.yaw), sin(cam.yaw), cos(cam.pitch), sin(cam.pitch)
-  near = NEAR
   local _, _, w = area()
   focal = (w / 2) / tan(math.rad(cam.fov) / 2)
+  me.x, me.z, me.yaw = cam.x, cam.z, cam.yaw
 end
 
 -- The camera behind a character (seen from its back, as in most 3D
@@ -855,10 +870,10 @@ function g3d.follow(x, y, z, yaw, dist, height, fov)
   dist, height = dist or 6, height or 3
   local dx, dz = g3d.forward(yaw, dist)
   g3d.camera(x - dx, y + height, z - dz, yaw, -math.atan(height - 1, dist), fov)
-  -- what stands between the camera and the character (a tree, a wall)
-  -- is cut away, so that the character is always seen
-  near = math.sqrt(dist * dist + height * height) * 0.7
+  -- (what stands between the camera and the character, a tree or a wall,
+  -- is seen through: g3d.draw tells the machine where the character is)
   eyes, hero = false, { x, y, z }
+  me.x, me.z = x, z
 end
 
 -- A distance to fade into `color` by (things at `far` are all that color).
@@ -883,9 +898,8 @@ function g3d.project(x, y, z)
   return ax + w / 2 + vx / vz * focal, ay + h / 2 - vy / vz * focal, focal / vz
 end
 
--- A polygon on the screen (xs, ys) cut to the part the world is seen in.
-local function inside_area(xs, ys)
-  local ax, ay, w, h = area()
+-- A polygon (xs, ys) cut to a rectangle.
+local function inside(xs, ys, ax, ay, w, h)
   local edges = {
     function(x, y) return x >= ax end, function(x, y) return x <= ax + w end,
     function(x, y) return y >= ay end, function(x, y) return y <= ay + h end,
@@ -935,10 +949,9 @@ end
 
 -- A flat polygon of the world (a list of {x, y, z}, in order around it).
 -- `solid`: it is one side of a closed body, seen only from outside (its
--- corners go counter-clockwise seen from there). `over`: drawn as if it
--- were that far, for a thing painted on a side drawn at that depth (a
--- door on a wall), so that it is drawn just after the side. Gives the
--- depth it is drawn at, or nil when it is not seen.
+-- corners go counter-clockwise seen from there). Of two at the same
+-- place the later one is seen (a door on a wall). Gives how far it is
+-- (`over`, when given), or nil when it is not seen.
 local function polygon(pts, color, solid, over)
   local a, b, c = pts[1], pts[2], pts[3]
   local ux, uy, uz = b[1] - a[1], b[2] - a[2], b[3] - a[3]
@@ -970,17 +983,25 @@ local function polygon(pts, color, solid, over)
   end
   if #cut < 3 then return end
   local ax, ay, w, h = area()
-  local sx, sy2, depth = {}, {}, 0
+  local mx, my = ax + w / 2, ay + h / 2
+  local side, depth = { 0, false }, 0
+  local x0, x1, y0, y1 = math.huge, -math.huge, math.huge, -math.huge
   for i = 1, #cut do
     local p = cut[i]
-    sx[i] = ax + w / 2 + p[1] / p[3] * focal
-    sy2[i] = ay + h / 2 - p[2] / p[3] * focal
+    local x, y = mx + p[1] / p[3] * focal, my - p[2] / p[3] * focal
+    side[3 * i], side[3 * i + 1], side[3 * i + 2] = x, y, p[3]
+    if x < x0 then x0 = x end
+    if x > x1 then x1 = x end
+    if y < y0 then y0 = y end
+    if y > y1 then y1 = y end
     depth = depth + p[3]
   end
+  if x1 <= ax or x0 >= ax + w or y1 <= ay or y0 >= ay + h then return end
   depth = depth / #cut
-  sx, sy2 = inside_area(sx, sy2)
-  if not sx then return end
-  shown[#shown + 1] = { depth = over or depth, x = sx, y = sy2, color = shade(color, k, depth) }
+  side[1] = shade(color, k, depth)
+  -- (the ground under the character is never seen through)
+  side[2] = hero ~= nil and math.abs(ny) > 0.9 and a[2] <= hero[2] + 0.3
+  shown[#shown + 1] = { depth = depth, side = side, x0 = x0, x1 = x1, y0 = y0, y1 = y1 }
   return over or depth
 end
 
@@ -996,9 +1017,13 @@ function g3d.floor(x, y, z, w, d, color)
 end
 
 -- A box: x, z the middle of its foot, y its bottom; w wide (x), h high
--- (y), d deep (z). A wall, a house, a car, a crate.
-function g3d.box(x, y, z, w, h, d, color)
+-- (y), d deep (z). A wall, a house, a car, a crate. `yaw` turns it.
+local turned_box
+function g3d.box(x, y, z, w, h, d, color, yaw)
   color = color or 0xC0C0C0
+  -- (one that stands in the way is on the map)
+  if y < 0.5 and h >= 0.9 and math.max(w, d) >= 0.9 then mark("wall", x, z, w, d, color) end
+  if yaw and yaw ~= 0 then return turned_box(x, y, z, w, h, d, color, yaw) end
   local x0, x1, y0, y1, z0, z1 = x - w / 2, x + w / 2, y, y + h, z - d / 2, z + d / 2
   polygon({ { x0, y0, z0 }, { x0, y1, z0 }, { x1, y1, z0 }, { x1, y0, z0 } }, color, true) -- front (-z)
   polygon({ { x1, y0, z1 }, { x1, y1, z1 }, { x0, y1, z1 }, { x0, y0, z1 } }, color, true) -- back (+z)
@@ -1008,20 +1033,17 @@ function g3d.box(x, y, z, w, h, d, color)
   polygon({ { x0, y0, z0 }, { x1, y0, z0 }, { x1, y0, z1 }, { x0, y0, z1 } }, color, true) -- bottom
 end
 
--- A ball (a coin, an enemy, a planet): x, y, z its middle.
-function g3d.ball(x, y, z, r, color)
+-- A ball (a coin, an enemy, a planet): x, y, z its middle. `light`: it
+-- shines by itself (a spark), so that it is not shaded.
+function g3d.ball(x, y, z, r, color, light)
   local px, py, scale = g3d.project(x, y, z)
   if not px then return end
   local _, _, depth = view(x, y, z)
-  -- (a circle of 16 sides, cut to the view like the rest)
-  local rr, xs, ys = math.max(1, r * scale), {}, {}
-  for i = 1, 16 do
-    local a = i * math.pi / 8
-    xs[i], ys[i] = px + cos(a) * rr, py + sin(a) * rr
-  end
-  xs, ys = inside_area(xs, ys)
-  if not xs then return end
-  shown[#shown + 1] = { depth = depth, x = xs, y = ys, color = shade(color or 0xFFFFFF, 1, depth) }
+  local rr = math.max(1, r * scale)
+  local ax, ay, w, h = area()
+  if px + rr <= ax or px - rr >= ax + w or py + rr <= ay or py - rr >= ay + h then return end
+  shown[#shown + 1] = { depth = depth, ball = { shade(color or 0xFFFFFF, 1, depth), not light, px, py, depth, rr, r },
+    x0 = px - rr, x1 = px + rr, y0 = py - rr, y1 = py + rr }
 end
 
 -- A column of light standing on x, y, z, `high` tall (8): a goal seen
@@ -1034,8 +1056,31 @@ function g3d.beacon(x, y, z, color, high)
   if hero and (x - hero[1]) ^ 2 + (z - hero[3]) ^ 2 < 9 then return end
   for i = 0, 9 do
     local u = (i / 10 + frame * 0.004) % 1
-    g3d.ball(x, y + u * high, z, 0.13 * (1 - u * 0.5), color)
+    g3d.ball(x, y + u * high, z, 0.13 * (1 - u * 0.5), color, true)
   end
+end
+
+-- (an arrow at the edge of the view that points to a place out of it)
+local function edge_arrow(x, y, z, color, size, now)
+  local ax, ay, w, h = area()
+  local px, py = g3d.project(x, y, z)
+  -- the way to it as seen on the screen: right is right, ahead is up
+  local vx, _, vz = view(x, y, z)
+  local dx, dy = vx, -vz
+  if px and vz > 0 then dx, dy = px - (ax + w / 2), py - (ay + h / 2) end
+  local len = sqrt(dx * dx + dy * dy)
+  if len < 0.001 then return end
+  dx, dy = dx / len, dy / len
+  local k = math.min((w / 2 - 40 * size) / math.max(math.abs(dx), 0.001), (h / 2 - 40 * size) / math.max(math.abs(dy), 0.001))
+  -- (it moves a little towards the way it points, again and again)
+  k = k - math.abs(frame % 30 - 15) / 2
+  local ex, ey = ax + w / 2 + dx * k, ay + h / 2 + dy * k
+  local nx, ny = -dy, dx
+  local function show()
+    tri(0x000000, ex + dx * 31 * size, ey + dy * 31 * size, ex - dx * 18 * size + nx * 24 * size, ey - dy * 18 * size + ny * 24 * size, ex - dx * 18 * size - nx * 24 * size, ey - dy * 18 * size - ny * 24 * size)
+    tri(color, ex + dx * 26 * size, ey + dy * 26 * size, ex - dx * 14 * size + nx * 20 * size, ey - dy * 14 * size + ny * 20 * size, ex - dx * 14 * size - nx * 20 * size, ey - dy * 14 * size - ny * 20 * size)
+  end
+  if now then show() else later[#later + 1] = show end
 end
 
 -- An arrow that leads to x, y, z: bouncing over it while it is in view,
@@ -1043,6 +1088,7 @@ end
 -- or behind the camera). Drawn on top of the world. True when in view.
 function g3d.guide(x, y, z, color)
   color = color or 0xFFE040
+  mark("goal", x, z, color)
   local ax, ay, w, h = area()
   local px, py = g3d.project(x, y, z)
   if px and px >= ax + 24 and px <= ax + w - 24 and py >= ay + 48 and py <= ay + h - 16 then
@@ -1053,22 +1099,7 @@ function g3d.guide(x, y, z, color)
     end
     return true
   end
-  -- the way to it as seen on the screen: right is right, ahead is up
-  local vx, _, vz = view(x, y, z)
-  local dx, dy = vx, -vz
-  if px and vz > 0 then dx, dy = px - (ax + w / 2), py - (ay + h / 2) end
-  local len = sqrt(dx * dx + dy * dy)
-  if len < 0.001 then return false end
-  dx, dy = dx / len, dy / len
-  local k = math.min((w / 2 - 40) / math.max(math.abs(dx), 0.001), (h / 2 - 40) / math.max(math.abs(dy), 0.001))
-  -- (it moves a little towards the way it points, again and again)
-  k = k - math.abs(frame % 30 - 15) / 2
-  local ex, ey = ax + w / 2 + dx * k, ay + h / 2 + dy * k
-  local nx, ny = -dy, dx
-  later[#later + 1] = function()
-    tri(0x000000, ex + dx * 31, ey + dy * 31, ex - dx * 18 + nx * 24, ey - dy * 18 + ny * 24, ex - dx * 18 - nx * 24, ey - dy * 18 - ny * 24)
-    tri(color, ex + dx * 26, ey + dy * 26, ex - dx * 14 + nx * 20, ey - dy * 14 + ny * 20, ex - dx * 14 - nx * 20, ey - dy * 14 - ny * 20)
-  end
+  edge_arrow(x, y, z, color, 1)
   return false
 end
 
@@ -1127,6 +1158,8 @@ local function mbox(F, x, y, z, w, h, d, color)
   side({ p[5], p[6], p[7], p[8] }, color, c)
   side({ p[1], p[2], p[3], p[4] }, color, c)
 end
+
+turned_box = function(x, y, z, w, h, d, color, yaw) mbox(place(x, y, z, yaw), 0, 0, 0, w, h, d, color) end
 
 -- (a round body turned on a lathe: rings of `n` corners, from the bottom
 -- up, each {radius, height}; a radius 0 is a point. `color` is one color
@@ -1217,6 +1250,7 @@ local function seed(x, z) return floor(math.abs(x * 7.3 + z * 13.1) * 10) % 97 e
 -- coin, a heart (a life given back), a key.
 function g3d.gem(x, y, z, color, size)
   size = size or 1
+  mark("item", x, z, color or 0x30D0F0)
   if away(x, y + size, z, size) then return end
   local n = seed(x, z)
   local up = 0.9 * size + sin((frame + n) / 10) * 0.12
@@ -1230,6 +1264,7 @@ end
 
 function g3d.coin(x, y, z, size)
   size = size or 1
+  mark("item", x, z, 0xFFD030)
   if away(x, y + size, z, size) then return end
   local n = seed(x, z)
   local F = place(x, y + 0.85 * size + sin((frame + n) / 10) * 0.1, z, frame * 0.08 + n, size)
@@ -1252,6 +1287,7 @@ end
 
 function g3d.heart(x, y, z, size)
   size = size or 1
+  mark("item", x, z, 0xFF5070)
   if away(x, y + size, z, size) then return end
   local n = seed(x, z)
   local F = place(x, y + 0.85 * size + sin((frame + n) / 10) * 0.1, z, frame * 0.06, size)
@@ -1271,6 +1307,7 @@ end
 
 function g3d.key(x, y, z, color, size)
   size, color = size or 1, color or 0xFFD030
+  mark("item", x, z, color)
   if away(x, y + size, z, size) then return end
   local n = seed(x, z)
   local F = place(x, y + 0.85 * size + sin((frame + n) / 10) * 0.1, z, frame * 0.06, size)
@@ -1291,6 +1328,7 @@ end
 -- A treasure chest (open: its lid up and its gold seen).
 function g3d.chest(x, y, z, yaw, open, size)
   size = size or 1
+  if not open then mark("item", x, z, 0xE0A040) end
   if away(x, y, z, size) then return end
   local F = place(x, y, z, yaw, size)
   mbox(F, 0, 0, 0, 0.9, 0.5, 0.6, 0x8A5426)
@@ -1337,6 +1375,7 @@ end
 -- `awake` false: eyes shut, z's over it. The caller makes it hop (y).
 function g3d.slime(x, y, z, yaw, color, size, awake)
   size, color = size or 1, color or 0x48C048
+  creature(x, z, yaw, awake)
   if away(x, y + 0.5 * size, z, size) then return end
   if awake == nil then awake = true end
   local n = seed(x, z)
@@ -1361,6 +1400,7 @@ end
 -- legs and arms; `awake` as for the slime.
 function g3d.monster(x, y, z, yaw, color, size, step, awake)
   size, color, step = size or 1, color or 0x8A4AA8, step or 0
+  creature(x, z, yaw, awake)
   if away(x, y + size, z, 1.5 * size) then return end
   if awake == nil then awake = true end
   local F = place(x, y, z, yaw, size)
@@ -1388,6 +1428,7 @@ end
 -- A bat that flies at x, y, z (its middle), flapping, its red eyes ahead.
 function g3d.bat(x, y, z, yaw, color, size)
   size, color = size or 1, color or 0x3A2A4A
+  creature(x, z, yaw)
   if away(x, y, z, size) then return end
   local F = place(x, y, z, yaw, size)
   local up = sin(frame / 3 + seed(x, z)) * 0.35
@@ -1407,6 +1448,7 @@ end
 -- while a sword stroke lasts (0: the sword held up).
 function g3d.person(x, y, z, yaw, look, step, swing, size)
   look, step, swing, size = look or {}, step or 0, swing or 0, size or 1
+  if hero and (x - hero[1]) ^ 2 + (z - hero[3]) ^ 2 < 0.5 then me.yaw = yaw or 0 else mark("person", x, z) end
   if away(x, y + size, z, 1.3 * size) then return end
   local F = place(x, y, z, yaw, size)
   local skin, hair = look.skin or 0xF2C8A0, look.hair or 0x6A3A1A
@@ -1451,6 +1493,7 @@ function g3d.tree(x, y, z, size, kind)
   -- (also as it was first given: g3d.tree(x, z [, size, kind]))
   if z == nil or type(size) == "string" then x, y, z, size, kind = x, 0, y, z, size end
   size = size or 1
+  mark("tree", x, z, size)
   if away(x, y + 1.6 * size, z, 1.8 * size) then return end
   local F = place(x, y, z, seed(x, z), size)
   if kind == "pine" then
@@ -1467,6 +1510,7 @@ end
 -- A rock: w wide, h high (its top is flat: a hero may stand on it).
 function g3d.rock(x, y, z, w, h, color)
   w, h, color = w or 1.5, h or 1, color or 0x8A8478
+  mark("wall", x, z, w, w, color)
   if away(x, y + h / 2, z, w + h) then return end
   lathe(place(x, y, z, seed(x, z)), 0, 0, 0, { { w * 0.52, 0 }, { w * 0.58, h * 0.45 }, { w * 0.42, h } }, 7,
     { tint(color, 0.8), color })
@@ -1517,6 +1561,7 @@ end
 -- its bottom; w wide, h high, d deep): red bricks, grey castle stones.
 function g3d.bricks(x, y, z, w, h, d, color)
   color = color or 0xB05A40
+  mark("wall", x, z, w, d, color)
   if away(x, y + h / 2, z, (w + h + d) / 2) then return end
   local x0, x1, z0, z1 = x - w / 2, x + w / 2, z - d / 2, z + d / 2
   local c = { x, y + h / 2, z }
@@ -1531,6 +1576,7 @@ end
 -- windows, a wall color and a roof color.
 function g3d.house(x, y, z, w, d, yaw, wall, roof)
   w, d, wall, roof = w or 4, d or 4, wall or 0xE8DCC0, roof or 0xB04030
+  mark("wall", x, z, w, d, roof)
   if away(x, y + 1.7, z, (w + d) / 2 + 2) then return end
   local F = place(x, y, z, yaw)
   local x0, x1, z0, z1, H = -w / 2, w / 2, -d / 2, d / 2, 2.2
@@ -1564,11 +1610,250 @@ end
 
 -- A flag on a pole: a goal, a place reached (y the ground under it).
 function g3d.flag(x, y, z, color)
+  mark("goal", x, z, color or 0xE03030)
   if away(x, y + 1.5, z, 2) then return end
   g3d.cylinder(x, y, z, 0.06, 3, 0xD0D0D0, 6)
   g3d.ball(x, y + 3.05, z, 0.1, 0xFFD030)
   local wave = sin(frame / 6) * 0.15
   polygon({ { x, y + 2.95, z }, { x, y + 2.3, z }, { x + 1.0, y + 2.6 + wave * 0.4, z + wave } }, color or 0xE03030, false)
+end
+
+-- A tank: `yaw` the way it drives, `turret` the way its gun points (yaw
+-- when left out). The player's own, where the camera's hero stands, or an
+-- enemy: give them colors far apart. Its gun ends 1.2 * size ahead of its
+-- middle, 0.75 * size high: a shot starts there.
+function g3d.tank(x, y, z, yaw, color, size, turret)
+  size, color, yaw = size or 1, color or 0x3A78C8, yaw or 0
+  creature(x, z, turret or yaw)
+  if away(x, y + 0.5 * size, z, 1.5 * size) then return end
+  local F, G = place(x, y, z, yaw, size), place(x, y, z, turret or yaw, size)
+  g3d.shadow(x, y, z, 0.75 * size)
+  for _, s in ipairs({ -1, 1 }) do
+    mbox(F, s * 0.45, 0, 0, 0.26, 0.36, 1.35, 0x30302C)
+    mbox(F, s * 0.45, 0.36, 0, 0.3, 0.06, 1.4, tint(color, 0.7))
+  end
+  mbox(F, 0, 0.16, 0, 0.66, 0.36, 1.2, color)
+  lathe(G, 0, 0.5, -0.05, { { 0.38, 0 }, { 0.36, 0.22 }, { 0.26, 0.34 } }, 8, tint(color, 1.2))
+  mbox(G, 0, 0.66, 0.7, 0.13, 0.13, 0.95, tint(color, 0.75))
+  mbox(G, 0, 0.64, 1.15, 0.19, 0.17, 0.14, 0x30302C)
+end
+
+-- A shot that flies at x, y, z towards yaw: bright, with a tail. `enemy`
+-- true: red, and on the map.
+function g3d.shot(x, y, z, yaw, enemy, color)
+  color = color or (enemy and 0xFF5030 or 0xFFF080)
+  if enemy then mark("shot", x, z) end
+  local dx, dz = g3d.forward(yaw or 0, 0.22)
+  for i = 0, 2 do g3d.ball(x - dx * i, y, z - dz * i, 0.15 - i * 0.04, color, true) end
+end
+
+-- A level from rows of letters, seen from above, the first row the
+-- farthest (+z), the middle of it at 0, 0; each letter a square of `cell`
+-- (2) units. "#" a stone wall, "B" a wall of bricks that a shot breaks,
+-- "T" a tree, "R" a rock, "W" water (no way through, but shots pass);
+-- any other letter is open ground that the app reads with level.all.
+--   level.draw()               draws it all
+--   level.blocked(x, z, r)     whether a body of radius r does not fit there
+--   level.all("E")             a list of { x =, z = }: where the letter is
+--   level.hit(x, z)            a shot there: the letter it struck, or nil;
+--                              bricks are gone after it
+--   level.sees(x, z, x2, z2)   nothing that stops a shot lies between
+--   level.at(x, z), level.set(x, z, letter)
+function g3d.level(rows, cell)
+  cell = cell or 2
+  local L, grid, wide, deep, runs = {}, {}, 0, #rows, nil
+  for j, row in ipairs(rows) do
+    grid[j] = {}
+    for i = 1, #row do grid[j][i] = row:sub(i, i) end
+    wide = math.max(wide, #row)
+  end
+  local function middle(i, j) return (i - (wide + 1) / 2) * cell, ((deep + 1) / 2 - j) * cell end
+  local function square(x, z) return floor(x / cell + (wide + 1) / 2 + 0.5), floor((deep + 1) / 2 - z / cell + 0.5) end
+  local function letter(i, j)
+    if j < 1 or j > deep or i < 1 or i > wide then return "#" end
+    return grid[j][i] or "."
+  end
+  local stops = { ["#"] = true, B = true, T = true, R = true, W = true }
+  L.cell, L.w, L.d = cell, wide * cell, deep * cell
+  function L.at(x, z) return letter(square(x, z)) end
+  function L.set(x, z, c)
+    local i, j = square(x, z)
+    if grid[j] and i >= 1 and i <= wide then grid[j][i], runs = c, nil end
+  end
+  function L.blocked(x, z, r)
+    r = r or 0.4
+    local i0, j1 = square(x - r, z - r)
+    local i1, j0 = square(x + r, z + r)
+    for j = j0, j1 do
+      for i = i0, i1 do if stops[letter(i, j)] then return true end end
+    end
+    return false
+  end
+  function L.all(c)
+    local found = {}
+    for j = 1, deep do
+      for i = 1, wide do
+        if grid[j][i] == c then
+          local x, z = middle(i, j)
+          found[#found + 1] = { x = x, z = z }
+        end
+      end
+    end
+    return found
+  end
+  function L.hit(x, z)
+    local c = L.at(x, z)
+    if not stops[c] or c == "W" then return nil end
+    if c == "B" then L.set(x, z, ".") end
+    return c
+  end
+  function L.sees(x, z, x2, z2)
+    local n = math.ceil(math.max(math.abs(x2 - x), math.abs(z2 - z)) / cell * 4)
+    for k = 1, n do
+      local c = L.at(x + (x2 - x) * k / n, z + (z2 - z) * k / n)
+      if stops[c] and c ~= "W" then return false end
+    end
+    return true
+  end
+  function L.draw()
+    -- (squares of one kind side by side are one long thing)
+    if not runs then
+      runs = {}
+      for j = 1, deep do
+        local i = 1
+        while i <= wide do
+          local c, n = grid[j][i], 1
+          if c == "#" or c == "B" or c == "W" then
+            while grid[j][i + n] == c do n = n + 1 end
+          end
+          if stops[c] then
+            local x, z = middle(i + (n - 1) / 2, j)
+            runs[#runs + 1] = { c = c, x = x, z = z, w = n * cell }
+          end
+          i = i + n
+        end
+      end
+    end
+    for _, r in ipairs(runs) do
+      if r.c == "#" then g3d.bricks(r.x, 0, r.z, r.w, cell * 0.9, cell, 0x8C909A)
+      elseif r.c == "B" then g3d.bricks(r.x, 0, r.z, r.w, cell * 0.7, cell, 0xB8603C)
+      elseif r.c == "T" then g3d.tree(r.x, 0, r.z, cell / 2)
+      elseif r.c == "R" then g3d.rock(r.x, 0, r.z, cell * 0.9, cell * 0.5)
+      else
+        mark("wall", r.x, r.z, r.w, cell, 0x3070C0)
+        g3d.floor(r.x, 0.01, r.z, r.w, cell, 0x3A80D0)
+      end
+    end
+  end
+  return L
+end
+
+-- Puts something the app draws by itself (from boxes and balls) on the
+-- map: kind "enemy", "item" or "goal".
+function g3d.mark(kind, x, z, color)
+  if kind == "enemy" then mark("enemy", x, z, true) else mark(kind, x, z, color or 0xFFE040) end
+end
+
+-- The player was hit by what is at x, z: the edge of the view on that
+-- side flashes red (the bottom: from behind).
+function g3d.hit(x, z)
+  blows[#blows + 1] = { x = x, z = z, t = frame }
+end
+
+-- The map, seen from above, turned so that up is the way the camera
+-- looks: the player in the middle (a white arrow), what stands in the way,
+-- enemies red (dark: asleep), things to take in their own color, the goal
+-- of g3d.guide a ring, at the edge while it is farther away. All of it is
+-- what the g3d models drew; nothing has to be given. Enemies that are
+-- near and out of view have a red arrow at the edge of the view, too.
+-- x, y, size: its place (the view's right top), range: how far it shows.
+function g3d.map(x, y, size, range)
+  local ax, ay, w, h = area()
+  size = floor(size or math.max(90, math.min(150, math.min(w, h) * 0.25)))
+  x, y, range = floor(x or ax + w - size - 10), floor(y or ay + 44), range or 20
+  later[#later + 1] = function()
+    local list = #marks > 0 and marks or last_marks
+    local mx, my, k = x + size / 2, y + size / 2, size / 2 / range
+    local c, s = cos(cam.yaw), sin(cam.yaw)
+    local function at_map(wx, wz)
+      local dx, dz = wx - me.x, wz - me.z
+      return mx + (dx * c - dz * s) * k, my - (dx * s + dz * c) * k
+    end
+    local function shape(xs, ys, color)
+      xs, ys = inside(xs, ys, x, y, size, size)
+      if not xs then return end
+      for i = 2, #xs - 1 do tri(color, xs[1], ys[1], xs[i], ys[i], xs[i + 1], ys[i + 1]) end
+    end
+    local function dot(px, py, r, color)
+      px, py = floor(px), floor(py)
+      if px - r < x or py - r < y or px + r >= x + size or py + r >= y + size then return false end
+      gfx.rect(px - r, py - r, 2 * r + 1, 2 * r + 1, color)
+      return true
+    end
+    gfx.rect(x, y, size, size, 0x18241C)
+    -- (what the camera sees lies between the two sides of this fan)
+    local half = math.rad(cam.fov) / 2
+    local fx = math.min(size / 2, size / 2 * tan(half))
+    shape({ mx, mx - fx, mx + fx }, { my, my - fx / tan(half), my - fx / tan(half) }, 0x2C4034)
+    for _, m in ipairs(list) do
+      if m.kind == "wall" then
+        local xs, ys, a, b = {}, {}, m.a / 2, m.b / 2
+        for i, q in ipairs({ { -a, -b }, { a, -b }, { a, b }, { -a, b } }) do xs[i], ys[i] = at_map(m.x + q[1], m.z + q[2]) end
+        shape(xs, ys, m.c or 0x909090)
+      elseif m.kind == "tree" then
+        local px, py = at_map(m.x, m.z)
+        dot(px, py, 2, 0x4CA050)
+      end
+    end
+    for _, m in ipairs(list) do
+      local px, py = at_map(m.x, m.z)
+      if m.kind == "item" then dot(px, py, 2, m.a)
+      elseif m.kind == "person" then dot(px, py, 2, 0xFFFFFF)
+      elseif m.kind == "shot" then dot(px, py, 1, 0xFF9060)
+      elseif m.kind == "goal" then
+        px = math.max(x + 6, math.min(x + size - 7, px))
+        py = math.max(y + 6, math.min(y + size - 7, py))
+        if frame % 30 < 22 then gfx.circle(floor(px), floor(py), 5, m.a) gfx.circle(floor(px), floor(py), 4, m.a) end
+      end
+    end
+    local threats = {}
+    for _, m in ipairs(list) do
+      if m.kind == "enemy" then
+        local px, py = at_map(m.x, m.z)
+        if dot(px, py, 4, 0x000000) then dot(px, py, 3, m.a and 0xFF3030 or 0x904040) end
+        local d = (m.x - me.x) ^ 2 + (m.z - me.z) ^ 2
+        local sx = g3d.project(m.x, 0.8, m.z)
+        if m.a and d < (range * 0.7) ^ 2 and not (sx and sx > ax and sx < ax + w) then
+          threats[#threats + 1] = { x = m.x, z = m.z, d = d }
+        end
+      end
+    end
+    local a = me.yaw - cam.yaw
+    local dx, dy = sin(a), -cos(a)
+    tri(0x000000, mx + dx * 10, my + dy * 10, mx - dx * 7 - dy * 8, my - dy * 7 + dx * 8, mx - dx * 7 + dy * 8, my - dy * 7 - dx * 8)
+    tri(0xFFFFFF, mx + dx * 7, my + dy * 7, mx - dx * 5 - dy * 5, my - dy * 5 + dx * 5, mx - dx * 5 + dy * 5, my - dy * 5 - dx * 5)
+    gfx.box(x, y, size, size, #threats > 0 and 0xFF4040 or 0xC8D8D0)
+    table.sort(threats, function(p, q) return p.d < q.d end)
+    for i = 1, math.min(3, #threats) do edge_arrow(threats[i].x, 0.8, threats[i].z, 0xFF3030, 0.8, true) end
+  end
+end
+
+-- (the edges of the view that flash after a blow)
+local function show_blows()
+  for i = #blows, 1, -1 do
+    local b = blows[i]
+    if frame - b.t > 30 then table.remove(blows, i)
+    elseif (frame - b.t) % 10 < 7 then
+      local ax, ay, w, h = area()
+      local vx = (b.x - me.x) * cy - (b.z - me.z) * sy
+      local vz = (b.x - me.x) * sy + (b.z - me.z) * cy
+      later[#later + 1] = function()
+        local t = 10
+        if math.abs(vx) > math.abs(vz) then gfx.rect(floor(vx > 0 and ax + w - t or ax), ay, t, h, 0xE03030)
+        else gfx.rect(ax, floor(vz > 0 and ay or ay + h - t), w, t, 0xE03030) end
+      end
+    end
+  end
 end
 
 -- The sky above the horizon and the ground below it, over the whole
@@ -1580,7 +1865,7 @@ function g3d.sky(sky, ground)
   if horizon < h then gfx.rect(ax, ay + horizon, w, h - horizon, ground or 0x4A7A3A) end
 end
 
--- Draws what was given since the last g3d.draw, the far things first.
+-- Draws what was given since the last g3d.draw.
 function g3d.draw()
   -- (tried out of sight: is anything drawn where the camera behind a
   -- character looks, as far away as the character is?)
@@ -1591,26 +1876,35 @@ function g3d.draw()
       local seen = false
       for _, s in ipairs(shown) do
         if hx and math.abs(s.depth - d) < 2 then
-          local x0, x1, y0, y1 = math.huge, -math.huge, math.huge, -math.huge
-          for i = 1, #s.x do
-            x0, x1 = math.min(x0, s.x[i]), math.max(x1, s.x[i])
-            y0, y1 = math.min(y0, s.y[i]), math.max(y1, s.y[i])
-          end
-          if hx >= x0 and hx <= x1 and hy >= y0 and hy <= y1 then seen = true break end
+          if hx >= s.x0 and hx <= s.x1 and hy >= s.y0 and hy <= s.y1 then seen = true break end
         end
       end
       view3d(seen and "seen" or "unseen")
     else
       view3d("eyes")
     end
-    eyes, hero = false, nil
+    eyes = false
   end
-  table.sort(shown, function(a, b) return a.depth > b.depth end)
+  show_blows()
+  if #shown == 0 then return end
+  local ax, ay, w, h = area()
+  local cw, ch = gfx.size()
+  -- (the light as the camera sees it, and the character it follows)
+  local lx, lz = LX * cy - LZ * sy, LX * sy + LZ * cy
+  local hx, hy, unit
+  if hero then hx, hy, unit = g3d.project(hero[1], hero[2] + 0.9, hero[3]) end
+  if hx then
+    world_begin(ax, ay, w, h, cw, ch, lx, LY * cp - lz * sp, LY * sp + lz * cp, hx, hy, unit * 1.6, focal / unit)
+  else
+    world_begin(ax, ay, w, h, cw, ch, lx, LY * cp - lz * sp, LY * sp + lz * cp)
+  end
   for _, s in ipairs(shown) do
-    local x, y = s.x, s.y
-    for i = 2, #x - 1 do
-      gfx.tri(x[1], y[1], x[i], y[i], x[i + 1], y[i + 1], s.color)
-    end
+    if s.side then world_side(table.unpack(s.side)) else world_ball(table.unpack(s.ball)) end
   end
   shown = {}
+end
+
+-- (the next frame's map starts empty)
+function g3d.frame_over()
+  if #marks > 0 then last_marks, marks = marks, {} end
 end

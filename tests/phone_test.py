@@ -80,6 +80,13 @@ G3D_APP = ('local W, H = gfx.mode("cube") '
            'gfx.tri(10, H - 10, 110, H - 10, 10, H - 110, 0xFFFF00) '
            'art.sprite(W - 60, H - 60, art.samples.heart, 6) gfx.flip() end')
 
+# A long wall that begins beside the camera, a green box behind it and a
+# yellow one before it: the nearer thing must be seen at every point.
+DEPTH_APP = ('local W, H = gfx.mode("depth") '
+             'while true do g3d.camera(0, 1, -5, 0, 0) g3d.sky(0x000000, 0x000000) '
+             'g3d.box(0, 0, 8, 1, 1, 1, 0xFFFF00) g3d.box(8, -1, 12, 3, 4, 3, 0x00FF00) '
+             'g3d.box(2, -2, 18, 0.5, 6, 44, 0x0000FF) g3d.draw() gfx.flip() end')
+
 
 def main():
     _, port = mock_llm.start()
@@ -453,6 +460,16 @@ def main():
             mon.keys("alt-q")
             scr.wait_pixel(5, 400, HOME, "home after closing the app")
         step("a 3D world (g3d) is drawn: a box, the sky and the ground; a triangle (gfx.tri) and pixel art (art.sprite)", cube)
+
+        def depth():
+            vm.command('/lua tomos.write_file("apps/depth/main.lua", [[%s]])' % DEPTH_APP, PROMPT)
+            vm.command("/run depth", "running", PROMPT)
+            mid = STATUS_H + (H - STATUS_H - BAR_H) // 2
+            scr.wait_pixel(W // 2, mid + 29, 0xB5B500, "the box before the wall")
+            scr.wait_pixel(W // 2 + 377, mid, 0x0000B5, "the wall, and not the box behind it")
+            mon.keys("alt-q")
+            scr.wait_pixel(5, 400, HOME, "home after closing the app")
+        step("a long wall hides what is behind it, however the two are drawn", depth)
 
         def layout():
             vm.command("/layout windows", PROMPT)

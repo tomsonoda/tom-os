@@ -24,6 +24,230 @@ pub struct Surface {
     pub cy1: i32,
 }
 
+/// How near each pixel of a 3D view is, so that of two things the nearer
+/// one is seen at every pixel, in whatever order they are drawn (sorting
+/// whole sides by their distance cannot do that: a long wall is both
+/// nearer and farther than what stands beside it, and things came and went
+/// as the camera moved). One for each app that draws 3D; the kit's g3d
+/// uses it.
+#[derive(Default)]
+pub struct World {
+    /// 1 / distance of what each pixel of the view shows (0: nothing yet)
+    near: Vec<u32>,
+    /// the view's place on the canvas: x0, y0, x1, y1
+    view: (i32, i32, i32, i32),
+    /// the light, as seen from the camera (x right, y up, z ahead)
+    light: [f32; 3],
+    hero: Option<Hero>,
+}
+
+/// The character the camera follows: what stands before it is seen through.
+struct Hero {
+    x: f64,
+    y: f64,
+    /// how far round the character on the screen it must stay free
+    r: f64,
+    /// 1 / distance, as in `World::near`: what is nearer than this and
+    /// before the character is seen through
+    front: u32,
+    /// solid up to `solid`, then thinner and thinner, gone at `gone`
+    solid: u32,
+    gone: u32,
+}
+
+/// 1 / distance as a whole number (the kit draws nothing nearer than 0.05).
+const NEAR_ONE: f64 = (1u32 << 24) as f64;
+/// The order in which the pixels of a side that is seen through go.
+const DITHER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+impl World {
+    /// A new picture in the part x, y, w, h of a canvas of size `canvas`.
+    /// `hero`: x, y, radius on the screen and distance of the character.
+    /// False when there is no memory for it.
+    pub fn begin(&mut self, view: (i32, i32, i32, i32), canvas: (i32, i32), light: [f32; 3], hero: Option<[f64; 4]>) -> bool {
+        let (x0, y0) = (view.0.clamp(0, canvas.0), view.1.clamp(0, canvas.1));
+        let x1 = view.0.saturating_add(view.2).clamp(x0, canvas.0);
+        let y1 = view.1.saturating_add(view.3).clamp(y0, canvas.1);
+        let size = (x1 - x0) as usize * (y1 - y0) as usize;
+        self.view = (0, 0, 0, 0);
+        self.near.clear();
+        if self.near.try_reserve_exact(size).is_err() {
+            return false;
+        }
+        self.near.resize(size, 0);
+        self.view = (x0, y0, x1, y1);
+        self.light = light;
+        self.hero = hero.filter(|h| h[3] > 1.5).map(|[x, y, r, z]| Hero {
+            x,
+            y,
+            r,
+            front: (NEAR_ONE / (z - 1.0)) as u32,
+            solid: (NEAR_ONE / (z * 0.85)) as u32,
+            gone: (NEAR_ONE / (z * 0.5)) as u32,
+        });
+        true
+    }
+
+    /// Where a shape is drawn, for a test run: its box inside the view.
+    pub fn inside(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> Option<(i32, i32, i32, i32)> {
+        let v = self.view;
+        let (a, b) = ((x0 as i32).max(v.0), (y0 as i32).max(v.1));
+        let (c, d) = ((x1 as i32).min(v.2), (y1 as i32).min(v.3));
+        (a < c && b < d).then_some((a, b, c - a, d - b))
+    }
+
+    /// The view, when it fits the surface (an app may have changed its
+    /// canvas since `begin`).
+    fn fits(&self, s: &Surface) -> Option<(i32, i32, i32, i32)> {
+        let v = self.view;
+        (!s.px.is_null() && v.0 < v.2 && v.1 < v.3 && v.2 <= s.w && v.3 <= s.h).then_some(v)
+    }
+
+    /// A flat side with corners (x, y on the canvas, distance), in order
+    /// around it, no corner pointing in. `solid`: never seen through.
+    pub fn side(&mut self, s: &mut Surface, p: &[(f64, f64, f64)], c: u32, solid: bool) {
+        let Some(v) = self.fits(s) else { return };
+        if p.len() < 3 || p.iter().any(|q| !(q.0.is_finite() && q.1.is_finite() && q.2 > 0.0)) {
+            return;
+        }
+        // 1 / distance changes evenly over the screen: how fast, taken from
+        // the three corners that span the most
+        let one = |q: &(f64, f64, f64)| 1.0 / q.2;
+        let (mut det, mut dx, mut dy) = (0.0f64, 0.0, 0.0);
+        for i in 1..p.len() - 1 {
+            let (ax, ay, aw) = (p[i].0 - p[0].0, p[i].1 - p[0].1, one(&p[i]) - one(&p[0]));
+            let (bx, by, bw) = (p[i + 1].0 - p[0].0, p[i + 1].1 - p[0].1, one(&p[i + 1]) - one(&p[0]));
+            let d = ax * by - ay * bx;
+            if d.abs() > det.abs() {
+                (det, dx, dy) = (d, (aw * by - bw * ay) / d, (bw * ax - aw * bx) / d);
+            }
+        }
+        if det.abs() < 1e-3 {
+            return; // seen from its edge
+        }
+        let (mut lo, mut hi, mut top, mut bottom) = (f64::MAX, 0.0f64, f64::MAX, f64::MIN);
+        for q in p {
+            (lo, hi) = (lo.min(one(q)), hi.max(one(q)));
+            (top, bottom) = (top.min(q.1), bottom.max(q.1));
+        }
+        let hero = self.hero.as_ref().filter(|h| !solid && (hi * NEAR_ONE) as u32 > h.front.min(h.solid));
+        let width = (v.2 - v.0) as usize;
+        let y0 = libm::ceil(top - 0.5).max(v.1 as f64) as i32;
+        let y1 = libm::ceil(bottom - 0.5).min(v.3 as f64) as i32;
+        for y in y0..y1 {
+            let yc = y as f64 + 0.5;
+            let (mut left, mut right) = (f64::MAX, f64::MIN);
+            for i in 0..p.len() {
+                // (each edge from its upper end: two sides that share one
+                // find the same place, and leave no gap)
+                let (mut a, mut b) = (&p[i], &p[(i + 1) % p.len()]);
+                if (a.1, a.0) > (b.1, b.0) {
+                    core::mem::swap(&mut a, &mut b);
+                }
+                if a.1 <= yc && b.1 > yc {
+                    let x = a.0 + (b.0 - a.0) * ((yc - a.1) / (b.1 - a.1));
+                    (left, right) = (left.min(x), right.max(x));
+                }
+            }
+            if left > right {
+                continue;
+            }
+            let x0 = libm::ceil(left - 0.5).max(v.0 as f64) as i32;
+            let x1 = libm::ceil(right - 0.5).min(v.2 as f64) as i32;
+            if x0 >= x1 {
+                continue;
+            }
+            // (8 more bits than are kept, for the small steps)
+            let at = |x: i32| {
+                let w = one(&p[0]) + dx * (x as f64 + 0.5 - p[0].0) + dy * (yc - p[0].1);
+                (w.clamp(lo, hi) * NEAR_ONE * 256.0) as i64
+            };
+            let (first, last) = (at(x0), at(x1 - 1));
+            let step = (last - first) / i64::from((x1 - x0 - 1).max(1));
+            let begin = (y - v.1) as usize * width;
+            let near = &mut self.near[begin + (x0 - v.0) as usize..begin + (x1 - v.0) as usize];
+            let mut w = first;
+            for (i, (px, n)) in s.row(y as usize, x0 as usize, x1 as usize).iter_mut().zip(near).enumerate() {
+                let d = (w >> 8) as u32;
+                w += step;
+                // (of two at the same place the later one is seen: a road
+                // on the ground, a window on a wall)
+                if d + (*n >> 11) >= *n && hero.is_none_or(|h| h.shows(x0 + i as i32, y, d)) {
+                    *px = c;
+                    *n = d.max(*n);
+                }
+            }
+        }
+    }
+
+    /// A ball: its middle (x, y on the canvas, distance z), its radius `r`
+    /// on the canvas and `size` in the world. `lit`: shaded, else all one
+    /// color (a light).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ball(&mut self, s: &mut Surface, x: f64, y: f64, z: f64, r: f64, size: f64, c: u32, lit: bool) {
+        let Some(v) = self.fits(s) else { return };
+        if !(x.is_finite() && y.is_finite() && r > 0.0 && r < 1e5 && z > 0.0 && size >= 0.0) {
+            return;
+        }
+        let w = (NEAR_ONE / z).min(NEAR_ONE * 20.0) as f32;
+        // how much nearer its front is than its middle
+        let bulge = (size / z).min(1.0) as f32;
+        let hero = self.hero.as_ref().filter(|h| (w * (1.0 + bulge)) as u32 > h.front.min(h.solid));
+        let width = (v.2 - v.0) as usize;
+        let inv = (1.0 / r) as f32;
+        let (cr, cg, cb) = ((c >> 16 & 255) as f32, (c >> 8 & 255) as f32, (c & 255) as f32);
+        let y0 = libm::ceil(y - r - 0.5).max(v.1 as f64) as i32;
+        let y1 = libm::ceil(y + r - 0.5).min(v.3 as f64) as i32;
+        for yy in y0..y1 {
+            let ny = (y - (yy as f64 + 0.5)) as f32 * inv;
+            let half = libm::sqrtf((1.0 - ny * ny).max(0.0)) as f64 * r;
+            let x0 = libm::ceil(x - half - 0.5).max(v.0 as f64) as i32;
+            let x1 = libm::ceil(x + half - 0.5).min(v.2 as f64) as i32;
+            if x0 >= x1 {
+                continue;
+            }
+            let begin = (yy - v.1) as usize * width;
+            let near = &mut self.near[begin + (x0 - v.0) as usize..begin + (x1 - v.0) as usize];
+            for (i, (px, n)) in s.row(yy as usize, x0 as usize, x1 as usize).iter_mut().zip(near).enumerate() {
+                let nx = ((x0 + i as i32) as f64 + 0.5 - x) as f32 * inv;
+                let nz = libm::sqrtf((1.0 - nx * nx - ny * ny).max(0.0));
+                let d = (w * (1.0 + bulge * nz)) as u32;
+                if d < *n || hero.is_some_and(|h| !h.shows(x0 + i as i32, yy, d)) {
+                    continue;
+                }
+                *n = d;
+                *px = if lit {
+                    let l = nx * self.light[0] + ny * self.light[1] - nz * self.light[2];
+                    let k = 0.68 + 0.32 * l.clamp(0.0, 1.0);
+                    ((cr * k) as u32) << 16 | ((cg * k) as u32) << 8 | (cb * k) as u32
+                } else {
+                    c
+                };
+            }
+        }
+    }
+}
+
+impl Hero {
+    /// Whether a pixel of something `d` near is drawn: what comes close to
+    /// the camera thins out little by little, and what is before the
+    /// character leaves only a trace.
+    fn shows(&self, x: i32, y: i32, d: u32) -> bool {
+        if d <= self.front.min(self.solid) {
+            return true;
+        }
+        let order = DITHER[(y & 3) as usize][(x & 3) as usize];
+        if d > self.solid {
+            let left = self.gone.saturating_sub(d) as u64 * 16 / (self.gone - self.solid).max(1) as u64;
+            if order as u64 >= left {
+                return false;
+            }
+        }
+        let (dx, dy) = (x as f64 - self.x, y as f64 - self.y);
+        d <= self.front || dx * dx + dy * dy > self.r * self.r || order < 2
+    }
+}
+
 impl Surface {
     pub const fn empty() -> Surface {
         Surface { px: core::ptr::null_mut(), w: 0, h: 0, cx0: 0, cy0: 0, cx1: 0, cy1: 0 }

@@ -27,6 +27,7 @@ local BW = 76                         -- the width of each button
 local BX = W - 20 - 2 * BW            -- the sword button; jump right of it
 local SIZE = 28                       -- the meadow, from -SIZE to SIZE
 local SPEED, GRAVITY, JUMP = 0.16, 0.02, 0.32
+local MAP = 120                       -- the map, at the right top
 local GOAL = "Gather the 8 gems!"
 local p, cam, trees, rocks, walls, gems, slimes, drops, bursts
 local hearts, got, hurt, swing, state, t, jumped
@@ -185,6 +186,7 @@ while true do
         if d < 1 and hurt == 0 and p.y < 0.8 then
           hearts, hurt = hearts - 1, 60
           music.sfx.hurt()
+          g3d.hit(s.x, s.z)           -- (the side it came from flashes)
           -- pushed back, away from the slime
           local kx, kz = dx / math.max(d, 0.1) * 2, dz / math.max(d, 0.1) * 2
           if not blocked(p.x + kx, p.z + kz, p.y) then p.x, p.z = p.x + kx, p.z + kz end
@@ -239,7 +241,7 @@ while true do
       local tw, ty = ui.width(b.text, 2), math.floor(by) - r - 20
       local tx = math.floor(bx) - tw // 2
       -- (only where all of it is seen: not cut at an edge of the view)
-      if tx >= 0 and tx + tw <= W and ty >= 0 and ty + 16 <= H - PAD and r < 60 then
+      if tx >= 0 and tx + tw <= W - MAP - 10 and ty >= 0 and ty + 16 <= H - PAD and r < 60 then
         if b.age < 12 then gfx.circle(math.floor(bx), math.floor(by), r, b.color) end
         gfx.text(tx, ty, b.text, b.color, 2)
       end
@@ -248,6 +250,9 @@ while true do
   end
   local g = next_gem()
   if g and state == "play" then g3d.guide(g.x, g.y + 1.6, g.z) end
+  -- the map: the hero, the trees and walls, gems and slimes from above;
+  -- it also warns of a slime near and out of view
+  g3d.map(W - MAP - 10, 44, MAP)
   -- the jump button glows before the rock until a jump is tried; the
   -- sword button whenever an awake slime is near, until one is beaten
   for _, r in ipairs(rocks) do
@@ -265,9 +270,8 @@ while true do
   gfx.text(W - 150, 14, "GEMS " .. got .. "/" .. #gems, 0xFFFFFF, 2)
   if t < 180 and state == "play" then
     local scale = ui.width(GOAL, 2) <= W - 20 and 2 or 1
-    gfx.text((W - ui.width(GOAL, scale)) // 2, 60, GOAL, 0xFFF0A0, scale)
+    gfx.text((W - ui.width(GOAL, scale)) // 2, 44 + MAP + 16, GOAL, 0xFFF0A0, scale)
   end
-  if hurt > 40 then gfx.box(0, 0, W, H - PAD, 0xE03030) gfx.box(1, 1, W - 2, H - PAD - 2, 0xE03030) end
   if state == "won" then
     if ui.message("ALL GEMS FOUND!", "PLAY AGAIN") then reset() end
   elseif state == "over" then

@@ -1126,7 +1126,8 @@ pub fn traced() -> String {
 /// changes a program that works far better than it writes one from a
 /// description. `prompts/recipes/index.txt` says which words in a request
 /// choose which (tools/llm_eval.py reads the same files).
-const RECIPES: [(&str, &str); 32] = [
+const RECIPES: [(&str, &str); 33] = [
+    ("tank3d", include_str!("prompts/recipes/tank3d.lua")),
     ("world3d", include_str!("prompts/recipes/world3d.lua")),
     ("action3d", include_str!("prompts/recipes/action3d.lua")),
     ("keys", include_str!("prompts/recipes/keys.lua")),
@@ -1169,8 +1170,8 @@ fn recipe_name(request: &[u8]) -> Option<&'static str> {
     let request = String::from_utf8_lossy(request).to_lowercase();
     for line in RECIPE_INDEX.lines() {
         let Some((name, words)) = line.split_once(':') else { continue };
-        // (in a phrase of several words, _ stands for the space)
-        if words.split_whitespace().any(|w| request.contains(&w.replace('_', " "))) {
+        // (in a phrase of several words, _ stands for the space; a+b: both)
+        if words.split_whitespace().any(|w| w.split('+').all(|w| request.contains(&w.replace('_', " ")))) {
             return RECIPES.iter().find(|r| r.0 == name).map(|r| r.0);
         }
     }
@@ -1566,8 +1567,8 @@ fn through_eyes(design: &[u8]) -> bool {
 /// Whether the work was given the app of a hero seen from behind (the 3D
 /// action app) to start from.
 fn hero_behind(work: &[Message]) -> bool {
-    let first = RECIPES.iter().find(|r| r.0 == "action3d").and_then(|r| r.1.lines().next()).unwrap_or("-");
-    work.first().and_then(|m| m.content.as_deref()).is_some_and(|c| find(c, first.as_bytes()).is_some())
+    let asked = work.first().and_then(|m| m.content.as_deref()).unwrap_or_default();
+    RECIPES.iter().filter(|r| matches!(r.0, "action3d" | "tank3d")).filter_map(|r| r.1.lines().next()).any(|first| find(asked, first.as_bytes()).is_some())
 }
 
 /// An answer without the thoughts some models write into it all the same

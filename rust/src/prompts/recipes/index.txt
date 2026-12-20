@@ -1,3 +1,4 @@
+tank3d: 3d+tank 3d+battle_city 3d+戦車 3d+タンク 3d+バトルシティ 立体+戦車
 world3d: first-person_3d 一人称3d fps flight_sim フライト 3d_maze_walk
 action3d: 3d ３ｄ 三次元 立体 3d_action 3dアクション third-person 三人称 open_world オープンワールド
 keys: calculator 電卓 計算機

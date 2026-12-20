@@ -517,6 +517,50 @@ fn register_gfx(lua: &mut Lua, intr: &Interrupt) -> Result<(), Error> {
         }
         draw(|s| s.triangle(p, c))
     })?;
+    // the 3D world of the kit (g3d), which takes these names away from apps
+    let world = Arc::new(crate::rt::KCell::new(crate::gfx::World::default()));
+    let w3 = world.clone();
+    // x, y, w, h of the view, its canvas, the light (x, y, z), and the
+    // character followed: x, y, radius, distance
+    lua.register("gfx.__world", move |lua, a| {
+        let view = (int(lua, a, 0)?, int(lua, a, 1)?, int(lua, a, 2)?, int(lua, a, 3)?);
+        let canvas = (int(lua, a, 4)?, int(lua, a, 5)?);
+        let light = [num(lua, a, 6)? as f32, num(lua, a, 7)? as f32, num(lua, a, 8)? as f32];
+        let hero = if is_given(a, 9) { Some([num(lua, a, 9)?, num(lua, a, 10)?, num(lua, a, 11)?, num(lua, a, 12)?]) } else { None };
+        if !w3.with(|w| w.begin(view, canvas, light, hero)) {
+            return Err(gfx_error(GfxError::OutOfMemory));
+        }
+        Ok(vec![])
+    })?;
+    let w3 = world.clone();
+    // color, solid (never seen through), then x, y, distance of each corner
+    lua.register("gfx.__side", move |lua, a| {
+        let (c, solid) = (color(lua, a, 0, 0)?, a.get(1).is_some_and(|v| v.truthy()));
+        let mut p = [(0.0, 0.0, 0.0); 24];
+        let n = (a.len().saturating_sub(2) / 3).min(p.len());
+        for (k, q) in p[..n].iter_mut().enumerate() {
+            *q = (num(lua, a, 2 + 3 * k)?, num(lua, a, 3 + 3 * k)?, num(lua, a, 4 + 3 * k)?);
+        }
+        if run::rehearsing() {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            for q in &p[..n] {
+                (x0, y0, x1, y1) = (x0.min(q.0), y0.min(q.1), x1.max(q.0), y1.max(q.1));
+            }
+            let Some((x, y, w, h)) = w3.with(|w| w.inside(x0, y0, x1, y1)) else { return Ok(vec![]) };
+            run::rehearsal_shape("a triangle", x, y, w, h);
+        }
+        draw(|s| w3.with(|w| w.side(s, &p[..n], c, solid)))
+    })?;
+    // color, lit, x, y, distance, radius on the canvas, radius in the world
+    lua.register("gfx.__sphere", move |lua, a| {
+        let (c, lit) = (color(lua, a, 0, 0)?, a.get(1).is_some_and(|v| v.truthy()));
+        let (x, y, z, r, size) = (num(lua, a, 2)?, num(lua, a, 3)?, num(lua, a, 4)?, num(lua, a, 5)?, num(lua, a, 6)?);
+        if run::rehearsing() {
+            let Some((x, y, w, h)) = world.with(|w| w.inside(x - r, y - r, x + r, y + r)) else { return Ok(vec![]) };
+            run::rehearsal_shape("a triangle", x, y, w, h);
+        }
+        draw(|s| world.with(|w| w.ball(s, x, y, z, r, size, c, lit)))
+    })?;
     lua.register("gfx.circle", |lua, a| {
         let fill = a.get(4).is_some_and(|v| v.truthy());
         let (x, y, r, c) = (int(lua, a, 0)?, int(lua, a, 1)?, int(lua, a, 2)?, color(lua, a, 3, 0xFF_FFFF)?);

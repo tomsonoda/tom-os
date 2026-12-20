@@ -63,7 +63,7 @@ def recipe(text):
     there = os.path.join(PROMPTS, "recipes")
     for line in open(os.path.join(there, "index.txt"), encoding="utf-8"):
         name, _, words = line.partition(":")
-        if any(w.replace("_", " ") in text.lower() for w in words.split()):
+        if any(all(p.replace("_", " ") in text.lower() for p in w.split("+")) for w in words.split()):
             return RECIPE_HEAD + open(os.path.join(there, name + ".lua"), encoding="utf-8").read() + "```"
     return ""
 
